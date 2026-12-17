@@ -55,6 +55,7 @@ QK_NORM_SIZE_KEY = "size"
 # The first entry of the keys of the tables the layers share within one pass (ForwardContext.pass_tables).
 ROTARY_TABLE = "rotary"
 MASK_TABLE = "mask"
+POSITIONS_TABLE = "positions"
 
 
 class Attention(OpModule):
@@ -147,15 +148,17 @@ class Attention(OpModule):
     ) -> tuple[torch.Tensor | None, bool]:
         """The additive mask and whether SDPA masks causally by itself. No mask is needed when the keys are positions
         0 up to the newest query's and the layer has no window: one query may then see every key, and a pass from
-        position 0 is plain causal, which SDPA does without a mask (not the eager kernel, and not when attention is
-        captured: those read the mask). Otherwise the mask is built from the positions, once per pass."""
+        position 0 is plain causal, which SDPA does without a mask (not the eager kernel, which reads the mask). The
+        choice doesn't depend on last-token capture, so turning the live panel on never changes which SDPA kernel
+        computes the output: the newest query sees every key here, so its side pattern needs no mask either.
+        Otherwise the mask is built from the positions, once per pass."""
         query_count = query_positions.shape[0]
         key_count = view.key_positions.shape[0]
         if self.window is None and view.layout == LAYOUT_PREFIX:
             if query_count == 1:
                 return None, False
-            kernel, capture = pass_kernel_and_capture(context)
-            if query_count == key_count and kernel != KERNEL_EAGER and capture == CAPTURE_NO_ATTENTION:
+            kernel, _ = pass_kernel_and_capture(context)
+            if query_count == key_count and kernel != KERNEL_EAGER:
                 return None, True
         table_key = (MASK_TABLE, self.window, view.layout, query_count, key_count, dtype, query_positions.device)
         mask = read_pass_table(context, table_key)
@@ -263,12 +266,20 @@ def position_mask(
 
 
 def pass_query_positions(context: ForwardContext | None, length: int, device: torch.device) -> torch.Tensor:
-    """The positions of the pass's tokens: the decode position of a static step, or `length` positions from where the
-    caches end (0 without caches)."""
+    """The positions of the pass's tokens on `device`, the layer's own: the decode position of a static step, or
+    `length` positions from where the caches end (0 without caches). Built once per device and pass, so a layer placed
+    on another device (M6) gets its own copy and the tables built from it stay on that device."""
+    table_key = (POSITIONS_TABLE, length, device)
+    positions = read_pass_table(context, table_key)
+    if positions is not None:
+        return positions
     if context is not None and context.decode_position is not None:
-        return context.decode_position
-    start = 0 if context is None or context.caches is None else context.caches.length
-    return torch.arange(start, start + length, device=device)
+        positions = context.decode_position.to(device)
+    else:
+        start = 0 if context is None or context.caches is None else context.caches.length
+        positions = torch.arange(start, start + length, device=device)
+    keep_pass_table(context, table_key, positions)
+    return positions
 
 
 def check_static_step(context: ForwardContext | None, length: int) -> None:
