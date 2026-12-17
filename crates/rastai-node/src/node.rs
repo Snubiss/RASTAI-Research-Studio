@@ -63,7 +63,7 @@ pub struct NodeState {
     /// Where the node has read each run's event log, so a watch that resumes needn't read it all again (run_events.rs).
     pub run_events: Mutex<RunEventPositions>,
     /// The ephemeral events waiting for WatchLive; it locks inside (live.rs).
-    pub live: LiveHub,
+    pub live: Arc<LiveHub>,
     /// The channel to the daemon's NodeHubService, once a daemon has handshaken (hub_client.rs).
     pub hub: Mutex<Option<HubConnection>>,
     /// Wakes the heartbeat loop for a beat now, after a change the daemon must see (heartbeat.rs).
@@ -119,7 +119,7 @@ pub(crate) fn build_node_state(
         handshakes: Mutex::new(HandshakeTable::default()),
         jobs: Mutex::new(JobTable::default()),
         run_events: Mutex::new(RunEventPositions::default()),
-        live: LiveHub::default(),
+        live: Arc::new(LiveHub::default()),
         hub: Mutex::new(None),
         heartbeat_now: Notify::new(),
         job_options: options.jobs,

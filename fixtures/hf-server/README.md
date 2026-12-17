@@ -15,6 +15,8 @@ What the fake can do, per file or per repository:
 
 - **Drop a connection** after N body bytes, once (`drop_after`) or on every request (`drop_every_time`): the client sees
   a short body and retries.
+- **Stall mid-file** (`stalls_at_drop`, with `drop_after`): the first answer sends that many bytes and then holds the
+  connection open, so a test can kill or cancel the client while it is caught mid-file.
 - **Ignore Range** (`ignores_range`): the client must start the partial file over.
 - **List a wrong SHA-256** (`listed_sha256`): the client's hash check must refuse the file.
 - **Gate a repository** (`gated`): 401 or 403 unless the request carries the granted bearer token. With `resolve_only`

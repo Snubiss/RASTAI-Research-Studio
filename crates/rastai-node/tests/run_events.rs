@@ -31,6 +31,7 @@ mod on_linux {
     use rastai_core::ids::{IdPrefix, new_id};
     use rastai_core::paths::{DataPaths, node_socket_path, run_dir, run_events_log_path, worker_host_socket_path};
     use rastai_node::error::NodeError;
+    use rastai_node::jobs::download_job::production_download_job_options;
     use rastai_node::jobs::job_file::{JobFile, write_job_file};
     use rastai_node::jobs::signals::read_process_identity;
     use rastai_node::jobs::supervisor::{JobEnvironment, JobOptions};
@@ -129,6 +130,7 @@ exec sleep 60
                 environment_id: ENVIRONMENT_ID.to_string(),
                 folder: environment_folder,
             }],
+            downloads: production_download_job_options(),
         };
         start_node(options).await
     }

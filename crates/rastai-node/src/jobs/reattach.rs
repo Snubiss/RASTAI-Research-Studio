@@ -21,8 +21,12 @@
 //! final.
 //!
 //! A `job.json` that can't be read, or whose ids aren't ids, is logged and left alone: nothing in it can be trusted
-//! enough to signal or to end. Not here yet: leases restored from `granted_leases` (M3), sandboxes adopted (M5), and
-//! the node-native kinds (`download`, `transfer`: `RRS-J3004`, M2 and M9).
+//! enough to signal or to end.
+//!
+//! A node-native `download` job ran inside the node and died with it, so it is never reattached: it ends `failed`
+//! with the info `RRS-J3004`, and a new job with the same arguments resumes from its partial files (contracts 4.4 and
+//! 9.1; platform flow 2.3). Not here yet: leases restored from `granted_leases` (M3), sandboxes adopted (M5), and the
+//! node-native `transfer` kind (M9).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,11 +39,14 @@ use rastai_diag::logger::log_warn;
 use rastai_proto::common::v1::JobState;
 use rastai_proto::node::v1::{JobKind, JobSpec};
 
+use crate::jobs::download_job::lost_with_node_outcome;
 use crate::jobs::exit_cause::NodeKill;
 use crate::jobs::job_file::{JOB_FILE, JobFile, read_job_file, recorded_process};
 use crate::jobs::log_lines::{JobLogs, STDERR_LOG_FILE, STDOUT_LOG_FILE, follow_job_logs};
 use crate::jobs::signals::{ProcessIdentity, is_running_process};
-use crate::jobs::supervisor::{adopt_reattached_job, finish_vanished_job, job_has_ended, job_state, kill_job_group};
+use crate::jobs::supervisor::{
+    adopt_reattached_job, finish_job, finish_vanished_job, job_has_ended, job_state, kill_job_group,
+};
 use crate::node::NodeState;
 
 /// How long a reattached job's worker has to register again (contracts 15.10; `rastai_worker` retries for as long).
@@ -64,7 +71,12 @@ pub async fn reattach_jobs(state: &Arc<NodeState>) {
     let found = tokio::task::spawn_blocking(move || find_unfinished_jobs(&runs_folder)).await;
     let unfinished = found.unwrap_or_default();
     for job in unfinished {
-        reattach_job(state, job);
+        let spec = reattached_spec(&job.job_file);
+        if spec.kind() == JobKind::Download {
+            end_lost_download(state, &spec, &job.job_file).await;
+        } else {
+            reattach_job(state, job);
+        }
     }
 }
 
@@ -159,6 +171,26 @@ fn reattached_spec(job_file: &JobFile) -> JobSpec {
 fn job_kind_from_name(name: &str) -> JobKind {
     let enum_name = format!("{JOB_KIND_NAME_PREFIX}{}", name.to_ascii_uppercase());
     JobKind::from_str_name(&enum_name).unwrap_or(JobKind::Unspecified)
+}
+
+/// A download job from before the restart: entered in the table, then ended `failed` with `RRS-J3004` before the node
+/// serves, so a new job for the same run is admitted at once. The terminal `job.json` is written with an fsync, off
+/// the runtime's threads.
+async fn end_lost_download(state: &Arc<NodeState>, spec: &JobSpec, job_file: &JobFile) {
+    if !adopt_reattached_job(state, spec, job_file, None) {
+        return;
+    }
+    let ending_state = Arc::clone(state);
+    let job_id = spec.job_id.clone();
+    let ended =
+        tokio::task::spawn_blocking(move || finish_job(&ending_state, &job_id, lost_with_node_outcome(&job_id), None))
+            .await;
+    if let Err(error) = ended {
+        log_warn(
+            "ending a download job lost with the node failed",
+            &[("job_id", &spec.job_id), ("reason", &error.to_string())],
+        );
+    }
 }
 
 /// A gone job's end reads the run's whole log and writes `job.json`: blocking file work, off the runtime's threads.

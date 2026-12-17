@@ -31,6 +31,8 @@ const WHOAMI_PATH: &str = "/api/whoami-v2";
 const BEARER_PREFIX: &str = "Bearer ";
 /// What the listing's `gated` says for a gated repository; the Hub says "auto" or "manual".
 const GATED_MODE: &str = "manual";
+/// How long a stalled answer holds its connection open: longer than any test, which kills or cancels the client first.
+const STALL_SECONDS: u64 = 600;
 
 /// How a file answers instead of with its bytes: with a 302, as the Hub does for an LFS file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +62,9 @@ pub struct FakeFile {
     pub drop_after: Option<usize>,
     /// Whether every request drops (true), or only the first (false).
     pub drop_every_time: bool,
+    /// Whether a dropping answer stalls instead: it sends its `drop_after` bytes and then holds the connection open
+    /// without sending more, so the client is caught mid-file (the kill -9 and cancel tests).
+    pub stalls_at_drop: bool,
     /// Whether the file answers a Range request with the whole file (200) instead of the rest (206).
     pub ignores_range: bool,
     /// Whether a 206 names a Content-Range that starts one byte after the one it sent. The body is still the rest of
@@ -79,6 +84,7 @@ impl FakeFile {
             listed_sha256: Some(digest),
             drop_after: None,
             drop_every_time: false,
+            stalls_at_drop: false,
             ignores_range: false,
             wrong_content_range: false,
             redirect: Redirect::None,
@@ -330,6 +336,8 @@ struct Answer {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     send_body_bytes: usize,
+    /// Hold the connection open after the bytes sent, instead of closing it.
+    stall: bool,
 }
 
 /// A HEAD answers like a GET with the same headers and no body.
@@ -531,6 +539,7 @@ fn redirect_answer(location: Option<String>) -> Answer {
         headers,
         body: Vec::new(),
         send_body_bytes: 0,
+        stall: false,
     }
 }
 
@@ -556,11 +565,13 @@ fn file_body_answer(repo_name: &str, file: &FakeFile, request: &RecordedRequest,
         headers.push(("Content-Range".to_string(), format!("bytes {start}-{last}/{total}")));
     }
     let send_body_bytes = drop_point(repo_name, file, state, body.len());
+    let stall = file.stalls_at_drop && send_body_bytes < body.len();
     Answer {
         status,
         headers,
         body,
         send_body_bytes,
+        stall,
     }
 }
 
@@ -632,6 +643,7 @@ fn json_answer(body: Vec<u8>) -> Answer {
         headers,
         body,
         send_body_bytes,
+        stall: false,
     }
 }
 
@@ -641,6 +653,7 @@ fn status_only(status: u16) -> Answer {
         headers: vec![("Content-Length".to_string(), "0".to_string())],
         body: Vec::new(),
         send_body_bytes: 0,
+        stall: false,
     }
 }
 
@@ -652,6 +665,10 @@ async fn write_answer(socket: &mut TcpStream, answer: Answer) -> std::io::Result
     head.push_str("Connection: close\r\n\r\n");
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(&answer.body[..answer.send_body_bytes]).await?;
+    if answer.stall {
+        socket.flush().await?;
+        tokio::time::sleep(std::time::Duration::from_secs(STALL_SECONDS)).await;
+    }
     socket.shutdown().await
 }
 

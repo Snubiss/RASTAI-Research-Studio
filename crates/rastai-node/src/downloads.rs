@@ -1,5 +1,5 @@
 //! The in-house Hugging Face Hub client (contracts 2.5; layout rust-node-gateway-proto.md 7.9): the downloader core of
-//! M2-17, part 1. `download_model` lists a repository at a revision, then fetches each file into the cache's `blobs/`
+//! M2-17. The node-native `download` job that drives it is `jobs/download_job.rs`. `download_model` lists a repository at a revision, then fetches each file into the cache's `blobs/`
 //! as `<name>.incomplete`, resuming from that file's length with a Range request after an interruption. An LFS file is
 //! checked against its SHA-256 and renamed to its blob name, and the snapshot link is made. The per-file lock is
 //! huggingface_hub's, so a Rastai job and a notebook downloading the same file take turns instead of writing one
@@ -7,21 +7,21 @@
 //!
 //! The Hub's HTTP comes through rastai-transport's `http_client`, the one HTTP wrapper. A file's answer may redirect to
 //! a CDN host (the Hub does for LFS files); the CDN request has its own egress tag and never carries the token. The
-//! token comes in through `HfTokenSource`; this module never stores it.
-//!
-//! Not in this module yet (M2-17 part 2, after M2-18): the node-native `download` job (`JobKind::Download`), the
-//! production `HF_HUB_OFFLINE` reader that job uses, the `download.progress` the job publishes on WatchLive (the
-//! observer below is built and not yet driven by a job), the RRS-N3010 note on a job, `download.finished`, and
-//! `GetSecret` filling `HfTokenSource` (until then `NoHfToken` answers none).
+//! token comes in through `HfTokenSource`, asked again before every request to the Hub so a source can renew one that
+//! is about to expire; this module never stores it.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rastai_core::paths::hf_lock_path;
 use rastai_core::time::now_unix_ms;
+use rastai_diag::diagnostic::diagnostic;
+use rastai_diag::logger::log_diagnostic;
 use rastai_proto::events::v1::DownloadProgress;
 use rastai_proto::node::v1::{LiveEvent, live_event};
 use rastai_store::disk_space::check_free_space;
@@ -57,6 +57,8 @@ pub const HF_CDN_EGRESS_PURPOSE: &str = "hf_cdn_download";
 pub const HF_HUB_OFFLINE_VARIABLE: &str = "HF_HUB_OFFLINE";
 /// The words huggingface_hub accepts as "on" in HF_HUB_OFFLINE.
 const OFFLINE_WORDS: &[&str] = &["1", "on", "yes", "true"];
+/// The note of a file that waited for another program's lock (contracts 10.3).
+const WAITING_FOR_LOCK_CODE: &str = "RRS-N3010";
 /// The most redirects one request follows. The Hub answers a file with one redirect to its CDN, so this is generous.
 pub(crate) const HF_REDIRECT_LIMIT: u32 = 5;
 /// Progress is published at the start, at the end, and once per this many bytes between them. One event per HTTP
@@ -129,7 +131,8 @@ pub struct DownloadOptions {
     pub egress: Option<EgressTag>,
     /// The hub cache folder (`hf_cache_dir`, or the `hf.cache_dir` setting).
     pub cache_root: PathBuf,
-    /// Offline mode: refuse before any request (`offline_requested` reads HF_HUB_OFFLINE and the setting).
+    /// Offline mode: refuse before any request. The job sets it from `offline_from_environment`, which reads
+    /// HF_HUB_OFFLINE and the `hf.offline` setting; `offline_requested` parses the variable's words.
     pub offline: bool,
     /// `storage.free_space_margin_bytes`: the disk must keep this much free after the download.
     pub free_space_margin_bytes: u64,
@@ -200,7 +203,11 @@ impl DownloadObserver for LiveDownloadObserver {
         publish_live_event(&self.hub, event);
     }
 
-    fn waiting_for_lock(&self, _file_name: &str) {}
+    /// The wait is logged with RRS-N3010 at once; the job's outcome carries the same code as its note.
+    fn waiting_for_lock(&self, file_name: &str) {
+        let waiting = diagnostic(WAITING_FOR_LOCK_CODE, &[("file_name", file_name)]);
+        log_diagnostic(&waiting, &[("job_id", &self.job_id)]);
+    }
 }
 
 /// Whether a progress report goes out: the first one, the last one, and one per step of bytes in between. A value
@@ -228,21 +235,25 @@ pub fn live_download_progress(job_id: &str, model_ref: &str, bytes_done: u64, by
     }
 }
 
-/// Where the Hugging Face token comes from. M2-17's second part fills this from `NodeHubService.GetSecret` (purpose
-/// `hf_download`, which the daemon answers since M2-18) for one job, and the value never reaches job.json, a log or an
-/// event. Until then `NoHfToken` answers none, so only public repositories download. The generated
-/// `GetSecretResponse` derives Debug, which prints `value`: the code that fills this must never log or format that
-/// response, only take its `value` out of it.
+/// What `HfTokenSource::hf_token` returns: the token, or None, once the source has it. A source may have to ask the
+/// daemon first, so the answer is a future; it is boxed so that `download_model` can take any source as `&dyn`.
+pub type HfTokenFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
+
+/// Where the Hugging Face token comes from. The `download` job's source (jobs/download_job.rs, M2-17 part 2) asks
+/// `NodeHubService.GetSecret` for `hf_download` and asks again when the value it holds is about to expire; the value
+/// never reaches job.json, a log, an event or an error. `download_model` asks before every request to the Hub. The
+/// generated `GetSecretResponse` derives Debug, which prints `value`: a source never logs or formats that response,
+/// it only takes the `value` out of it.
 pub trait HfTokenSource: Send + Sync {
-    fn hf_token(&self) -> Option<String>;
+    fn hf_token(&self) -> HfTokenFuture<'_>;
 }
 
-/// The token source until M2-18: no token.
+/// A source with no token: public repositories only. The daemon's own Hub requests and the tests use it.
 pub struct NoHfToken;
 
 impl HfTokenSource for NoHfToken {
-    fn hf_token(&self) -> Option<String> {
-        None
+    fn hf_token(&self) -> HfTokenFuture<'_> {
+        Box::pin(async { None })
     }
 }
 
@@ -255,6 +266,13 @@ pub fn offline_requested(environment_value: Option<&str>, setting_on: bool) -> b
         Some(value) => OFFLINE_WORDS.iter().any(|word| value.trim().eq_ignore_ascii_case(word)),
         None => false,
     }
+}
+
+/// Offline mode for a download job: the `hf.offline` setting, or HF_HUB_OFFLINE in the node's own environment (contracts
+/// 8.1: `HF_HUB_OFFLINE=1` is honored). Read when the job starts, so a change applies to the next job.
+pub fn offline_from_environment(setting_on: bool) -> bool {
+    let value = std::env::var(HF_HUB_OFFLINE_VARIABLE).ok();
+    offline_requested(value.as_deref(), setting_on)
 }
 
 /// The Hub the node downloads from in production.
@@ -384,17 +402,33 @@ pub async fn download_model(
             repository: request.model_ref.clone(),
         });
     }
+    // The token is asked for again before each request (`with_token`), so this one carries none.
     let access = HubAccess {
         hub: options.hub.clone(),
         egress: options.egress.clone(),
-        token: tokens.hf_token(),
+        token: None,
     };
-    let listing = fetch_listing(request, &access).await?;
+    let listing = fetch_listing(request, &with_token(&access, tokens).await).await?;
     let files = select_files(&listing, &request.only_files, &request.model_ref)?;
     let repo_dir = hf_cache::repo_dir(&options.cache_root, &request.model_ref);
     fs::create_dir_all(&repo_dir).map_err(|error| cache_error(&repo_dir, error))?;
     check_disk(&repo_dir, &files, options)?;
-    download_files(request, options, &access, observer, &listing, &files).await
+    let parts = DownloadParts {
+        options,
+        access: &access,
+        observer,
+        tokens,
+    };
+    download_files(request, &parts, &listing, &files).await
+}
+
+/// The Hub access of one request: the download's, with the token the source answers now.
+async fn with_token(access: &HubAccess, tokens: &dyn HfTokenSource) -> HubAccess {
+    HubAccess {
+        hub: access.hub.clone(),
+        egress: access.egress.clone(),
+        token: tokens.hf_token().await,
+    }
 }
 
 /// Refuses a repository id or revision that would leave the cache folder. The Hub's names are checked when listed.
@@ -454,15 +488,23 @@ fn bytes_still_needed(repo_dir: &Path, files: &[RepoFile]) -> io::Result<u64> {
     Ok(needed)
 }
 
+/// Everything one download shares across its files.
+struct DownloadParts<'a> {
+    options: &'a DownloadOptions,
+    access: &'a HubAccess,
+    observer: &'a dyn DownloadObserver,
+    tokens: &'a dyn HfTokenSource,
+}
+
 /// Fetches each file in turn and links its snapshot, then writes the revision's ref.
 async fn download_files(
     request: &DownloadRequest,
-    options: &DownloadOptions,
-    access: &HubAccess,
-    observer: &dyn DownloadObserver,
+    parts: &DownloadParts<'_>,
     listing: &RepoListing,
     files: &[RepoFile],
 ) -> Result<DownloadOutcome, NodeError> {
+    let options = parts.options;
+    let observer = parts.observer;
     let repo_dir = hf_cache::repo_dir(&options.cache_root, &request.model_ref);
     let repo_dir = repo_dir.as_path();
     let bytes_total = files.iter().fold(0u64, |total, file| total.saturating_add(file.size));
@@ -477,8 +519,9 @@ async fn download_files(
     for file in files {
         let job = FileJob {
             options,
-            access,
+            access: parts.access,
             observer,
+            tokens: parts.tokens,
             model_ref: &request.model_ref,
             commit: &listing.commit,
             file,
@@ -542,6 +585,7 @@ struct FileJob<'a> {
     options: &'a DownloadOptions,
     access: &'a HubAccess,
     observer: &'a dyn DownloadObserver,
+    tokens: &'a dyn HfTokenSource,
     model_ref: &'a str,
     commit: &'a str,
     file: &'a RepoFile,
@@ -675,8 +719,9 @@ async fn fetch_attempt(job: &FileJob<'_>, incomplete: &Path) -> Result<(), NodeE
     }
     let offset = if have > 0 { Some(have) } else { None };
     let path = resolve_path(job.model_ref, job.commit, &job.file.name);
-    let route = hub_route(job.access, path);
-    let mut stream = open_hub_stream(job.access, route, offset, HUB_CHUNK_TIMEOUT_MS, &job.file.name).await?;
+    let access = with_token(job.access, job.tokens).await;
+    let route = hub_route(&access, path);
+    let mut stream = open_hub_stream(&access, route, offset, HUB_CHUNK_TIMEOUT_MS, &job.file.name).await?;
     check_file_status(job, incomplete, stream.status)?;
     check_range_start(stream.status, &stream.headers, offset)?;
     // A server that ignored the Range header sends the whole file again: the partial file starts over.
