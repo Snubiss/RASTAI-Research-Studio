@@ -509,6 +509,8 @@ mod tests {
             head_dim: 8,
             window: None,
             qk_norm: false,
+            qk_norm_scale_offset: false,
+            score_scale: None,
             rope: None,
         };
         assert_eq!(attention_shape(&attention, &[1, 6, 16]), Ok(vec![1, 6, 16]));

@@ -521,6 +521,10 @@ class AttentionAttributes:
     window: int | None = None
     # Whether queries and keys are RMS-normalized per head before rotation; false by default.
     qk_norm: bool | None = None
+    # With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores it; false by default.
+    qk_norm_scale_offset: bool | None = None
+    # Multiplies the query-key scores before the softmax; one over the square root of head_dim when left out.
+    score_scale: float | None = None
     # Rotary position embedding of queries and keys; none when left out.
     rope: RopeSettings | None = None
 
@@ -535,6 +539,8 @@ def attention_attributes_from_json(data: dict[str, Any]) -> AttentionAttributes:
         head_dim=data["head_dim"],
         window=None if "window" not in data else data["window"],
         qk_norm=None if "qk_norm" not in data else data["qk_norm"],
+        qk_norm_scale_offset=None if "qk_norm_scale_offset" not in data else data["qk_norm_scale_offset"],
+        score_scale=None if "score_scale" not in data else data["score_scale"],
         rope=None if "rope" not in data else rope_settings_from_json(data["rope"]),
     )
 
@@ -552,6 +558,10 @@ def attention_attributes_to_json(value: AttentionAttributes) -> dict[str, Any]:
         data["window"] = value.window
     if value.qk_norm is not None:
         data["qk_norm"] = value.qk_norm
+    if value.qk_norm_scale_offset is not None:
+        data["qk_norm_scale_offset"] = value.qk_norm_scale_offset
+    if value.score_scale is not None:
+        data["score_scale"] = value.score_scale
     if value.rope is not None:
         data["rope"] = rope_settings_to_json(value.rope)
     return data
@@ -568,7 +578,7 @@ class FeedForwardAttributes:
     # Size of the hidden layer between its projections.
     intermediate_size: int
     # The function on the up projection (dense) or the gate (gated).
-    activation: Literal["relu", "gelu", "silu", "tanh", "sigmoid"]
+    activation: Literal["relu", "gelu", "silu", "tanh", "sigmoid", "gelu_tanh"]
 
 
 def feed_forward_attributes_from_json(data: dict[str, Any]) -> FeedForwardAttributes:
@@ -782,8 +792,8 @@ def dropout_attributes_to_json(value: DropoutAttributes) -> dict[str, Any]:
 class ActivationAttributes:
     "activation: an elementwise function; the shape is unchanged."
 
-    # relu, gelu, silu, tanh or sigmoid.
-    function: Literal["relu", "gelu", "silu", "tanh", "sigmoid"]
+    # relu, gelu, silu, tanh, sigmoid or gelu_tanh (GELU with the tanh approximation).
+    function: Literal["relu", "gelu", "silu", "tanh", "sigmoid", "gelu_tanh"]
 
 
 def activation_attributes_from_json(data: dict[str, Any]) -> ActivationAttributes:

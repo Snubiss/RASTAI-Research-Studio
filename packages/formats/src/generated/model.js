@@ -133,6 +133,8 @@
  * @property {number} head_dim Size of each head.
  * @property {number} [window] Tokens a sliding layer looks back over; required for sliding and left out otherwise.
  * @property {boolean} [qk_norm] Whether queries and keys are RMS-normalized per head before rotation; false by default.
+ * @property {boolean} [qk_norm_scale_offset] With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores it; false by default.
+ * @property {number} [score_scale] Multiplies the query-key scores before the softmax; one over the square root of head_dim when left out.
  * @property {RopeSettings} [rope] Rotary position embedding of queries and keys; none when left out.
  */
 
@@ -142,7 +144,7 @@
  * @property {"dense" | "gated"} variant dense (up, activation, down) or gated (activated gate times up, then down).
  * @property {number} hidden_size Size of its input and output.
  * @property {number} intermediate_size Size of the hidden layer between its projections.
- * @property {"relu" | "gelu" | "silu" | "tanh" | "sigmoid"} activation The function on the up projection (dense) or the gate (gated).
+ * @property {"relu" | "gelu" | "silu" | "tanh" | "sigmoid" | "gelu_tanh"} activation The function on the up projection (dense) or the gate (gated).
  */
 
 /**
@@ -196,7 +198,7 @@
 /**
  * activation: an elementwise function; the shape is unchanged.
  * @typedef {object} ActivationAttributes
- * @property {"relu" | "gelu" | "silu" | "tanh" | "sigmoid"} function relu, gelu, silu, tanh or sigmoid.
+ * @property {"relu" | "gelu" | "silu" | "tanh" | "sigmoid" | "gelu_tanh"} function relu, gelu, silu, tanh, sigmoid or gelu_tanh (GELU with the tanh approximation).
  */
 
 /**
