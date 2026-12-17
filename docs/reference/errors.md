@@ -2665,8 +2665,8 @@ Source: `catalog/errors/RRS-M.json`.
 
 - **Severity:** error
 - **Message:** The weight index {file_name} can't be read: {reason}.
-- **In plain words:** The file that lists this model's weight pieces is damaged.
-- **Fix:** Download the model again.
+- **In plain words:** The file that lists this model's weight pieces can't be used: it isn't valid, it is too large, it lists too many pieces, or it names a piece in a way Rastai doesn't allow.
+- **Fix:** Read the reason in the message. A damaged index comes back whole with a fresh download of the model; an index that is too large or names its pieces in a refused way comes that way from the model's publisher, and that model can't be loaded as it is.
 
 <a id="rrs-m2007"></a>
 
