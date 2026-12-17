@@ -12,6 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
 import type { ResourceRequest } from "../../common/v1/resources_pb.js";
 import type { JobState } from "../../common/v1/states_pb.js";
 import type { Diagnostic } from "../../common/v1/diagnostic_pb.js";
+import type { DownloadFinished } from "../../events/v1/payloads_pb.js";
 
 /**
  * Describes the file rastai/node/v1/jobs.proto.
@@ -158,6 +159,15 @@ export declare type JobInfo = Message<"rastai.node.v1.JobInfo"> & {
    * @generated from field: rastai.common.v1.Diagnostic last_error = 9;
    */
   lastError?: Diagnostic | undefined;
+
+  /**
+   * A download job's outcome once it has ended (contracts 4.4, "The node-native download job"): the download.finished
+   * payload, carried in every heartbeat like the job's state, from which the daemon writes download.finished. Unset
+   * for every other kind, and for a download job that ended before it began.
+   *
+   * @generated from field: rastai.events.v1.DownloadFinished download_finished = 10;
+   */
+  downloadFinished?: DownloadFinished | undefined;
 };
 
 /**
