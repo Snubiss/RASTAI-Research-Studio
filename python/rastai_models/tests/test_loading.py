@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 import torch
 from rastai_formats.generated.model import ModelSpec, model_spec_from_json
+from rastai_models.compiler import compiled_model
 from rastai_models.compiler.compile import META_DEVICE
 from rastai_models.compiler.weights import check_dtype_kind
 from rastai_models.io.weight_files import INDEX_FILE_NAME, SINGLE_FILE_NAME, is_plain_shard_name
@@ -430,6 +431,10 @@ def test_an_index_listing_a_tensor_its_shard_lacks_is_refused(sharded_folder, fi
         "CON.safetensors",
         "nul.safetensors",
         "com1.x.safetensors",
+        "COM\u00b9.safetensors",
+        "com\u00b2.safetensors",
+        "LPT\u00b3.x.safetensors",
+        "lpt\u00b9 .safetensors",
         "LPT9 .safetensors",
         " model.safetensors",
         "model .safetensors",
@@ -456,6 +461,7 @@ def test_a_shard_name_that_isnt_a_plain_file_name_is_refused(sharded_folder, fix
         "consolidated.safetensors",
         "console.safetensors",
         "com10.safetensors",
+        "COM\u2074.safetensors",
         "modèle-1.safetensors",
         "model 1.safetensors",
     ],
@@ -647,9 +653,36 @@ def test_prepare_refuses_a_model_bound_to_another_device(fixtures_folder, monkey
     model = compile_model(decoder_spec(fixtures_folder), "cpu", DTYPE)
     for op_module in model.op_modules:
         monkeypatch.setattr(op_module, "prepare", lambda device: None)
-    with pytest.raises(ValueError, match="aren't on cuda"):
+    monkeypatch.setattr(compiled_model, "current_cuda_index", lambda: 0)
+    with pytest.raises(ValueError, match="aren't on cuda:0"):
         model.prepare("cuda")
     model.prepare("cpu")
+
+
+def test_an_index_less_cuda_device_is_the_current_one(monkeypatch) -> None:
+    """No GPU needed: the current-index lookup is patched, and the comparison takes torch.device values only."""
+    monkeypatch.setattr(compiled_model, "current_cuda_index", lambda: 1)
+    assert compiled_model.resolve_device("cuda") == torch.device("cuda", 1)
+    assert compiled_model.resolve_device("cuda:0") == torch.device("cuda", 0)
+
+
+def test_cpu_and_meta_resolve_without_calling_into_cuda(monkeypatch) -> None:
+    def no_cuda() -> int:
+        raise AssertionError("cuda was asked for its current device")
+
+    monkeypatch.setattr(compiled_model, "current_cuda_index", no_cuda)
+    assert compiled_model.resolve_device("cpu") == torch.device("cpu")
+    assert compiled_model.resolve_device(META_DEVICE) == torch.device(META_DEVICE)
+
+
+def test_a_model_bound_to_one_gpu_doesnt_pass_for_the_current_one(monkeypatch) -> None:
+    """A tensor on cuda:1, prepared for `cuda` while cuda:0 is current, is on another device."""
+    monkeypatch.setattr(compiled_model, "current_cuda_index", lambda: 0)
+    wanted = compiled_model.resolve_device("cuda")
+    assert not compiled_model.is_on_device(torch.device("cuda", 1), wanted)
+    assert compiled_model.is_on_device(torch.device("cuda", 0), wanted)
+    assert not compiled_model.is_on_device(torch.device("cpu"), wanted)
+    assert compiled_model.is_on_device(torch.device("cpu"), compiled_model.resolve_device("cpu"))
 
 
 def test_bind_weights_needs_a_device_for_a_meta_model_and_none_for_a_real_one(sharded_folder, fixtures_folder):
