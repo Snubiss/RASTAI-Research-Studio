@@ -57,6 +57,7 @@ PICKLE_ONLY_CODE = "RRS-M2005"
 INDEX_UNREADABLE_CODE = "RRS-M2006"
 INDEX_MISMATCH_CODE = "RRS-M2007"
 NO_FAMILY_CODE = "RRS-M1001"
+CONFIG_UNREADABLE_CODE = "RRS-M1004"
 # The tensor TransposingFamily stores transposed: [hidden, vocabulary] on disk, [vocabulary, hidden] in the model.
 TRANSPOSED_NAME = "embed.weight"
 # The memory test's model: many equal layers, so the largest tensor is small beside the whole.
@@ -380,7 +381,14 @@ def test_a_folder_with_only_pickle_weights_is_refused(tmp_path, fixtures_folder)
     assert load_code(tmp_path, decoder_spec(fixtures_folder)) == PICKLE_ONLY_CODE
 
 
-def test_a_folder_without_a_spec_has_no_family_yet(sharded_folder) -> None:
+def test_a_folder_without_a_spec_or_a_config_is_refused(sharded_folder) -> None:
+    with pytest.raises(ModelError) as raised:
+        load_model(sharded_folder, "cpu", DTYPE)
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+
+
+def test_a_folder_whose_config_no_family_claims_has_no_family(sharded_folder) -> None:
+    (sharded_folder / "config.json").write_text(json.dumps({"model_type": "not_a_family"}), encoding="utf-8")
     with pytest.raises(ModelError) as raised:
         load_model(sharded_folder, "cpu", DTYPE)
     assert raised.value.code == NO_FAMILY_CODE

@@ -64,6 +64,27 @@
       "output_shapes": [[1, 6, 16]],
       "parameter_count": 768,
       "flops": 11520
+    },
+    {
+      "name": "sliding_gemma3_norms_and_score_scale",
+      "attributes": {
+        "variant": "sliding",
+        "hidden_size": 16,
+        "head_count": 2,
+        "kv_head_count": 1,
+        "head_dim": 8,
+        "window": 4,
+        "qk_norm": true,
+        "qk_norm_scale_offset": true,
+        "score_scale": 0.25,
+        "rope": {
+          "base": 10000
+        }
+      },
+      "input_shapes": [[1, 6, 16]],
+      "output_shapes": [[1, 6, 16]],
+      "parameter_count": 784,
+      "flops": 11520
     }
   ]
 }

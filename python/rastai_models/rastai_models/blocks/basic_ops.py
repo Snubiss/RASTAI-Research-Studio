@@ -12,6 +12,16 @@ from rastai_models.blocks.op_module import OpModule
 from rastai_models.forward_context import ForwardContext
 
 DEFAULT_CONCAT_AXIS = -1
+# torch's name for GELU's tanh approximation (Hugging Face's gelu_pytorch_tanh, which Gemma uses).
+TANH_APPROXIMATION = "tanh"
+
+
+def gelu_tanh(values: torch.Tensor) -> torch.Tensor:
+    """GELU with the tanh approximation: `gelu_tanh` (contracts 5.3). Gemma's feed-forward layers were trained with it,
+    and the exact `gelu` differs from it in the fourth decimal."""
+    return functional.gelu(values, approximate=TANH_APPROXIMATION)
+
+
 # Each `function` attribute value and the elementwise function it names.
 ACTIVATION_FUNCTIONS = {
     "relu": functional.relu,
@@ -19,6 +29,7 @@ ACTIVATION_FUNCTIONS = {
     "silu": functional.silu,
     "tanh": torch.tanh,
     "sigmoid": torch.sigmoid,
+    "gelu_tanh": gelu_tanh,
 }
 
 
