@@ -5,8 +5,13 @@
 //! How the Hub's answers map (flow 1.4, orchestrator decisions of 2026-10-14 and -15 on issue #74): 401 is
 //! `RRS-N3007`; 429, 5xx or a connection that fails is `RRS-N3014` (nothing changed, try again), never `RRS-N3007`;
 //! any 3xx on whoami or the metadata is `RRS-N3015`, because those are API calls the Hub answers itself. On the
-//! license probe, a HEAD on one file, a redirect means access granted: the Hub redirects a file to its CDN only after
-//! its access check. A 403 there is "not accepted yet", which the caller turns into `RRS-N3005`.
+//! license probe, a HEAD on one file the metadata lists (an LFS file when there is one), a redirect whose Location
+//! leaves the Hub's host means access granted: the Hub redirects a file to its CDN only after its access check. A
+//! redirect that stays on the Hub (a renamed repository, say) says nothing about access and is `RRS-N3015`; no
+//! redirect is followed. A 403 there is "not accepted yet", which the caller answers with `accepted: false`.
+//!
+//! Every answer is read through the streaming client with a cap (`HUB_ANSWER_LIMIT_BYTES`): an answer past it is
+//! `RRS-N3014`, so a broken or hostile endpoint can't grow the daemon's memory.
 //!
 //! The token goes in the Authorization header of a request to the Hub and nowhere else: no error, reason or log here
 //! holds it, and `HttpRequest`'s Debug prints the header redacted.
@@ -15,9 +20,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use rastai_transport::error::TransportError;
-use rastai_transport::http_client::{EgressTag, HttpRequest, HttpResponse, HttpTarget, send_request};
+use rastai_transport::http_client::{EgressTag, HttpRequest, HttpTarget, next_body_chunk, open_response_stream};
 
-use crate::downloads::percent_encode;
+use crate::downloads::{absolute_location, header_value, percent_encode};
 use crate::error::NodeError;
 use crate::hf_cache;
 
@@ -26,8 +31,11 @@ use crate::hf_cache;
 pub const HF_API_EGRESS_PURPOSE: &str = "hf_api";
 /// The Hub's "who am I" endpoint: the account a token belongs to.
 pub const HF_WHOAMI_PATH: &str = "/api/whoami-v2";
-/// The file the license probe asks for: every model repository has one, and a gated repository gates it.
+/// The file the license probe asks for when the metadata lists none: most model repositories have one, and a gated
+/// repository gates every file.
 pub const HF_LICENSE_PROBE_FILE: &str = "config.json";
+/// The most bytes of one Hub answer the daemon reads; whoami and a model's metadata are far smaller.
+pub const HUB_ANSWER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// The model page a license link falls back to (orchestrator decision 1 of 2026-10-14).
 pub const HF_MODEL_PAGE_PREFIX: &str = "https://huggingface.co/";
 const HUB_ACCOUNT_TIMEOUT_MS: u64 = 30_000;
@@ -40,6 +48,10 @@ const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_NOT_FOUND: u16 = 404;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 const UNPARSED_ANSWER_REASON: &str = "its answer didn't parse";
+const TOO_LARGE_ANSWER_REASON: &str = "its answer passed 4 MiB";
+const LOCATION_HEADER: &str = "location";
+/// The metadata query that lists each file with its LFS details, as the download's listing asks.
+const BLOBS_QUERY: &str = "?blobs=true";
 
 /// Where the Hub is and the egress tag its requests report under (required for HTTPS, RRS-N3008).
 #[derive(Debug, Clone)]
@@ -49,11 +61,21 @@ pub struct HubEndpoint {
 }
 
 /// What a repository's metadata says about its license. `license_link` is empty when the model card names none.
+/// `probe_file` is the file the license probe asks for: an LFS file the metadata lists, else its first file, else
+/// `HF_LICENSE_PROBE_FILE`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HubLicense {
     pub gated: bool,
     pub license: String,
     pub license_link: String,
+    pub probe_file: String,
+}
+
+/// A Hub answer read whole, within `HUB_ANSWER_LIMIT_BYTES`.
+struct HubAnswer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +90,16 @@ struct ModelInfoJson {
     gated: Value,
     #[serde(default, rename = "cardData")]
     card_data: Option<CardDataJson>,
+    #[serde(default)]
+    siblings: Vec<SiblingJson>,
+}
+
+#[derive(Deserialize)]
+struct SiblingJson {
+    rfilename: String,
+    /// Present for an LFS file when the metadata is asked with `blobs=true`.
+    #[serde(default)]
+    lfs: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -99,7 +131,7 @@ pub async fn read_hub_license(
 ) -> Result<HubLicense, NodeError> {
     check_repo_id(repo_id)?;
     let what = format!("the metadata of {repo_id}");
-    let path = format!("/api/models/{}", percent_encode(repo_id, true));
+    let path = format!("/api/models/{}{BLOBS_QUERY}", percent_encode(repo_id, true));
     let response = send_hub_request(hub_request(endpoint, "GET", path, token), &what).await?;
     match response.status {
         HTTP_OK => license_from_body(&response.body, &what),
@@ -111,25 +143,48 @@ pub async fn read_hub_license(
     }
 }
 
-/// True when the account of `token` may read the repository's files: the probe file answered, or redirected to the
-/// CDN. False on 403: the license isn't accepted yet, or the owner hasn't approved the request.
-pub async fn probe_license_access(endpoint: &HubEndpoint, token: &str, repo_id: &str) -> Result<bool, NodeError> {
+/// True when the account of `token` may read the repository's files: `probe_file` answered, or redirected off the
+/// Hub to its CDN. False on 403: the license isn't accepted yet, or the owner hasn't approved the request. A redirect
+/// that stays on the Hub is `RRS-N3015` and is never followed.
+pub async fn probe_license_access(
+    endpoint: &HubEndpoint,
+    token: &str,
+    repo_id: &str,
+    probe_file: &str,
+) -> Result<bool, NodeError> {
     check_repo_id(repo_id)?;
     let what = format!("the license check of {repo_id}");
     let path = format!(
-        "/{}/resolve/{MAIN_BRANCH}/{HF_LICENSE_PROBE_FILE}",
-        percent_encode(repo_id, true)
+        "/{}/resolve/{MAIN_BRANCH}/{}",
+        percent_encode(repo_id, true),
+        percent_encode(probe_file, true)
     );
     let response = send_hub_request(hub_request(endpoint, "HEAD", path, Some(token)), &what).await?;
     match response.status {
         HTTP_OK => Ok(true),
-        status if is_redirect(status) => Ok(true),
+        status if is_redirect(status) => redirect_leaves_the_hub(endpoint, &response.headers, &what),
         HTTP_FORBIDDEN => Ok(false),
         HTTP_NOT_FOUND => Err(NodeError::ModelNotFound {
             repository: repo_id.to_string(),
-            file_name: HF_LICENSE_PROBE_FILE.to_string(),
+            file_name: probe_file.to_string(),
         }),
         other => Err(api_status_error(other, &what)),
+    }
+}
+
+/// Access granted only when the Location names another host than the Hub: the CDN, which the Hub sends a file to
+/// after its access check. No Location, a path alone, or an address on the Hub itself is `RRS-N3015`.
+fn redirect_leaves_the_hub(
+    endpoint: &HubEndpoint,
+    headers: &[(String, String)],
+    what: &str,
+) -> Result<bool, NodeError> {
+    let target = header_value(headers, LOCATION_HEADER).and_then(absolute_location);
+    match target {
+        Some((target, _)) if target != endpoint.hub => Ok(true),
+        _ => Err(NodeError::HubApiRedirect {
+            request: what.to_string(),
+        }),
     }
 }
 
@@ -169,20 +224,54 @@ fn hub_request(endpoint: &HubEndpoint, method: &str, path: String, token: Option
     }
 }
 
-/// A connection that failed or timed out is a Hub out of reach (RRS-N3014). A refused egress tag keeps its own code:
+/// The whole answer, read within `HUB_ANSWER_LIMIT_BYTES` and the request's timeout. A connection that failed or
+/// timed out, or an answer past the cap, is a Hub out of reach (RRS-N3014). A refused egress tag keeps its own code:
 /// it is a bug, not a busy Hub.
-async fn send_hub_request(request: HttpRequest, what: &str) -> Result<HttpResponse, NodeError> {
-    match send_request(request).await {
-        Ok(response) => Ok(response),
-        Err(TransportError::ConnectionFailed { reason }) => Err(NodeError::HubUnavailable {
+async fn send_hub_request(request: HttpRequest, what: &str) -> Result<HubAnswer, NodeError> {
+    let timeout = std::time::Duration::from_millis(request.timeout_ms);
+    let timeout_ms = request.timeout_ms;
+    let read = match tokio::time::timeout(timeout, read_capped_answer(request)).await {
+        Ok(read) => read,
+        Err(_) => Err(TransportError::TimedOut { timeout_ms }),
+    };
+    match read {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => Err(NodeError::HubUnavailable {
+            request: what.to_string(),
+            reason: TOO_LARGE_ANSWER_REASON.to_string(),
+        }),
+        Err(error) => Err(hub_transport_error(error, what)),
+    }
+}
+
+/// The whole answer, or None as soon as its body passes `HUB_ANSWER_LIMIT_BYTES`.
+async fn read_capped_answer(request: HttpRequest) -> Result<Option<HubAnswer>, TransportError> {
+    let mut stream = open_response_stream(request).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = next_body_chunk(&mut stream).await? {
+        if body.len() + chunk.len() > HUB_ANSWER_LIMIT_BYTES {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(HubAnswer {
+        status: stream.status,
+        headers: stream.headers,
+        body,
+    }))
+}
+
+fn hub_transport_error(error: TransportError, what: &str) -> NodeError {
+    match error {
+        TransportError::ConnectionFailed { reason } => NodeError::HubUnavailable {
             request: what.to_string(),
             reason,
-        }),
-        Err(TransportError::TimedOut { timeout_ms }) => Err(NodeError::HubUnavailable {
+        },
+        TransportError::TimedOut { timeout_ms } => NodeError::HubUnavailable {
             request: what.to_string(),
             reason: format!("no answer within {timeout_ms} ms"),
-        }),
-        Err(other) => Err(NodeError::Transport(other)),
+        },
+        other => NodeError::Transport(other),
     }
 }
 
@@ -233,7 +322,18 @@ fn license_from_body(body: &[u8], what: &str) -> Result<HubLicense, NodeError> {
         gated,
         license,
         license_link,
+        probe_file: probe_file(&info.siblings),
     })
+}
+
+/// An LFS file the metadata lists (the Hub redirects it to the CDN once access is granted), else the first file
+/// listed, else `HF_LICENSE_PROBE_FILE`. A repository without `config.json` (GGUF only, say) still has a file to ask.
+fn probe_file(siblings: &[SiblingJson]) -> String {
+    let lfs_file = siblings.iter().find(|sibling| sibling.lfs.is_some());
+    match lfs_file.or(siblings.first()) {
+        Some(sibling) => sibling.rfilename.clone(),
+        None => HF_LICENSE_PROBE_FILE.to_string(),
+    }
 }
 
 /// A license id as text; a list of them joined with ", ".
@@ -272,6 +372,7 @@ mod tests {
             gated: true,
             license: "gemma".to_string(),
             license_link: String::new(),
+            probe_file: HF_LICENSE_PROBE_FILE.to_string(),
         };
         assert_eq!(
             license_page_link(&license, "google/gemma-3-1b-it"),
@@ -301,6 +402,43 @@ mod tests {
         assert!(!open.gated);
         assert_eq!(open.license, "mit, apache-2.0");
         assert_eq!(license_from_body(b"not json", "m").unwrap_err().code(), "RRS-N3014");
+    }
+
+    #[test]
+    fn the_probe_asks_for_an_lfs_file_then_the_first_file_then_config_json() {
+        let with_lfs = br#"{"siblings": [{"rfilename": ".gitattributes"}, {"rfilename": "model.gguf", "lfs": {}}]}"#;
+        assert_eq!(license_from_body(with_lfs, "m").unwrap().probe_file, "model.gguf");
+        let plain_only = br#"{"siblings": [{"rfilename": "README.md"}, {"rfilename": "tokenizer.json"}]}"#;
+        assert_eq!(license_from_body(plain_only, "m").unwrap().probe_file, "README.md");
+        let none_listed = br#"{"gated": "auto"}"#;
+        assert_eq!(
+            license_from_body(none_listed, "m").unwrap().probe_file,
+            HF_LICENSE_PROBE_FILE
+        );
+    }
+
+    #[test]
+    fn only_a_redirect_off_the_hub_grants_access() {
+        let endpoint = HubEndpoint {
+            hub: HttpTarget::Https {
+                host: "huggingface.co".to_string(),
+                port: 443,
+            },
+            egress: None,
+        };
+        let located = |location: &str| vec![("Location".to_string(), location.to_string())];
+        let cdn = located("https://cdn-lfs.huggingface.co/repos/ab/cd/file");
+        assert!(redirect_leaves_the_hub(&endpoint, &cdn, "probe").unwrap());
+        for staying in [
+            "https://huggingface.co/new/name/resolve/main/x",
+            "/new/name/resolve/main/x",
+            "",
+        ] {
+            let refused = redirect_leaves_the_hub(&endpoint, &located(staying), "probe").unwrap_err();
+            assert_eq!(refused.code(), crate::error::CODE_HUB_API_REDIRECT, "{staying}");
+        }
+        let no_location = redirect_leaves_the_hub(&endpoint, &[], "probe").unwrap_err();
+        assert_eq!(no_location.code(), crate::error::CODE_HUB_API_REDIRECT);
     }
 
     #[test]

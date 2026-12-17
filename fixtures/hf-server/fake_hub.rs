@@ -1,13 +1,14 @@
 //! A local fake of the Hugging Face Hub endpoints the node's downloader and the daemon's sign-in use (layout
 //! rust-node-gateway-proto.md 7.9), served over plain HTTP on 127.0.0.1 so no test reaches the network. It answers the
 //! file listing (`GET /api/models/<repo>` and `GET /api/models/<repo>/revision/<revision>`, with `gated` and the
-//! license's `cardData`), file bytes (`GET` or `HEAD /<repo>/resolve/<revision>/<file>`, with a Range request resumed as
-//! 206) and the account of a token (`GET /api/whoami-v2`). Every request is recorded, so a test
-//! can check what was asked for and what was not. A file can answer with a redirect (a CDN, no Location, or a loop), as
-//! the Hub does for an LFS file; the CDN a redirect names is a second fake that serves the same files under `/fake-cdn/`.
+//! license's `cardData`), file bytes (`GET` or `HEAD /<repo>/resolve/<revision>/<file>`, with a Range request
+//! resumed as 206) and the account of a token (`GET /api/whoami-v2`). Every request is recorded, so a test can check
+//! what was asked for and what was not. A file can answer with a redirect (a CDN, no Location, or a loop), as the
+//! Hub does for an LFS file; the CDN a redirect names is a second fake that serves the same files under `/fake-cdn/`.
+//! A test can also make every answer a status alone, or a body too large for the daemon to read.
 //!
-//! The tests include this file with `#[path]` (rastai-node's tests/downloads.rs, rastai-server's tests/secrets.rs): it is test code, not part of the node. Names
-//! are plain ASCII, so there is no percent-decoding here.
+//! The tests include this file with `#[path]` (rastai-node's tests/downloads.rs, rastai-server's tests/secrets.rs):
+//! it is test code, not part of the node. Names are plain ASCII, so there is no percent-decoding here.
 #![allow(clippy::unwrap_used)]
 
 use std::collections::HashSet;
@@ -140,6 +141,8 @@ struct FakeState {
     /// When set, every request gets this status and nothing else: a busy Hub (429), a broken one (5xx), a redirect
     /// with no Location (302).
     forced_status: Mutex<Option<u16>>,
+    /// When set, every request gets a 200 whose body is this many bytes.
+    forced_body_bytes: Mutex<Option<usize>>,
     /// This fake's own port, which a looping redirect names.
     port: u16,
     /// The port of the CDN fake that redirected files go to, when this fake redirects at all.
@@ -176,6 +179,7 @@ impl FakeHub {
             accounts: Mutex::new(Vec::new()),
             licenses: Mutex::new(Vec::new()),
             forced_status: Mutex::new(None),
+            forced_body_bytes: Mutex::new(None),
             port: address.port(),
             cdn_port,
             requests: Mutex::new(Vec::new()),
@@ -226,6 +230,13 @@ impl FakeHub {
     #[allow(dead_code)]
     pub fn answer_every_request_with(&self, status: Option<u16>) {
         *self.state.forced_status.lock().unwrap() = status;
+    }
+
+    /// Every request gets a 200 with a body of `bytes` spaces from now on (None goes back to normal answers).
+    // Only rastai-server's tests/secrets.rs calls it; the node's tests compile this file too.
+    #[allow(dead_code)]
+    pub fn answer_every_request_with_body_of(&self, bytes: Option<usize>) {
+        *self.state.forced_body_bytes.lock().unwrap() = bytes;
     }
 
     /// Every request so far, in the order the fake received them.
@@ -333,6 +344,9 @@ fn answer_for_get(request: &RecordedRequest, state: &FakeState) -> Answer {
     }
     if let Some(status) = *state.forced_status.lock().unwrap() {
         return status_only(status);
+    }
+    if let Some(bytes) = *state.forced_body_bytes.lock().unwrap() {
+        return json_answer(vec![b' '; bytes]);
     }
     let path = request.path.split('?').next().unwrap_or("");
     if path == WHOAMI_PATH {

@@ -14,9 +14,9 @@
 //!   drops the call's handler, which must never stop a beat halfway (a job's end recorded but its run never
 //!   settled). The answer still waits for them, so a beat that was answered has been applied.
 //! - **`GetSecret`** (contracts 4.9, M2-18) hands a value to a job only for a purpose its kind allows: `hf_download`
-//!   to a `download` job that runs on the asking node (starting or running), the Hugging Face token read through the secret stores
-//!   (secrets.rs). The value lives in the node's memory until `expires_unix_ms`, `GET_SECRET_LIFETIME_SECONDS` from
-//!   now, when the node asks again; it never reaches a log or an event here. Anything else gets no value and
+//!   to a `download` job that runs on the asking node (starting or running), the Hugging Face token read through
+//!   the secret stores (secrets.rs). The value lives in the node's memory until `expires_unix_ms`,
+//!   `GET_SECRET_LIFETIME_SECONDS` from now, when the node asks again; it never reaches a log or an event here. Anything else gets no value and
 //!   `RRS-S4007`. No token stored is an empty value with no diagnostic: a public model downloads without one.
 //! - **`ExecuteCommand`** answers `RRS-P1004` in M1: a call names its plugin only once plugin modules exist (M4), and
 //!   the daemon runs no command without a principal.
@@ -193,7 +193,8 @@ pub async fn apply_heartbeat(server: &Arc<Server>, beat: HeartbeatRequest) {
     apply_job_snapshot(server, &beat.node_id, &beat.jobs, SnapshotScope::TheseJobs).await;
 }
 
-/// The answer to one `GetSecret` from `node_id`'s current session (see the top).
+/// The answer to one `GetSecret` from `node_id`'s current session (see the top). The generated `GetSecretResponse`
+/// derives Debug, which prints `value`, so an answer is never logged or formatted, here or by the node.
 pub fn answer_get_secret(server: &Server, node_id: &str, request: &GetSecretRequest) -> GetSecretResponse {
     if let Err(reason) = check_secret_purpose(server, node_id, request) {
         let refusal = diagnostic(

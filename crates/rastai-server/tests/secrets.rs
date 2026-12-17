@@ -20,7 +20,7 @@ use rastai_core::principal::owner_principal;
 use rastai_core::time::now_unix_ms;
 use rastai_node::error::CODE_HUB_API_REDIRECT;
 use rastai_node::handshake::request_with_session_token;
-use rastai_node::hf_account::HF_API_EGRESS_PURPOSE;
+use rastai_node::hf_account::{HF_API_EGRESS_PURPOSE, HUB_ANSWER_LIMIT_BYTES};
 use rastai_proto::commands::v1::ExecuteResponse;
 use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::node::v1::GetSecretRequest;
@@ -29,7 +29,9 @@ use rastai_server::daemon::RunningDaemon;
 use rastai_server::events::bus::subscribe;
 use rastai_server::keychain::{Keychain, KeychainFailure};
 use rastai_server::nodes::node_hub::{GET_SECRET_LIFETIME_SECONDS, answer_get_secret};
-use rastai_server::secrets::{get_optional_secret, get_secret, replace_keychain};
+use rastai_server::secrets::{
+    SECRET_NAME_LIMIT_BYTES, SECRET_VALUE_LIMIT_BYTES, get_optional_secret, get_secret, replace_keychain,
+};
 use rastai_store::index::journal::get_journal;
 use rastai_store::index::reads::{list_table_columns, list_table_rows, open_index_reader};
 use rastai_store::index::runs::{JobRow, RunRow};
@@ -650,6 +652,181 @@ async fn a_bad_file_stops_a_caller_that_needs_the_secret_and_not_an_optional_one
     remove_test_folder(&paths);
 }
 
+// B1 of the PR #323 review: a value past SECRET_VALUE_LIMIT_BYTES, or a name that is empty, too long or holds a
+// control character, is RRS-C0002 before anything is stored, so no write can grow the file past what a read accepts.
+// The refusal describes the argument by its length, never by its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_or_name_the_stores_cant_keep_is_refused_before_anything_is_stored() {
+    let paths = test_paths("sec-arguments");
+    let running = start_test_daemon(&paths).await;
+    let too_large = "v".repeat(SECRET_VALUE_LIMIT_BYTES + 1);
+    let refused = set(&running, "hf_token", &too_large).await;
+    assert_eq!(response_codes(&refused), ["RRS-C0002"]);
+    assert!(
+        refused.diagnostics[0].message.contains("65537 bytes"),
+        "{}",
+        refused.diagnostics[0].message
+    );
+    assert!(!encrypted_secrets_path(&paths).exists() && !secrets_key_path(&paths).exists());
+    let long_name = "n".repeat(SECRET_NAME_LIMIT_BYTES + 1);
+    for name in ["", long_name.as_str(), "adapter.a\nb.api_key", "tab\there"] {
+        let refused = set(&running, name, SECRET_VALUE).await;
+        assert_eq!(response_codes(&refused), ["RRS-C0002"], "{name:?}");
+        assert!(!format!("{refused:?}").contains(SECRET_VALUE));
+    }
+    assert!(!encrypted_secrets_path(&paths).exists());
+    let at_the_cap = "v".repeat(SECRET_VALUE_LIMIT_BYTES);
+    let longest_name = "n".repeat(SECRET_NAME_LIMIT_BYTES);
+    assert!(set(&running, &longest_name, &at_the_cap).await.ok);
+    assert_eq!(
+        stored_value(&running, &longest_name).as_deref(),
+        Some(at_the_cap.as_str())
+    );
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N1 of the PR #323 review: a write that fails is RRS-S3005 ("a write failed"), never RRS-S4006, whose fix moves a
+// healthy store aside. The store keeps what it held. A `.tmp` path that can't be removed (a folder planted there)
+// makes the write fail even for root, who ignores folder permissions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_fails_is_s3005_and_the_store_keeps_what_it_held() {
+    let paths = test_paths("sec-write-fails");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    let secrets_path = encrypted_secrets_path(&paths);
+    let before = std::fs::read(&secrets_path).unwrap();
+    let blocked = tmp_beside(&secrets_path);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("inside"), b"x").unwrap();
+    let failed = set(&running, "archive.mysql", "another-value").await;
+    assert_eq!(response_codes(&failed), ["RRS-S3005"]);
+    let message = &failed.diagnostics[0].message;
+    assert!(
+        message.contains("couldn't be written") && message.contains("secrets.enc"),
+        "{message}"
+    );
+    assert!(!message.contains("another-value"));
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), before);
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
+    let deleted = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
+    assert_eq!(response_codes(&deleted), ["RRS-S3005"]);
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert!(set(&running, "archive.mysql", "another-value").await.ok);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N9 of the PR #323 review: a crash between writing secrets.key and the first secrets.enc leaves the key alone. The
+// next start reads an empty store, and the next write uses that key and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_written_without_its_store_is_an_empty_store_the_next_write_fills() {
+    let paths = test_paths("sec-key-only");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    stop_test_daemon(running).await;
+    let key_before = std::fs::read(secrets_key_path(&paths)).unwrap();
+    std::fs::remove_file(encrypted_secrets_path(&paths)).unwrap();
+    let running = start_test_daemon(&paths).await;
+    let listing = run(&running, "secret.list", json!({})).await;
+    assert!(
+        listed(&listing).is_empty() && listing.diagnostics.is_empty(),
+        "{:?}",
+        listing.diagnostics
+    );
+    assert_eq!(stored_value(&running, "hf_token"), None);
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
+    assert_eq!(
+        std::fs::read(secrets_key_path(&paths)).unwrap(),
+        key_before,
+        "the key is kept, not replaced"
+    );
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N12 of the PR #323 review: in the shipped state, a delete reads the file first, so a refused (S4005) or damaged
+// (S4006) file fails it with that code and the file is never rewritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_on_a_refused_or_damaged_file_fails_with_its_code() {
+    let paths = test_paths("sec-delete-bad-file");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    let secrets_path = encrypted_secrets_path(&paths);
+    let sealed = std::fs::read(&secrets_path).unwrap();
+    std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let too_open = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
+    assert_eq!(response_codes(&too_open), ["RRS-S4005"]);
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), sealed);
+    std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&secrets_path, b"damaged").unwrap();
+    let damaged = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
+    assert_eq!(response_codes(&damaged), ["RRS-S4006"]);
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), b"damaged");
+    std::fs::write(&secrets_path, &sealed).unwrap();
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N13 of the PR #323 review: a dry-run delete answers what the delete would: RRS-S4008 while the keychain isn't
+// answering, `removed` from the file, and nothing removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_delete_warns_like_the_delete_and_removes_nothing() {
+    let paths = test_paths("sec-dry-delete");
+    let running = start_test_daemon(&paths).await;
+    let keychain = install_fake_keychain(&running, FakeMode::NotAnswering);
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    let request = rastai_proto::commands::v1::ExecuteRequest {
+        dry_run: true,
+        ..execute_request("secret.delete", &json!({"name": "hf_token"}).to_string())
+    };
+    let dry = run_command(&running.server, &owner_principal(), request).await;
+    assert_eq!(ok_result(&dry)["removed"], json!(true));
+    assert_eq!(warning_codes(&dry), ["RRS-S4008"]);
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
+    keychain.set_mode(FakeMode::Refuses);
+    let request = rastai_proto::commands::v1::ExecuteRequest {
+        dry_run: true,
+        ..execute_request("secret.delete", &json!({"name": "hf_token"}).to_string())
+    };
+    let refused = run_command(&running.server, &owner_principal(), request).await;
+    assert_eq!(response_codes(&refused), ["RRS-S4003"]);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N13 of the PR #323 review: a FIFO (or anything but a regular file) at secrets.enc or secrets.key is RRS-S4006
+// (`damaged`) at once; opening it would wait for a writer forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fifo_in_place_of_either_file_is_s4006_and_never_hangs() {
+    let paths = test_paths("sec-fifo");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    for path in [encrypted_secrets_path(&paths), secrets_key_path(&paths)] {
+        let kept = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let listing = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(&running, "secret.list", json!({})),
+        )
+        .await;
+        // A timeout here is the hang this guards against.
+        let listing = listing.unwrap();
+        assert_eq!(response_codes(&listing), ["RRS-S4006"], "{path:?}");
+        assert!(listing.diagnostics[0].message.contains("damaged"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
 // Contracts 8.5: a damaged file, a wrong key or a missing key is S4006, and a missing key is never replaced by a new
 // one over the old file.
 #[tokio::test(flavor = "multi_thread")]
@@ -822,45 +999,137 @@ async fn the_license_check_asks_the_hub_with_the_stored_token() {
     remove_test_folder(&paths);
 }
 
-// Decision 1 of 2026-10-14: a 403 on the probe is RRS-N3005 (its fix is the check again). The model page link falls
-// back to huggingface.co/<repo> without cardData.license_link.
+// Orchestrator decision of 2026-12-18 (B2 of the PR #323 review): a license not accepted yet is an answer, not a
+// failure. The result says `accepted: false` with the page to accept it on, the model card's link or else
+// huggingface.co/<repo>, and RRS-N3005 rides on it (its fix is the check again), as flow 1.4 says.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_license_not_accepted_is_n3005() {
+async fn a_license_not_accepted_answers_false_with_its_link_and_n3005() {
     let paths = test_paths("sec-hf-403");
     let (running, hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
     assert!(run(&running, "hf.login", json!({"token": OTHER_TOKEN})).await.ok);
-    let refused = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
-    assert_eq!(response_codes(&refused), ["RRS-N3005"]);
-    assert!(refused.diagnostics[0].message.contains(GATED_REPO));
-    assert_eq!(refused.diagnostics[0].fix_command_id, "hf.license.check");
+    let fallback = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+    let answer = ok_result(&fallback);
+    assert_eq!(answer["accepted"], json!(false));
+    assert_eq!(
+        answer["license_url"],
+        json!(format!("https://huggingface.co/{GATED_REPO}"))
+    );
+    assert_eq!(warning_codes(&fallback), ["RRS-N3005"]);
+    assert!(fallback.diagnostics[0].message.contains(GATED_REPO));
+    assert_eq!(fallback.diagnostics[0].fix_command_id, "hf.license.check");
     let probe = hub.file_requests("config.json").pop().unwrap();
     assert_eq!(
         probe.authorization.as_deref(),
         Some(format!("Bearer {OTHER_TOKEN}").as_str())
     );
-    assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
-    let accepted = ok_result(&run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await);
-    assert_eq!(
-        accepted["license_url"],
-        json!(format!("https://huggingface.co/{GATED_REPO}"))
-    );
+    hub.set_license(GATED_REPO, "gemma", Some(LICENSE_LINK));
+    let linked = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+    let answer = ok_result(&linked);
+    assert_eq!(answer["accepted"], json!(false));
+    assert_eq!(answer["license_url"], json!(LICENSE_LINK));
+    assert_eq!(answer["license"], json!("gemma"));
+    assert_eq!(warning_codes(&linked), ["RRS-N3005"]);
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
 
-// Decision 1 of 2026-10-15: a redirect on the license probe counts as access granted.
+// N7 of the PR #323 review: the probe asks for a file the metadata lists, an LFS one first, so a gated repository
+// without config.json (GGUF only) is checked too; a redirect off the Hub's host (the CDN) is access granted, and is
+// never followed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redirect_on_the_license_probe_is_access_granted() {
+async fn a_redirect_off_the_hub_on_a_listed_lfs_file_is_access_granted() {
     let paths = test_paths("sec-hf-redirect");
-    let (running, hub) = daemon_with_fake_hub(&paths, Redirect::NoLocation).await;
+    let mut weights = FakeFile::lfs("model.gguf", b"GGUF weights".to_vec());
+    weights.redirect = Redirect::ToCdn;
+    let readme = FakeFile::plain("README.md", b"# a GGUF-only model".to_vec());
+    let gguf_repo = FakeRepo {
+        name: GATED_REPO.to_string(),
+        commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        files: vec![readme, weights.clone()],
+        gated: granted_to(HF_TOKEN),
+    };
+    let cdn = FakeHub::start(vec![]).await;
+    let hub = FakeHub::start_with_cdn(vec![gguf_repo], &cdn).await;
+    hub.add_account(HF_TOKEN, HF_USER);
+    let running = start_test_daemon(&paths).await;
+    *running.server.hf_hub.write().unwrap() = HttpTarget::LoopbackHttp { port: hub.port() };
     assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
     let accepted = ok_result(&run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await);
     assert_eq!(accepted["accepted"], json!(true));
-    assert_eq!(
-        hub.file_requests("config.json").len(),
-        1,
-        "the redirect is not followed"
+    let probes = hub.file_requests("model.gguf");
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].method, "HEAD");
+    assert!(hub.file_requests("config.json").is_empty());
+    assert!(cdn.requests().is_empty(), "the redirect is not followed");
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N7 of the PR #323 review: a redirect that stays on the Hub (no Location, or the Hub's own address, as a renamed
+// repository would answer) says nothing about access: RRS-N3015, never "accepted", and never followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_that_stays_on_the_hub_is_n3015_not_access() {
+    for redirect in [Redirect::NoLocation, Redirect::LoopsToItself] {
+        let paths = test_paths("sec-hf-hub-redirect");
+        let (running, hub) = daemon_with_fake_hub(&paths, redirect).await;
+        assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
+        let check = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+        assert!(!check.ok, "{redirect:?}");
+        assert_eq!(response_codes(&check), [CODE_HUB_API_REDIRECT], "{redirect:?}");
+        assert_eq!(
+            hub.file_requests("config.json").len(),
+            1,
+            "{redirect:?} is not followed"
+        );
+        stop_test_daemon(running).await;
+        remove_test_folder(&paths);
+    }
+}
+
+// N5 of the PR #323 review: a Hub answer is read up to HUB_ANSWER_LIMIT_BYTES; one past it is RRS-N3014, so a broken
+// or hostile endpoint can't grow the daemon's memory, and nothing is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_answer_past_its_cap_is_n3014() {
+    let paths = test_paths("sec-hf-cap");
+    let (running, hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
+    hub.answer_every_request_with_body_of(Some(HUB_ANSWER_LIMIT_BYTES + 1));
+    let login = run(&running, "hf.login", json!({"token": HF_TOKEN})).await;
+    assert_eq!(response_codes(&login), ["RRS-N3014"]);
+    assert!(
+        login.diagnostics[0].message.contains("4 MiB"),
+        "{}",
+        login.diagnostics[0].message
     );
+    let check = run(&running, "hf.license.check", json!({"repo_id": OPEN_REPO})).await;
+    assert_eq!(response_codes(&check), ["RRS-N3014"]);
+    assert_eq!(stored_value(&running, "hf_token"), None);
+    hub.answer_every_request_with_body_of(None);
+    assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N6 of the PR #323 review: a pasted token loses the spaces and newline around it; one that still isn't a token is
+// RRS-C0002 before any request reaches the Hub, never RRS-N3014, and its text is never shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pasted_token_is_trimmed_and_a_broken_one_never_reaches_the_hub() {
+    let paths = test_paths("sec-hf-token-shape");
+    let (running, hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
+    let pasted = format!("  {HF_TOKEN}\n");
+    assert!(run(&running, "hf.login", json!({"token": pasted})).await.ok);
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(HF_TOKEN));
+    let asked_before = hub.requests().len();
+    let broken = format!("{HF_TOKEN}\nsecond-line");
+    for token in [broken.as_str(), "   ", "hf_with a_space", "hf_\u{e9}t\u{e9}"] {
+        let refused = run(&running, "hf.login", json!({"token": token})).await;
+        assert_eq!(response_codes(&refused), ["RRS-C0002"], "{token:?}");
+        assert!(!format!("{refused:?}").contains("second-line"));
+    }
+    let too_long = "h".repeat(1025);
+    let refused = run(&running, "hf.login", json!({"token": too_long})).await;
+    assert_eq!(response_codes(&refused), ["RRS-C0002"]);
+    assert_eq!(hub.requests().len(), asked_before, "no refused token reached the Hub");
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(HF_TOKEN));
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
@@ -985,6 +1254,21 @@ async fn get_secret_refuses_unknown_purposes_other_kinds_and_unknown_jobs() {
         let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
         assert_eq!(refused, s4007("job_not_running"), "a {not_running} job gets nothing");
     }
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// N2 of the PR #323 review: a download job that is still `starting` gets the token. A node-native download asks at
+// once, and the daemon's index learns `running` only from the next heartbeat; the asking node is the job's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_secret_hands_a_starting_download_job_the_token() {
+    let paths = test_paths("sec-get-starting");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", HF_TOKEN).await.ok);
+    insert_job(&running, ELSEWHERE_NODE_ID, "download", "starting").await;
+    let answer = answer_get_secret(&running.server, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(answer.value, HF_TOKEN);
+    assert!(answer.diagnostic.is_none() && answer.expires_unix_ms > now_unix_ms());
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }

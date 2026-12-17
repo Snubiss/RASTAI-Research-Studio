@@ -324,7 +324,7 @@ pub const COMMANDS: &[CommandRow] = &[
     CommandRow {
         command_id: "secret.set",
         title: "Store secret",
-        summary: "Store a secret in the OS keychain under an account name.",
+        summary: "Store a secret under an account name, in the OS keychain or Rastai's encrypted file.",
         section: "settings",
         scope: Scope::Secrets,
         kind: CommandKind::Sync,
@@ -338,7 +338,7 @@ pub const COMMANDS: &[CommandRow] = &[
     CommandRow {
         command_id: "secret.delete",
         title: "Delete secret",
-        summary: "Remove a secret from the OS keychain.",
+        summary: "Remove a secret from the OS keychain and Rastai's encrypted file.",
         section: "settings",
         scope: Scope::Secrets,
         kind: CommandKind::Sync,

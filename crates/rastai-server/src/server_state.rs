@@ -4,7 +4,8 @@
 //! M1-26 brought the fields startup and sign-in need; M1-27 the command registry, the settings layers that sit above
 //! the files, the idempotency locks and the port; M1-32 the plugin host; M1-30 the MCP sessions; M1-28 the bus, the
 //! daemon's own event log and the tailed runs; SEC-01 the plugin-host lock; M1-47 the daemon's identity, the node
-//! links and the scheduler; M2-18 the secret stores and the Hub that `hf.*` asks. The gateway and the rest join with the tasks that build them.
+//! links and the scheduler; M2-18 the secret stores and the Hub that `hf.*` asks. The gateway and the rest join with
+//! the tasks that build them.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, RwLock};

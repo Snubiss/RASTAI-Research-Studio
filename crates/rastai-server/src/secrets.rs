@@ -8,8 +8,9 @@
 //!   needs the value (`get_secret`), and absent for one that can go on without it (`get_optional_secret`).
 //!   Unavailable means the file is the only store, so a name it lacks is absent for every caller.
 //! - A write goes to the keychain when it answers, and then leaves the file, so one store holds the name. Otherwise
-//!   it goes to the file, and the daemon's first such write carries the `RRS-S4001` warning. A refusal is
-//!   `RRS-S3005`.
+//!   it goes to the file, and every write that lands there carries one `RRS-S4001` warning. A refusal is
+//!   `RRS-S3005`. A name or value the stores can't keep is refused first (`RRS-C0002`): a value is capped so the
+//!   file can never grow past what a read accepts.
 //! - A delete removes the name from both stores. A refusal is `RRS-S4003` and nothing is removed. Not answering
 //!   removes the file's copy and warns `RRS-S4008`.
 //! - A listing is sorted by name, a name's keychain row before its file row. A refusal is `RRS-S4002`; not answering
@@ -48,6 +49,14 @@ const CODE_ONLY_FILE_CHECKED: &str = "RRS-S4008";
 /// The commands `RRS-S4008` names.
 const DELETE_COMMAND_ID: &str = "secret.delete";
 const LIST_COMMAND_ID: &str = "secret.list";
+/// The largest value one secret may hold. Tokens and passwords are far smaller; the cap keeps the whole file well
+/// under secrets_file.rs's read limit for any number of everyday secrets.
+pub const SECRET_VALUE_LIMIT_BYTES: usize = 64 * 1024;
+/// The longest account name. Contracts 8.5 gives account forms but no character set, so a name is any text of at
+/// most this many bytes, not empty, without control characters.
+pub const SECRET_NAME_LIMIT_BYTES: usize = 128;
+const NAME_EXPECTED: &str = "an account name of 1 to 128 bytes without control characters";
+const VALUE_EXPECTED: &str = "a value of at most 65536 bytes";
 
 /// The secret stores of one daemon: its keychain and the file's lock.
 pub struct SecretStores {
@@ -157,6 +166,8 @@ pub fn set_secret(
     name: &str,
     value: &str,
 ) -> Result<SecretWritten, ServerError> {
+    check_secret_name(name)?;
+    check_secret_value(value)?;
     let _held = lock_file(stores);
     let mut secrets = read_file_secrets(paths)?;
     let failure = match current_keychain(stores).write(name, value) {
@@ -204,6 +215,32 @@ pub fn delete_secret(stores: &SecretStores, paths: &DataPaths, name: &str) -> Re
     })
 }
 
+/// What `delete_secret` would do, changing nothing: a dry run's answer, with the same refusals and warnings.
+pub fn preview_delete_secret(
+    stores: &SecretStores,
+    paths: &DataPaths,
+    name: &str,
+) -> Result<SecretDeleted, ServerError> {
+    let (in_keychain, warning) = match current_keychain(stores).read(name) {
+        Ok(found) => (found.is_some(), None),
+        Err(failure) if failure.is_refusal() => {
+            return Err(ServerError::KeychainDeleteRefused {
+                name: name.to_string(),
+                reason: failure.reason(),
+            });
+        }
+        Err(failure) => (false, only_file_checked(failure, DELETE_COMMAND_ID)),
+    };
+    let in_file = {
+        let _held = lock_file(stores);
+        read_file_secrets(paths)?.value(name).is_some()
+    };
+    Ok(SecretDeleted {
+        removed: in_keychain || in_file,
+        warning,
+    })
+}
+
 /// Every name each store holds, sorted by name, a name's keychain row first. A bad file fails the listing rather
 /// than leaving its rows out.
 pub fn list_secrets(stores: &SecretStores, paths: &DataPaths) -> Result<SecretListing, ServerError> {
@@ -224,6 +261,34 @@ pub fn list_secrets(stores: &SecretStores, paths: &DataPaths) -> Result<SecretLi
         }
     }
     Ok(SecretListing { secrets, warning })
+}
+
+/// Not empty, at most `SECRET_NAME_LIMIT_BYTES`, no control characters (a newline in a name would break a log line).
+fn check_secret_name(name: &str) -> Result<(), ServerError> {
+    let found = if name.is_empty() {
+        "an empty name".to_string()
+    } else if name.len() > SECRET_NAME_LIMIT_BYTES {
+        format!("a name of {} bytes", name.len())
+    } else if name.chars().any(char::is_control) {
+        "a name with a control character".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(ServerError::SecretArgumentInvalid {
+        found,
+        expected: NAME_EXPECTED,
+    })
+}
+
+/// At most `SECRET_VALUE_LIMIT_BYTES`; the refusal gives the length only, never the value.
+fn check_secret_value(value: &str) -> Result<(), ServerError> {
+    if value.len() <= SECRET_VALUE_LIMIT_BYTES {
+        return Ok(());
+    }
+    Err(ServerError::SecretArgumentInvalid {
+        found: format!("a value of {} bytes", value.len()),
+        expected: VALUE_EXPECTED,
+    })
 }
 
 fn current_keychain(stores: &SecretStores) -> Arc<dyn Keychain> {
