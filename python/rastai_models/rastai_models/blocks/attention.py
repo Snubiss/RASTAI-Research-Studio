@@ -50,8 +50,10 @@ from rastai_models.observation import (
 VARIANT_SLIDING = "sliding"
 # Whether queries and keys are normalized per head when the settings leave it out.
 DEFAULT_QK_NORM = False
-# The attribute of an RMS norm that sets its width: the size of one head vector (head_dim).
+DEFAULT_QK_NORM_SCALE_OFFSET = False
+# The attributes of the query and key RMS norms: their width (head_dim) and whether their scale is an offset from one.
 QK_NORM_SIZE_KEY = "size"
+QK_NORM_SCALE_OFFSET_KEY = "scale_offset"
 # The first entry of the keys of the tables the layers share within one pass (ForwardContext.pass_tables).
 ROTARY_TABLE = "rotary"
 MASK_TABLE = "mask"
@@ -61,7 +63,8 @@ POSITIONS_TABLE = "positions"
 class Attention(OpModule):
     """Projections `query_weight` [head_count × head_dim, hidden_size], `key_weight` and `value_weight`
     [kv_head_count × head_dim, hidden_size], and `output_weight` [hidden_size, head_count × head_dim]. With `qk_norm`
-    it also has `query_norm` and `key_norm`, RMS norms of head_dim."""
+    it also has `query_norm` and `key_norm`, RMS norms of head_dim, whose scale is an offset from one with
+    `qk_norm_scale_offset` (Gemma 3). `score_scale` multiplies the scores; None is 1/√head_dim."""
 
     def __init__(self, attributes: dict, device: str | torch.device, dtype: torch.dtype) -> None:
         super().__init__()
@@ -79,8 +82,13 @@ class Attention(OpModule):
         self.value_weight = new_parameter((key_value_width, hidden_size), device, dtype)
         self.output_weight = new_parameter((hidden_size, query_width), device, dtype)
         has_qk_norm = DEFAULT_QK_NORM if parsed.qk_norm is None else parsed.qk_norm
-        self.query_norm = RmsNorm({QK_NORM_SIZE_KEY: self.head_dim}, device, dtype) if has_qk_norm else None
-        self.key_norm = RmsNorm({QK_NORM_SIZE_KEY: self.head_dim}, device, dtype) if has_qk_norm else None
+        self.query_norm = None
+        self.key_norm = None
+        if has_qk_norm:
+            norm_attributes = qk_norm_attributes(self.head_dim, parsed.qk_norm_scale_offset)
+            self.query_norm = RmsNorm(norm_attributes, device, dtype)
+            self.key_norm = RmsNorm(norm_attributes, device, dtype)
+        self.score_scale = parsed.score_scale
         self.has_rope = parsed.rope is not None
         # Layers with equal settings and head size have equal RoPE tables, so the settings name the shared table.
         self.rope_settings = parsed.rope
@@ -186,18 +194,18 @@ class Attention(OpModule):
         SDPA computes that row on the side, after its output (which never needed it)."""
         kernel, capture = pass_kernel_and_capture(context)
         if kernel == KERNEL_EAGER:
-            weights = eager_attention_weights(queries, keys, mask)
+            weights = eager_attention_weights(queries, keys, mask, self.score_scale)
             if capture == CAPTURE_FULL_ATTENTION:
                 weights = self.observe_output(context, ATTENTION_PATTERN_OUTPUT, weights)
             elif capture == CAPTURE_LAST_TOKEN_ATTENTION:
                 # The eager pattern already has every row, so the newest query's row is a slice, not a second pass.
                 self.observe_output(context, LAST_TOKEN_ATTENTION_OUTPUT, weights[:, :, -1:])
             return apply_attention_weights(weights, values)
-        heads = run_attention(queries, keys, values, kernel, mask, is_causal)
+        heads = run_attention(queries, keys, values, kernel, mask, is_causal, self.score_scale)
         if capture == CAPTURE_LAST_TOKEN_ATTENTION:
             # The side pattern is for the observer only: the output above was already computed without it.
             last_mask = None if mask is None else mask[:, :, -1:, :]
-            last_pattern = eager_attention_weights(queries[:, :, -1:], keys, last_mask)
+            last_pattern = eager_attention_weights(queries[:, :, -1:], keys, last_mask, self.score_scale)
             self.observe_output(context, LAST_TOKEN_ATTENTION_OUTPUT, last_pattern)
         return heads
 
@@ -233,6 +241,13 @@ class Attention(OpModule):
         if self.query_norm is not None:
             self.query_norm.init_parameters(generator)
             self.key_norm.init_parameters(generator)
+
+
+def qk_norm_attributes(head_dim: int, scale_offset: bool | None) -> dict:
+    """The rms_norm attributes of the query and key norms: head_dim wide, the scale an offset from one when the
+    attention op says so."""
+    offset = DEFAULT_QK_NORM_SCALE_OFFSET if scale_offset is None else scale_offset
+    return {QK_NORM_SIZE_KEY: head_dim, QK_NORM_SCALE_OFFSET_KEY: offset}
 
 
 def pass_kernel_and_capture(context: ForwardContext | None) -> tuple[str, str]:

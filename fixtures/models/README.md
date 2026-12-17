@@ -22,5 +22,6 @@ One folder per model family or design template (contracts §12.5 and §15.8). Ea
 | Folder | Counts |
 |---|---|
 | `textcnn/` | the TextCNN template `templates/designs/textcnn.rrsmodel`: the sum of each node's count in its `fixtures/ops/<op>.json` case (embedding 25,000 × 128; five `conv1d` of 64 filters with kernels 3, 4, 5, 4, 3 and biases; a classifier head of 64 × 4 plus 4 biases), 3,290,692 in all, the figure contracts §15.8 gives the template |
+| `gemma3/` | the Gemma 3 text family's spec for `gemma3/config.json` (M2-06), which has `config` in place of `design`: a tiny config of 8 layers in Gemma 3's pattern of 6 (sliding layers 0–4, 6 and 7, layer 5 full), vocabulary 96, hidden size 32, 4 query and 2 key and value heads of 16, a feed-forward of 64. Embedding 96 × 32 = 3,072 (tied, so the unembedding adds none); each layer 12,448: four norms of 32, attention 6,176 (query 32 × 64, key and value 32 × 32 each, output 64 × 32, query and key norms 16 each) and a gated feed-forward of 3 × 32 × 64; the final norm 32. 102,688 in all. The weights are drawn at test time from a seed (`tests/test_families.py`) |
 
 The file is written once from those sizes and then checked against the real modules by `test_compile.py`, never regenerated from the compiler, so a compiler that miscounts fails the test instead of rewriting its own answer.

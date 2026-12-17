@@ -12,10 +12,11 @@ Two ways in, nothing else:
   generator, so the same seed gives the same weights every time, on any device and in any dtype.
 
 Tensor names are graph parameter paths, `<node path>.<name>` (CompiledModel.graph_parameters). A pretrained model's
-tensors are renamed and converted through its family (`family`, any object with the Family methods
-`parameter_name(hf_name)` and `convert_tensor(hf_name, tensor)`; families/ lands with M2-06): a conversion may change a
-shape (a transposed GPT-2 weight), so with a family each shape is checked after conversion, and every tensor is loaded
-and checked before the first is placed. The spec's `weights[]` prefixes and name mappings join with the families.
+tensors are renamed and converted through its family (families/family.py, `parameter_name(hf_name)` and
+`convert_tensor(hf_name, tensor)`): a conversion may change a shape (a transposed GPT-2 weight), so with a family each
+shape is checked after conversion, and every tensor is loaded and checked before the first is placed. A name the
+family doesn't know (`parameter_name` gives None) is a tensor the spec doesn't use, RRS-M2003 under its file name: a
+family never drops a tensor. The spec's `weights[]` prefixes and name mappings aren't applied yet.
 
 Two kinds of model:
 - compiled on a real device (a resume, a test): each tensor is copied into its parameter, one at a time;
@@ -32,6 +33,7 @@ from rastai_plugin.catalog.generated import RRS_M2002, RRS_M2003, RRS_M2004
 from rastai_models.compiler.compile import bind_tied_unembeds
 from rastai_models.compiler.compiled_model import CompiledModel
 from rastai_models.errors import ModelError
+from rastai_models.families.family import Family
 from rastai_models.io.safetensors_reader import SafetensorsFile
 
 # How many tensor names an error message lists before it says how many more there are.
@@ -68,7 +70,7 @@ def init_weights(model: CompiledModel, seed: int) -> None:
 def bind_weights(
     model: CompiledModel,
     weight_files: list[SafetensorsFile],
-    family: object | None = None,
+    family: Family | None = None,
     device: str | torch.device | None = None,
 ) -> BindReport:
     """Fills every parameter from `weight_files`, converting each tensor to its parameter's dtype. A model compiled
@@ -79,8 +81,8 @@ def bind_weights(
     parameters = model.graph_parameters()
     on_meta = is_on_meta_device(parameters)
     check_device_argument(on_meta, device)
-    sources, repeated_names = locate_tensors(weight_files, family)
-    check_names(parameters, sources, repeated_names)
+    sources, repeated_names, unmapped_names = locate_tensors(weight_files, family)
+    check_names(parameters, sources, repeated_names + unmapped_names)
     if family is None:
         check_header_shapes(parameters, sources)
 
@@ -112,33 +114,38 @@ def check_device_argument(on_meta: bool, device: str | torch.device | None) -> N
 
 
 def locate_tensors(
-    weight_files: list[SafetensorsFile], family: object | None
-) -> tuple[dict[str, TensorSource], list[str]]:
-    """Where the tensor for each graph parameter name is, and the names a second tensor maps to again (a second file
-    holding a name, or two names a family maps to one parameter)."""
+    weight_files: list[SafetensorsFile], family: Family | None
+) -> tuple[dict[str, TensorSource], list[str], list[str]]:
+    """Where the tensor for each graph parameter name is, the names a second tensor maps to again (a second file
+    holding a name, or two names a family maps to one parameter), and the file names a family maps to nothing."""
     sources: dict[str, TensorSource] = {}
     repeated_names = []
+    unmapped_names = []
     for weight_file in weight_files:
         for file_name in weight_file.names():
             name = file_name if family is None else family.parameter_name(file_name)
-            if name in sources:
+            if name is None:
+                unmapped_names.append(file_name)
+            elif name in sources:
                 repeated_names.append(name)
             else:
                 sources[name] = TensorSource(weight_file=weight_file, file_name=file_name)
-    return sources, repeated_names
+    return sources, repeated_names, unmapped_names
 
 
 def check_names(
     parameters: dict[str, torch.nn.Parameter],
     sources: dict[str, TensorSource],
-    repeated_names: list[str],
+    unused_names: list[str],
 ) -> None:
+    """RRS-M2002 for a parameter without a tensor; RRS-M2003 for a tensor without a parameter, including
+    `unused_names`: repeated names and the file names a family maps to nothing."""
     missing = [name for name in parameters if name not in sources]
     if missing:
         message = f"The weights lack tensors the ModelSpec needs: {shown_names(missing)}."
         raise ModelError(RRS_M2002, message)
     # A repeated name's second copy is a tensor nothing uses: which file is meant can't be told.
-    unused = sorted(set(name for name in sources if name not in parameters) | set(repeated_names))
+    unused = sorted(set(name for name in sources if name not in parameters) | set(unused_names))
     if unused:
         message = f"The weights hold tensors the ModelSpec doesn't use: {shown_names(unused)}."
         raise ModelError(RRS_M2003, message)
@@ -182,7 +189,7 @@ def load_parameter_tensor(
     name: str,
     parameter: torch.nn.Parameter,
     source: TensorSource,
-    family: object | None,
+    family: Family | None,
     device: str | torch.device,
 ) -> torch.Tensor:
     """One parameter's tensor on `device` in the parameter's dtype. A family converts it in the file's own dtype
@@ -199,7 +206,7 @@ def load_parameter_tensor(
 def load_all_tensors(
     parameters: dict[str, torch.nn.Parameter],
     sources: dict[str, TensorSource],
-    family: object | None,
+    family: Family | None,
     device: str | torch.device | None,
 ) -> dict[str, torch.Tensor]:
     """Every parameter's tensor, loaded and checked before any is placed. `device` None: each parameter's own."""
