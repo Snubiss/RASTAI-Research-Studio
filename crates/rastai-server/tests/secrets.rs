@@ -61,11 +61,13 @@ const ELSEWHERE_NODE_ID: &str = "node_elsewhere";
 
 // ---- The fake keychain ----
 
-/// How the fake keychain answers: as a working keychain, as one that says no, or as a service that isn't there.
+/// How the fake keychain answers, in contracts 8.5's four ways: with a value or absent, with a refusal, not answering
+/// (a service that exists and fails), or unavailable (no keychain service on this machine).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FakeMode {
     Answers,
     Refuses,
+    NotAnswering,
     Unavailable,
 }
 
@@ -79,8 +81,9 @@ impl FakeKeychain {
     fn failure(&self) -> Option<KeychainFailure> {
         match *self.mode.lock().unwrap() {
             FakeMode::Answers => None,
-            FakeMode::Refuses => Some(KeychainFailure::Refused),
-            FakeMode::Unavailable => Some(KeychainFailure::Unavailable),
+            FakeMode::Refuses => Some(KeychainFailure::Locked),
+            FakeMode::NotAnswering => Some(KeychainFailure::NotAnswering),
+            FakeMode::Unavailable => Some(KeychainFailure::NoService),
         }
     }
 
@@ -260,7 +263,7 @@ async fn set_list_and_delete_go_to_the_keychain_and_list_names_only() {
 async fn lookups_read_through_and_a_keychain_write_leaves_the_file() {
     let paths = test_paths("sec-read-through");
     let running = start_test_daemon(&paths).await;
-    let keychain = install_fake_keychain(&running, FakeMode::Unavailable);
+    let keychain = install_fake_keychain(&running, FakeMode::NotAnswering);
     let written = set(&running, "hf_token", SECRET_VALUE).await;
     assert!(written.ok, "{:?}", written.diagnostics);
     assert!(encrypted_secrets_path(&paths).exists());
@@ -277,7 +280,7 @@ async fn lookups_read_through_and_a_keychain_write_leaves_the_file() {
         listed(&run(&running, "secret.list", json!({})).await),
         [row("hf_token", "keychain")]
     );
-    keychain.set_mode(FakeMode::Unavailable);
+    keychain.set_mode(FakeMode::NotAnswering);
     let left = rastai_server::secrets::get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
     assert_eq!(left, None, "no older copy is left in the file");
     // Both stores hold a name only when the keychain went away after it was written there; the keychain's row is first.
@@ -298,16 +301,17 @@ async fn lookups_read_through_and_a_keychain_write_leaves_the_file() {
 async fn the_fallback_to_the_file_warns_once_with_s4001() {
     let paths = test_paths("sec-warn-once");
     let running = start_test_daemon(&paths).await;
-    install_fake_keychain(&running, FakeMode::Unavailable);
+    install_fake_keychain(&running, FakeMode::NotAnswering);
     let first = set(&running, "hf_token", SECRET_VALUE).await;
     assert!(first.ok, "{:?}", first.diagnostics);
     assert_eq!(warning_codes(&first), ["RRS-S4001"]);
     let message = &first.diagnostics[0].message;
-    assert!(message.contains("the keychain service isn't answering"), "{message}");
+    assert!(message.contains("(not_answering)"), "{message}");
     let second = set(&running, "archive.mysql", SECRET_VALUE).await;
     assert!(second.ok && second.diagnostics.is_empty(), "{:?}", second.diagnostics);
+    // Contracts 8.5: the listing says only the file was checked while the keychain isn't answering.
     let listing = run(&running, "secret.list", json!({})).await;
-    assert!(listing.diagnostics.is_empty());
+    assert_eq!(warning_codes(&listing), ["RRS-S4008"]);
     let rows = listed(&listing);
     assert_eq!(
         rows,
@@ -327,22 +331,22 @@ async fn without_a_keychain_the_file_holds_everything_and_says_why_once() {
     let paths = test_paths("sec-no-keychain");
     let running = start_test_daemon(&paths).await;
     let listing = run(&running, "secret.list", json!({})).await;
-    assert!(listing.ok, "{:?}", listing.diagnostics);
-    assert_eq!(warning_codes(&listing), ["RRS-S4001"]);
     assert!(
-        listing.diagnostics[0]
-            .message
-            .contains("doesn't use the OS keychain yet")
+        listing.ok && listing.diagnostics.is_empty(),
+        "{:?}",
+        listing.diagnostics
     );
     let written = set(&running, "hf_token", SECRET_VALUE).await;
-    assert!(
-        written.ok && written.diagnostics.is_empty(),
-        "{:?}",
-        written.diagnostics
-    );
+    assert_eq!(warning_codes(&written), ["RRS-S4001"]);
+    assert!(written.diagnostics[0].message.contains("(not_wired_in)"));
+    let again = set(&running, "archive.objects", SECRET_VALUE).await;
+    assert!(again.ok && again.diagnostics.is_empty(), "{:?}", again.diagnostics);
     assert_eq!(
         listed(&run(&running, "secret.list", json!({})).await),
-        [row("hf_token", "encrypted_file")]
+        [
+            row("archive.objects", "encrypted_file"),
+            row("hf_token", "encrypted_file")
+        ]
     );
     assert_eq!(stored_value(&running, "archive.mysql"), None);
     let missing = run(&running, "secret.delete", json!({"name": "archive.mysql"})).await;
@@ -371,8 +375,9 @@ async fn a_first_run_without_a_keychain_never_asks_for_one() {
     let deleted = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
     assert!(deleted.ok);
     for response in [open, gated, listing, deleted] {
+        let codes = response_codes(&response);
         assert!(
-            !response_codes(&response).contains(&"RRS-S4004".to_string()),
+            !codes.contains(&"RRS-S4004".to_string()) && !codes.contains(&"RRS-S4008".to_string()),
             "{response:?}"
         );
         for shown in &response.diagnostics {
@@ -395,7 +400,7 @@ async fn a_keychain_that_says_no_stops_the_call_with_its_own_code() {
     let running = start_test_daemon(&paths).await;
     let keychain = install_fake_keychain(&running, FakeMode::Answers);
     assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
-    keychain.set_mode(FakeMode::Unavailable);
+    keychain.set_mode(FakeMode::NotAnswering);
     assert!(set(&running, "hf_token", "file-copy").await.ok);
     keychain.set_mode(FakeMode::Refuses);
     let read = get_secret(&running.server.secrets, &paths, "hf_token").unwrap_err();
@@ -430,7 +435,7 @@ async fn a_keychain_that_says_no_stops_the_call_with_its_own_code() {
 async fn a_silent_keychain_fails_only_a_caller_that_needs_the_value() {
     let paths = test_paths("sec-silent");
     let (running, _hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
-    install_fake_keychain(&running, FakeMode::Unavailable);
+    install_fake_keychain(&running, FakeMode::NotAnswering);
     let read = get_secret(&running.server.secrets, &paths, "hf_token").unwrap_err();
     assert_eq!(read.code(), "RRS-S4004");
     let optional = rastai_server::secrets::get_optional_secret(&running.server.secrets, &paths, "hf_token");
@@ -451,16 +456,44 @@ async fn a_silent_keychain_fails_only_a_caller_that_needs_the_value() {
     );
     let nothing = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
     assert_eq!(ok_result(&nothing)["removed"], json!(false));
-    assert_eq!(warning_codes(&nothing), ["RRS-S4001"]);
+    assert_eq!(warning_codes(&nothing), ["RRS-S4008"]);
+    let message = &nothing.diagnostics[0].message;
     assert!(
-        nothing.diagnostics[0].message.contains("wasn't checked"),
-        "{}",
-        nothing.diagnostics[0].message
+        message.contains("secret.delete") && message.contains("(not_answering)"),
+        "{message}"
     );
     assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
+    let listing = run(&running, "secret.list", json!({})).await;
+    assert_eq!(listed(&listing), [row("hf_token", "encrypted_file")]);
+    assert_eq!(warning_codes(&listing), ["RRS-S4008"]);
+    assert!(listing.diagnostics[0].message.contains("secret.list"));
     let deleted = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
     assert_eq!(ok_result(&deleted)["removed"], json!(true));
-    assert!(deleted.diagnostics[0].message.contains("wasn't checked"));
+    assert_eq!(warning_codes(&deleted), ["RRS-S4008"]);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Contracts 8.5: a keychain that is unavailable (no service on this machine) leaves the file as the only store: a name
+// it lacks is absent for every caller, so the caller's own answer applies (RRS-N3007 for the HF token), and a delete
+// or a listing warns nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unavailable_keychain_leaves_the_file_as_the_only_store() {
+    let paths = test_paths("sec-unavailable");
+    let (running, _hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
+    install_fake_keychain(&running, FakeMode::Unavailable);
+    assert_eq!(stored_value(&running, "hf_token"), None);
+    let gated = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+    assert_eq!(response_codes(&gated), ["RRS-N3007"]);
+    let written = set(&running, "hf_token", SECRET_VALUE).await;
+    assert_eq!(warning_codes(&written), ["RRS-S4001"]);
+    assert!(written.diagnostics[0].message.contains("(no_service)"));
+    let listing = run(&running, "secret.list", json!({})).await;
+    assert_eq!(listed(&listing), [row("hf_token", "encrypted_file")]);
+    assert!(listing.diagnostics.is_empty());
+    let deleted = run(&running, "secret.delete", json!({"name": "hf_token"})).await;
+    assert_eq!(ok_result(&deleted)["removed"], json!(true));
+    assert!(deleted.diagnostics.is_empty());
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
@@ -861,13 +894,19 @@ fn ask(purpose: &str, job_id: &str) -> GetSecretRequest {
     }
 }
 
-/// The refusal's code and reason, after checking it hands out nothing.
+/// The refusal's code and its `{reason}` word (the end of RRS-S4007's message), after checking it hands out nothing.
 fn refusal(running: &RunningDaemon, node_id: &str, request: &GetSecretRequest) -> (String, String) {
     let answer = answer_get_secret(&running.server, node_id, request);
     assert!(answer.value.is_empty() && answer.expires_unix_ms == 0);
     let diagnostic = answer.diagnostic.unwrap();
     assert!(!diagnostic.message.contains(HF_TOKEN));
-    (diagnostic.code, diagnostic.message)
+    assert!(diagnostic.message.contains(&request.job_id), "{}", diagnostic.message);
+    let reason = diagnostic.message.rsplit(": ").next().unwrap().trim_end_matches('.');
+    (diagnostic.code, reason.to_string())
+}
+
+fn s4007(reason: &str) -> (String, String) {
+    ("RRS-S4007".to_string(), reason.to_string())
 }
 
 // Acceptance (#74): GetSecret refuses unknown purposes. Decision 4 of 2026-12-17: also an unknown job, a job on another
@@ -880,22 +919,20 @@ async fn get_secret_refuses_unknown_purposes_other_kinds_and_unknown_jobs() {
     assert!(set(&running, "hf_token", HF_TOKEN).await.ok);
     insert_job(&running, ELSEWHERE_NODE_ID, "download", "running").await;
     for purpose in ["hf_upload", "archive", "mysql:prod", ""] {
-        let (code, message) = refusal(&running, ELSEWHERE_NODE_ID, &ask(purpose, JOB_ID));
-        assert_eq!(code, "RRS-S4007", "{purpose}");
-        assert!(message.contains(JOB_ID), "{message}");
+        let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask(purpose, JOB_ID));
+        assert_eq!(refused, s4007("unknown_purpose"), "{purpose}");
     }
-    let (code, _) = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", UNKNOWN_JOB_ID));
-    assert_eq!(code, "RRS-S4007");
-    let (code, _) = refusal(&running, "node_another", &ask("hf_download", JOB_ID));
-    assert_eq!(code, "RRS-S4007", "another node's job is no job of the asking node");
+    let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", UNKNOWN_JOB_ID));
+    assert_eq!(refused, s4007("unknown_job"));
+    let refused = refusal(&running, "node_another", &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("other_node"));
     insert_job(&running, ELSEWHERE_NODE_ID, "train", "running").await;
-    let (code, message) = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
-    assert_eq!(code, "RRS-S4007");
-    assert!(message.contains("train"), "{message}");
+    let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("purpose_not_allowed"));
     for not_running in ["succeeded", "failed", "cancelled", "queued", "paused", "lost"] {
         insert_job(&running, ELSEWHERE_NODE_ID, "download", not_running).await;
-        let (code, _) = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
-        assert_eq!(code, "RRS-S4007", "a {not_running} job gets nothing");
+        let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+        assert_eq!(refused, s4007("job_not_running"), "a {not_running} job gets nothing");
     }
     stop_test_daemon(running).await;
     remove_test_folder(&paths);

@@ -28,8 +28,7 @@ const CODE_DOWNLOAD_LOCK_TIMEOUT: &str = "RRS-N3011";
 const CODE_REDIRECT_REFUSED: &str = "RRS-N3013";
 const CODE_HF_TOKEN_REJECTED: &str = "RRS-N3007";
 const CODE_HUB_UNAVAILABLE: &str = "RRS-N3014";
-/// A redirect on a Hub API request (orchestrator decision 1 of 2026-12-17 on issue #74). PLACEHOLDER: the M2-18
-/// contract's next commit registers this code and fixes its number; this constant is the one place to renumber.
+/// A redirect on a Hub API request (whoami, repository metadata), never retried. `RRS-N3013` stays a file download's.
 pub const CODE_HUB_API_REDIRECT: &str = "RRS-N3015";
 /// What N0003's message shows when the running node's process id can't be read.
 const UNKNOWN_PROCESS_ID: &str = "unknown";

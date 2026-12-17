@@ -69,9 +69,12 @@ const MILLISECONDS_PER_SECOND: i64 = 1000;
 /// The one purpose M2 answers (contracts 4.9), and the job kind it is for.
 const HF_DOWNLOAD_PURPOSE: &str = "hf_download";
 const DOWNLOAD_JOB_KIND: &str = "download";
-const UNKNOWN_PURPOSE_REASON: &str = "the daemon hands out no secret for that purpose";
-const UNKNOWN_JOB_REASON: &str = "the daemon knows no such job on this node";
-const NOT_RUNNING_REASON: &str = "the job isn't running";
+/// The `{reason}` words of `RRS-S4007` (contracts 4.9), the only text its refusals carry.
+pub const REASON_UNKNOWN_PURPOSE: &str = "unknown_purpose";
+pub const REASON_PURPOSE_NOT_ALLOWED: &str = "purpose_not_allowed";
+pub const REASON_UNKNOWN_JOB: &str = "unknown_job";
+pub const REASON_JOB_NOT_RUNNING: &str = "job_not_running";
+pub const REASON_OTHER_NODE: &str = "other_node";
 /// The job states in which a job's process runs on the node: the daemon records `starting` until the node's next
 /// report says `running`, and a download asks for its token as soon as it starts.
 const RUNNING_JOB_STATES: &[JobState] = &[JobState::Starting, JobState::Running];
@@ -198,7 +201,7 @@ pub fn answer_get_secret(server: &Server, node_id: &str, request: &GetSecretRequ
             &[
                 ("purpose", &request.purpose),
                 ("job_id", &request.job_id),
-                ("reason", &reason),
+                ("reason", reason),
             ],
         );
         return refused_secret(&refusal);
@@ -216,20 +219,22 @@ pub fn answer_get_secret(server: &Server, node_id: &str, request: &GetSecretRequ
 }
 
 /// Ok when the purpose is one the job's kind allows and the job runs on the asking node; else why not.
-fn check_secret_purpose(server: &Server, node_id: &str, request: &GetSecretRequest) -> Result<(), String> {
+fn check_secret_purpose(server: &Server, node_id: &str, request: &GetSecretRequest) -> Result<(), &'static str> {
     if request.purpose != HF_DOWNLOAD_PURPOSE {
-        return Err(UNKNOWN_PURPOSE_REASON.to_string());
+        return Err(REASON_UNKNOWN_PURPOSE);
     }
-    let job = match read_job(server, &request.job_id) {
-        Some(job) if job.node_id == node_id => job,
-        _ => return Err(UNKNOWN_JOB_REASON.to_string()),
+    let Some(job) = read_job(server, &request.job_id) else {
+        return Err(REASON_UNKNOWN_JOB);
     };
+    if job.node_id != node_id {
+        return Err(REASON_OTHER_NODE);
+    }
     if job.kind != DOWNLOAD_JOB_KIND {
-        return Err(format!("a {} job doesn't use {HF_DOWNLOAD_PURPOSE}", job.kind));
+        return Err(REASON_PURPOSE_NOT_ALLOWED);
     }
     let running = parse_job_state(&job.state).is_some_and(|state| RUNNING_JOB_STATES.contains(&state));
     if !running {
-        return Err(NOT_RUNNING_REASON.to_string());
+        return Err(REASON_JOB_NOT_RUNNING);
     }
     Ok(())
 }

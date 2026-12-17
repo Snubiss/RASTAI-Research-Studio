@@ -1,27 +1,31 @@
 //! The two secret stores, read through (contracts 8.5; layout rust-control-plane.md 8.3): the OS keychain first
 //! (keychain.rs), then the encrypted file `<config>/auth/secrets.enc` (secrets_file.rs), under the same names.
 //!
-//! - A lookup tries the keychain, then the file. A keychain that refuses the read is `RRS-S4002`, and the file isn't
-//!   tried: it may hold an older copy. A keychain service that doesn't answer falls through to the file; a name the
-//!   file lacks is then `RRS-S4004` for a caller that needs the value (`get_secret`), and simply absent for one that
-//!   can go on without it (`get_optional_secret`).
-//! - A write goes to the keychain when it answers and then leaves the file, else to the file, and the first fallback
-//!   of the daemon's life carries the `RRS-S4001` warning. A keychain that refuses a write is `RRS-S3005`.
-//! - A delete removes the name from both stores. A keychain that refuses is `RRS-S4003` and nothing is removed; one
-//!   that doesn't answer leaves the file's copy removed and a warning that the keychain wasn't checked.
-//! - A listing has one row per name and store, the keychain's first.
-//! - Every `{reason}` is a fixed word from keychain.rs or secrets_file.rs, never a library's message.
+//! The keychain answers one of four ways (8.5): a value or absent; a refusal; not answering; unavailable.
 //!
-//! **This version has no keychain** (keychain.rs, issue #322): `OsKeychain` answers `NotInThisBuild`, so the file is the
-//! only store, a name it lacks is simply missing, and the first write or listing warns once with `RRS-S4001`. The
-//! keychain order above runs unchanged against the fake keychain of tests/secrets.rs.
+//! - A lookup tries the keychain, then the file. A refusal is `RRS-S4002`, and the file isn't tried: it may hold an
+//!   older copy. Not answering falls through to the file; a name the file lacks is then `RRS-S4004` for a caller that
+//!   needs the value (`get_secret`), and absent for one that can go on without it (`get_optional_secret`).
+//!   Unavailable means the file is the only store, so a name it lacks is absent for every caller.
+//! - A write goes to the keychain when it answers, and then leaves the file, so one store holds the name. Otherwise
+//!   it goes to the file, and the daemon's first such write carries the `RRS-S4001` warning. A refusal is
+//!   `RRS-S3005`.
+//! - A delete removes the name from both stores. A refusal is `RRS-S4003` and nothing is removed. Not answering
+//!   removes the file's copy and warns `RRS-S4008`.
+//! - A listing is sorted by name, a name's keychain row before its file row. A refusal is `RRS-S4002`; not answering
+//!   lists the file's rows with `RRS-S4008`; unavailable lists the file's rows.
+//! - Every `{reason}` is one of 8.5's fixed words, from keychain.rs or secrets_file.rs.
 //!
-//! The file is read and rewritten whole under `file_lock`, a std mutex never held across an await. The keychain's
-//! calls are short and synchronous, as `keyring`'s are.
+//! **This version has no keychain** (keychain.rs, issue #322): `OsKeychain` is unavailable (`not_wired_in`), so the
+//! file holds every secret, none of the keychain codes can be raised, and the first write warns once with
+//! `RRS-S4001`. The keychain rules run unchanged against the fake keychain of tests/secrets.rs.
+//!
+//! The file is read and rewritten whole under `file_lock`, a std mutex never held across an await, so writes are
+//! serialized. The keychain's calls are short and synchronous, as `keyring`'s are.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rastai_core::paths::DataPaths;
 use rastai_diag::diagnostic::{Diagnostic, diagnostic};
@@ -38,13 +42,13 @@ pub const ENCRYPTED_FILE_STORE: &str = "encrypted_file";
 /// The account of the Hugging Face token (contracts 8.5).
 pub const HF_TOKEN_ACCOUNT: &str = "hf_token";
 /// The fixed account names of contracts 8.5. The keychain can't be listed (`keyring` reads one name at a time), so a
-/// listing asks it for these and for every name the file holds; a name outside both is the gap issue #322 records.
+/// listing asks it for these and for every name the file holds; a name outside both is left to issue #322.
 const KNOWN_ACCOUNTS: &[&str] = &[HF_TOKEN_ACCOUNT, "archive.mysql", "archive.objects"];
 const CODE_KEYCHAIN_FALLBACK: &str = "RRS-S4001";
-/// The warning of a delete made while the keychain wasn't answering. The contract names no code of its own for it
-/// yet, so it is the fallback warning with words that say the keychain wasn't checked; one constant to change.
-const CODE_KEYCHAIN_UNCHECKED: &str = CODE_KEYCHAIN_FALLBACK;
-const KEYCHAIN_UNCHECKED_REASON: &str = "the keychain service isn't answering, so it wasn't checked for this secret";
+const CODE_ONLY_FILE_CHECKED: &str = "RRS-S4008";
+/// The commands `RRS-S4008` names.
+const DELETE_COMMAND_ID: &str = "secret.delete";
+const LIST_COMMAND_ID: &str = "secret.list";
 
 /// The secret stores of one daemon: its keychain, the file's lock, and whether the fallback warning has been given.
 pub struct SecretStores {
@@ -53,25 +57,33 @@ pub struct SecretStores {
     fallback_warned: AtomicBool,
 }
 
-/// Where a write went, and the `RRS-S4001` warning when it was the daemon's first fallback to the file.
+/// Where a write went, and the `RRS-S4001` warning when it was the daemon's first write to the file instead.
 #[derive(Debug)]
 pub struct SecretWritten {
     pub store: &'static str,
     pub warning: Option<Diagnostic>,
 }
 
-/// Whether a store held the name, and the warning when the keychain couldn't be checked.
+/// Whether a store held the name, and `RRS-S4008` when the keychain wasn't answering.
 #[derive(Debug)]
 pub struct SecretDeleted {
     pub removed: bool,
     pub warning: Option<Diagnostic>,
 }
 
-/// One row per name and store, and the `RRS-S4001` warning when the listing was the first fallback.
+/// One row per name and store, and `RRS-S4008` when the keychain wasn't answering.
 #[derive(Debug)]
 pub struct SecretListing {
     pub secrets: Vec<SecretSummary>,
     pub warning: Option<Diagnostic>,
+}
+
+/// What the two stores say about one name.
+enum Lookup {
+    Found(String),
+    Absent,
+    /// The keychain isn't answering and the file doesn't hold the name, so the keychain may.
+    MaybeInKeychain,
 }
 
 /// The production stores: the OS keychain (none in this version, see the top) and the file.
@@ -88,29 +100,21 @@ pub fn replace_keychain(stores: &SecretStores, keychain: Arc<dyn Keychain>) {
     *stores.keychain.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = keychain;
 }
 
-fn current_keychain(stores: &SecretStores) -> Arc<dyn Keychain> {
-    stores
-        .keychain
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
 /// The secret's value for a caller that needs it, or None when no store holds it. A keychain that isn't answering
 /// while the file lacks the name is `RRS-S4004`: the value may be in the keychain, or it was never saved.
 pub fn get_secret(stores: &SecretStores, paths: &DataPaths, name: &str) -> Result<Option<String>, ServerError> {
     match look_up(stores, paths, name)? {
         Lookup::Found(value) => Ok(Some(value)),
         Lookup::Absent => Ok(None),
-        Lookup::NotInFileKeychainSilent(failure) => Err(ServerError::KeychainNotAnswering {
+        Lookup::MaybeInKeychain => Err(ServerError::KeychainNotAnswering {
             name: name.to_string(),
-            reason: failure.reason().to_string(),
+            reason: KeychainFailure::NotAnswering.reason(),
         }),
     }
 }
 
-/// The secret's value for a caller that can go on without it (the HF token of a public model): a keychain that
-/// isn't answering while the file lacks the name is the same as no secret (orchestrator decision 2 of 2026-12-17).
+/// The secret's value for a caller that can go on without it (the HF token of a public model, `GetSecret`): a
+/// keychain that isn't answering while the file lacks the name is the same as no secret.
 pub fn get_optional_secret(
     stores: &SecretStores,
     paths: &DataPaths,
@@ -118,47 +122,13 @@ pub fn get_optional_secret(
 ) -> Result<Option<String>, ServerError> {
     match look_up(stores, paths, name)? {
         Lookup::Found(value) => Ok(Some(value)),
-        Lookup::Absent | Lookup::NotInFileKeychainSilent(_) => Ok(None),
+        Lookup::Absent | Lookup::MaybeInKeychain => Ok(None),
     }
 }
 
-/// What the two stores say about one name.
-enum Lookup {
-    Found(String),
-    Absent,
-    /// The keychain didn't answer and the file doesn't hold the name, so the keychain may.
-    NotInFileKeychainSilent(KeychainFailure),
-}
-
-/// The keychain first, then the file. A keychain that refuses the read stops the lookup (`RRS-S4002`): the file may
-/// hold an older copy.
-fn look_up(stores: &SecretStores, paths: &DataPaths, name: &str) -> Result<Lookup, ServerError> {
-    let keychain_failure = match current_keychain(stores).read(name) {
-        Ok(Some(value)) => return Ok(Lookup::Found(value)),
-        Ok(None) => None,
-        Err(KeychainFailure::Refused) => {
-            return Err(ServerError::KeychainReadRefused {
-                name: name.to_string(),
-                reason: KeychainFailure::Refused.reason().to_string(),
-            });
-        }
-        Err(failure) => Some(failure),
-    };
-    let file_value = {
-        let _held = lock_file(stores);
-        read_file_secrets(paths)?.value(name).map(str::to_string)
-    };
-    match (file_value, keychain_failure) {
-        (Some(value), _) => Ok(Lookup::Found(value)),
-        (None, Some(KeychainFailure::Unavailable)) => Ok(Lookup::NotInFileKeychainSilent(KeychainFailure::Unavailable)),
-        (None, _) => Ok(Lookup::Absent),
-    }
-}
-
-/// Stores the value in the keychain when it answers, and then takes the name out of the file, so one store holds it
-/// (orchestrator decision 5 of 2026-12-17); else in the file. The file is read first under its lock, so a file that
-/// is refused (`RRS-S4005`) or unusable (`RRS-S4006`) stops the write before anything changes, and is never written
-/// over.
+/// Stores the value in the keychain when it answers, then takes the name out of the file. Otherwise in the file. The
+/// file is read first under its lock, so a file that is refused (`RRS-S4005`) or unusable (`RRS-S4006`) stops the
+/// write before anything changes, and is never written over.
 pub fn set_secret(
     stores: &SecretStores,
     paths: &DataPaths,
@@ -177,9 +147,10 @@ pub fn set_secret(
                 warning: None,
             });
         }
-        Err(KeychainFailure::Refused) => {
-            let reason = KeychainFailure::Refused.reason().to_string();
-            return Err(ServerError::KeychainWriteRefused { reason });
+        Err(failure) if failure.is_refusal() => {
+            return Err(ServerError::KeychainWriteRefused {
+                reason: failure.reason(),
+            });
         }
         Err(failure) => failure,
     };
@@ -191,65 +162,103 @@ pub fn set_secret(
     })
 }
 
-/// Removes the name from both stores. `removed` is true when either held it. A keychain that refuses stops the
-/// delete before the file is touched (`RRS-S4003`). A keychain that isn't answering leaves the keychain unchecked:
-/// the file's copy is still removed, and the answer carries a warning that the keychain may hold the name.
+/// Removes the name from both stores; `removed` is true when either held it. A refusal stops the delete before the
+/// file is touched (`RRS-S4003`).
 pub fn delete_secret(stores: &SecretStores, paths: &DataPaths, name: &str) -> Result<SecretDeleted, ServerError> {
-    let (removed_from_keychain, keychain_failure) = match current_keychain(stores).remove(name) {
+    let (removed_from_keychain, warning) = match current_keychain(stores).remove(name) {
         Ok(removed) => (removed, None),
-        Err(KeychainFailure::Refused) => {
+        Err(failure) if failure.is_refusal() => {
             return Err(ServerError::KeychainDeleteRefused {
                 name: name.to_string(),
-                reason: KeychainFailure::Refused.reason().to_string(),
+                reason: failure.reason(),
             });
         }
-        Err(failure) => (false, Some(failure)),
+        Err(failure) => (false, only_file_checked(failure, DELETE_COMMAND_ID)),
     };
     let removed_from_file = remove_from_file(stores, paths, name)?;
-    let warning = match keychain_failure {
-        Some(KeychainFailure::Unavailable) => Some(diagnostic(
-            CODE_KEYCHAIN_UNCHECKED,
-            &[("reason", KEYCHAIN_UNCHECKED_REASON)],
-        )),
-        _ => None,
-    };
     Ok(SecretDeleted {
         removed: removed_from_keychain || removed_from_file,
         warning,
     })
 }
 
-/// Every name each store holds, the keychain's rows first.
+/// Every name each store holds, sorted by name, a name's keychain row first. A bad file fails the listing rather
+/// than leaving its rows out.
 pub fn list_secrets(stores: &SecretStores, paths: &DataPaths) -> Result<SecretListing, ServerError> {
     let file_names = {
         let _held = lock_file(stores);
         read_file_secrets(paths)?.names()
     };
-    let mut asked: BTreeSet<String> = KNOWN_ACCOUNTS.iter().map(|name| name.to_string()).collect();
-    asked.extend(file_names.iter().cloned());
-    let keychain = current_keychain(stores);
+    let mut names: BTreeSet<String> = KNOWN_ACCOUNTS.iter().map(|name| name.to_string()).collect();
+    names.extend(file_names.iter().cloned());
+    let (keychain_names, warning) = names_in_keychain(stores, &names)?;
     let mut secrets = Vec::new();
-    let mut warning = None;
-    for name in &asked {
-        match keychain.read(name) {
-            Ok(Some(_)) => secrets.push(summary(name, KEYCHAIN_STORE)),
-            Ok(None) => {}
-            Err(KeychainFailure::Refused) => {
-                return Err(ServerError::KeychainReadRefused {
-                    name: name.clone(),
-                    reason: KeychainFailure::Refused.reason().to_string(),
-                });
-            }
-            Err(failure) => {
-                warning = fallback_warning(stores, failure);
-                break;
-            }
+    for name in &names {
+        if keychain_names.contains(name) {
+            secrets.push(summary(name, KEYCHAIN_STORE));
+        }
+        if file_names.contains(name) {
+            secrets.push(summary(name, ENCRYPTED_FILE_STORE));
         }
     }
-    for name in &file_names {
-        secrets.push(summary(name, ENCRYPTED_FILE_STORE));
-    }
     Ok(SecretListing { secrets, warning })
+}
+
+fn current_keychain(stores: &SecretStores) -> Arc<dyn Keychain> {
+    stores
+        .keychain
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// The keychain first, then the file. A refusal stops the lookup (`RRS-S4002`): the file may hold an older copy.
+fn look_up(stores: &SecretStores, paths: &DataPaths, name: &str) -> Result<Lookup, ServerError> {
+    let not_answering = match current_keychain(stores).read(name) {
+        Ok(Some(value)) => return Ok(Lookup::Found(value)),
+        Ok(None) => false,
+        Err(failure) if failure.is_refusal() => {
+            return Err(ServerError::KeychainReadRefused {
+                name: name.to_string(),
+                reason: failure.reason(),
+            });
+        }
+        Err(failure) => !failure.is_unavailable(),
+    };
+    let file_value = {
+        let _held = lock_file(stores);
+        read_file_secrets(paths)?.value(name).map(str::to_string)
+    };
+    match file_value {
+        Some(value) => Ok(Lookup::Found(value)),
+        None if not_answering => Ok(Lookup::MaybeInKeychain),
+        None => Ok(Lookup::Absent),
+    }
+}
+
+/// The names among `names` the keychain holds, and `RRS-S4008` when it stopped answering.
+fn names_in_keychain(
+    stores: &SecretStores,
+    names: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, Option<Diagnostic>), ServerError> {
+    let keychain = current_keychain(stores);
+    let mut held = BTreeSet::new();
+    for name in names {
+        match keychain.read(name) {
+            Ok(Some(_)) => {
+                held.insert(name.clone());
+            }
+            Ok(None) => {}
+            Err(failure) if failure.is_refusal() => {
+                return Err(ServerError::KeychainReadRefused {
+                    name: name.clone(),
+                    reason: failure.reason(),
+                });
+            }
+            Err(failure) => return Ok((BTreeSet::new(), only_file_checked(failure, LIST_COMMAND_ID))),
+        }
+    }
+    Ok((held, None))
 }
 
 fn remove_from_file(stores: &SecretStores, paths: &DataPaths, name: &str) -> Result<bool, ServerError> {
@@ -269,8 +278,21 @@ fn summary(name: &str, store: &str) -> SecretSummary {
     }
 }
 
-/// `RRS-S4001` the first time this daemon falls back to the file, and never again: the fallback is a standing fact,
-/// not news on every write. The daemon's log gets it too.
+/// `RRS-S4008` for a keychain that isn't answering; nothing for one that is unavailable, where the file is the only
+/// store and nothing was left unchecked.
+fn only_file_checked(failure: KeychainFailure, command_id: &str) -> Option<Diagnostic> {
+    if failure.is_unavailable() {
+        return None;
+    }
+    let warning = diagnostic(
+        CODE_ONLY_FILE_CHECKED,
+        &[("reason", failure.reason()), ("command_id", command_id)],
+    );
+    Some(warning)
+}
+
+/// `RRS-S4001` the first time this daemon writes to the file instead of the keychain, and never again: the fallback
+/// is a standing fact, not news on every write. The daemon's log gets it too.
 fn fallback_warning(stores: &SecretStores, failure: KeychainFailure) -> Option<Diagnostic> {
     if stores.fallback_warned.swap(true, Ordering::SeqCst) {
         return None;
@@ -280,6 +302,6 @@ fn fallback_warning(stores: &SecretStores, failure: KeychainFailure) -> Option<D
     Some(warning)
 }
 
-fn lock_file(stores: &SecretStores) -> std::sync::MutexGuard<'_, ()> {
+fn lock_file(stores: &SecretStores) -> MutexGuard<'_, ()> {
     stores.file_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
