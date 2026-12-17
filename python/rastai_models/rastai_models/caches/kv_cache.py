@@ -17,11 +17,10 @@ again except for the mask.
 from dataclasses import dataclass
 
 import torch
+from rastai_plugin.catalog.generated import RRS_M4002
 
 from rastai_models.errors import ModelError
 
-# A dynamic write past the session's maximum length (layout 2.3: a full cache raises RRS-M4xxx with the max length).
-CACHE_FULL_CODE = "RRS-M4002"
 # How a view's keys are laid out, which decides the mask an attention layer needs (blocks/attention.py).
 # Positions 0 up to the newest query's, in order: no cache, or a dynamic write into a KeyValueCache.
 LAYOUT_PREFIX = "prefix"
@@ -65,7 +64,8 @@ class KeyValueCache:
 
     def write(self, start: int, keys: torch.Tensor, values: torch.Tensor) -> KeyValueView:
         """Dynamic pass: stores the pass's keys and values at positions `start` onward and returns every position
-        stored so far, the new ones included. RRS-M4002 when they don't fit."""
+        stored so far, the new ones included. RRS-M4002 when they don't fit: CacheSet.check_room refuses such a pass
+        before any layer writes, and this check is the backstop for a cache used on its own."""
         end = start + keys.shape[POSITION_AXIS]
         check_cache_room(end, self.max_length)
         self.keys[:, :, start:end] = keys
@@ -81,8 +81,9 @@ class KeyValueCache:
 
 
 def check_cache_room(end: int, max_length: int) -> None:
+    """RRS-M4002 (layout 2.3: a full cache) when a pass would end past the session's maximum length."""
     if end > max_length:
         raise ModelError(
-            CACHE_FULL_CODE,
+            RRS_M4002,
             f"the session holds at most {max_length} tokens; this pass would reach {end}",
         )

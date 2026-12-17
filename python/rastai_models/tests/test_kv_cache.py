@@ -1,7 +1,8 @@
 """KeyValueCache and CacheSet (layout python.md sections 2.1, 2.3 and 2.7): a decode token by token through the caches
-gives the logits of one full pass, with dynamic writes and with static `write_at` steps; a pass past the session's
-length is RRS-M4002; and the RoPE tables and masks are built once per pass, with SDPA masking a plain causal pass by
-itself (the M2-03 review item carried to M2-04).
+gives the logits of one full pass, with dynamic writes and with static `write_at` steps (and, in float32, within
+rounding of it); a pass past the session's length is RRS-M4002; and the RoPE tables and masks are built once per pass
+on each layer's device, with SDPA masking a plain causal pass by itself whether or not the last token's attention is
+captured (the M2-03 review item carried to M2-04).
 
 The model is a small two-layer decoder built as a ModelSpec document and validated by rastai_formats, as a worker's
 is. It runs in float64, so the cached and the full computations agree far below any rounding that could hide a wrong
@@ -115,8 +116,8 @@ def decoder_spec() -> ModelSpec:
     return model_spec_from_json(json.loads(validated))
 
 
-def compiled_decoder() -> CompiledModel:
-    model = compile_model(decoder_spec(), "cpu", DTYPE)
+def compiled_decoder(dtype: torch.dtype = DTYPE) -> CompiledModel:
+    model = compile_model(decoder_spec(), "cpu", dtype)
     init_weights(model, SEED)
     model.eval()
     return model
@@ -369,3 +370,53 @@ def test_a_cached_step_captures_the_last_token_pattern_of_the_full_pass() -> Non
     assert len(step_hook.patterns) == LAYER_COUNT
     for full_pattern, step_pattern in zip(full_hook.patterns, step_hook.patterns, strict=True):
         assert torch.allclose(step_pattern, full_pattern, atol=TOLERANCE)
+
+
+# ---- float32, devices and capture ----
+
+# float32 sums in a different order token by token than in one pass, so the two agree to rounding only.
+FLOAT32_TOLERANCE = 1e-5
+
+
+def test_float32_decode_equals_one_full_pass_within_rounding() -> None:
+    """The float64 tests find a key at a wrong position; this one finds a cache whose dtype isn't the model's."""
+    model = compiled_decoder(torch.float32)
+    tokens = prompt_tokens()
+    expected = full_pass_logits(model, tokens)
+    for decoded in (dynamic_decode_logits(model, tokens, [1] * PROMPT_LENGTH), static_decode_logits(model, tokens, 3)):
+        assert decoded.dtype == torch.float32
+        assert torch.allclose(decoded, expected, atol=FLOAT32_TOLERANCE)
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    assert all(cache.keys.dtype == torch.float32 for cache in caches.caches.values())
+
+
+@pytest.mark.parametrize("decode_position", [None, torch.tensor([3])])
+def test_query_positions_are_on_the_layer_device(decode_position: torch.Tensor | None) -> None:
+    """A layer placed on another device (M6) gets its positions, and the tables built from them, on its own device,
+    even when the decode position lives on the first one. The meta device stands in for a second GPU."""
+    model = compiled_decoder()
+    context = ForwardContext(caches=build_caches(model, BATCH_SIZE, MAX_LENGTH), decode_position=decode_position)
+    other_device = torch.device("meta")
+    positions = attention.pass_query_positions(context, 1, other_device)
+    assert positions.device == other_device
+    assert attention.pass_query_positions(context, 1, other_device) is positions
+
+
+def test_last_token_capture_keeps_sdpa_on_its_own_causal_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turning the live panel on must not hand SDPA a mask the uncaptured pass doesn't have: on a GPU that can pick
+    another kernel and change the logits. The side pattern of the newest query needs no mask."""
+    model = compiled_decoder()
+    calls = record_sdpa_masks(monkeypatch)
+    with torch.inference_mode():
+        model(prompt_tokens(), context=ForwardContext(attention_capture=CAPTURE_LAST_TOKEN_ATTENTION))
+    assert calls == [(None, True)] * LAYER_COUNT
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_captured_prefill_gives_the_logits_of_the_uncaptured_one(dtype: torch.dtype) -> None:
+    model = compiled_decoder(dtype)
+    tokens = prompt_tokens()
+    with torch.inference_mode():
+        plain = model(tokens)
+        captured = model(tokens, context=ForwardContext(attention_capture=CAPTURE_LAST_TOKEN_ATTENTION))
+    assert torch.equal(plain, captured)

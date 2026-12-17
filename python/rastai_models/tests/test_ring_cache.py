@@ -1,6 +1,7 @@
 """RingKeyValueCache (layout python.md sections 2.1, 2.3 and 2.7): a sliding layer keeps window-sized slots, and a
 decode through the ring gives the logits of a decode through a full cache with the sliding mask, on a prompt that
-crosses the 512-token window three times. build_caches picks the ring from the model's traits.
+crosses the 512-token window three times. build_caches picks the ring from each layer's window, the attribute the
+model's traits are derived from. A refused or failed pass never leaves the rings out of step with the session.
 
 The model is a small Gemma-shaped decoder, a sliding layer and then a full layer, each with its own RoPE base. It is
 built as a ModelSpec document, validated by rastai_formats, and runs in float64, so the ring and the full cache agree
@@ -20,6 +21,9 @@ from rastai_models import (
     CompiledModel,
     ForwardContext,
     KeyValueCache,
+    ModelError,
+    ModelTraits,
+    PointHook,
     RingKeyValueCache,
     build_caches,
     compile_model,
@@ -28,6 +32,9 @@ from rastai_models import (
 
 SEED = 7
 WINDOW = 512
+# A session just longer than the window, so the ring and the full cache both exist, for the refusal tests.
+SHORT_SESSION_LENGTH = 600
+CACHE_FULL_CODE = "RRS-M4002"
 # The prompt crosses the window three times: at positions 512, 1024 and 1536.
 WINDOW_CROSSINGS = 3
 PROMPT_LENGTH = WINDOW_CROSSINGS * WINDOW + 64
@@ -304,3 +311,111 @@ def test_a_static_step_of_the_sliding_layer_reads_only_the_window(monkeypatch: p
         context = ForwardContext(caches=caches, decode_position=torch.tensor([0]))
         model(prompt_tokens()[:, :1], context=context)
     assert counts == [WINDOW, MAX_LENGTH]
+
+
+# ---- refused, failed and resumed passes ----
+
+
+def ring_state(caches: CacheSet) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ring = caches.cache_for(SLIDING_PATH)
+    return ring.slot_positions.clone(), ring.keys.clone(), ring.values.clone()
+
+
+def test_a_refused_pass_leaves_the_rings_untouched() -> None:
+    """The sliding layer runs before the full one, so a pass the full cache has no room for must be refused before
+    the ring stores anything; the next pass that fits then equals the same pass on a session that never saw it."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    prefill_length = SHORT_SESSION_LENGTH - 20
+    sessions = []
+    for _ in range(2):
+        caches = build_caches(model, BATCH_SIZE, SHORT_SESSION_LENGTH)
+        dynamic_decode_logits(model, caches, tokens[:, :prefill_length], [prefill_length])
+        sessions.append(caches)
+    refused, untouched = sessions
+    before = ring_state(refused)
+    with torch.inference_mode(), pytest.raises(ModelError) as raised:
+        model(tokens[:, prefill_length : prefill_length + 30], context=ForwardContext(caches=refused))
+    assert raised.value.code == CACHE_FULL_CODE
+    for kept, now in zip(before, ring_state(refused), strict=True):
+        assert torch.equal(kept, now)
+    assert refused.length == prefill_length
+    next_tokens = tokens[:, prefill_length : prefill_length + 5]
+    with torch.inference_mode():
+        after_refusal = model(next_tokens, context=ForwardContext(caches=refused))
+        fresh = model(next_tokens, context=ForwardContext(caches=untouched))
+    assert torch.equal(after_refusal, fresh)
+
+
+def test_a_set_of_rings_alone_has_no_length_limit() -> None:
+    """A ring never fills, so with no full cache in the set nothing refuses a pass past max_length."""
+    model = compiled_decoder()
+    caches = build_caches(model, BATCH_SIZE, SHORT_SESSION_LENGTH)
+    del caches.caches[FULL_PATH]
+    caches.check_room(SHORT_SESSION_LENGTH + 1)
+
+
+class FailingHook(PointHook):
+    """Raises at the full layer, after the sliding layer's ring has stored the pass's keys."""
+
+    def at_point(self, point_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if point_name == FULL_PATH:
+            raise RuntimeError("stopped partway")
+        return tensor
+
+
+def test_a_pass_that_fails_partway_breaks_the_set() -> None:
+    """The ring already holds keys of the failed pass and lost the ones they replaced, so no later pass may use the
+    set: the session builds a new one (cache_set.py, layout 2.3)."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    with torch.inference_mode():
+        model(tokens[:, :WINDOW], context=ForwardContext(caches=caches))
+        with pytest.raises(RuntimeError, match="stopped partway"):
+            model(tokens[:, WINDOW : WINDOW + 10], context=ForwardContext(caches=caches, hook=FailingHook()))
+        assert caches.broken
+        with pytest.raises(ValueError, match="build a new set"):
+            model(tokens[:, WINDOW : WINDOW + 10], context=ForwardContext(caches=caches))
+        position = torch.tensor([WINDOW])
+        with pytest.raises(ValueError, match="build a new set"):
+            model(tokens[:, WINDOW : WINDOW + 1], context=ForwardContext(caches=caches, decode_position=position))
+
+
+def test_static_steps_then_advance_then_a_dynamic_pass_equal_one_full_pass() -> None:
+    """The next chat turn after decoding: the session advances the set by its static steps, then prefills the turn
+    dynamically. The steps cross the window, so a ring that counted a position twice would show it."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    prefill_length = 100
+    steps_end = prefill_length + WINDOW + 20
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    pieces = [dynamic_decode_logits(model, caches, tokens[:, :prefill_length], [prefill_length])]
+    pieces.append(static_steps_from(model, caches, tokens, prefill_length, steps_end))
+    caches.advance(steps_end - prefill_length)
+    pieces.append(dynamic_decode_logits(model, caches, tokens[:, steps_end:], [PROMPT_LENGTH - steps_end]))
+    with torch.inference_mode():
+        assert torch.allclose(torch.cat(pieces, dim=1), model(tokens), atol=TOLERANCE)
+
+
+def test_a_dynamic_pass_after_static_steps_needs_the_advance_first() -> None:
+    """Without the advance the pass would write at the prefill's length, over positions the steps already hold."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    dynamic_decode_logits(model, caches, tokens[:, :10], [10])
+    static_steps_from(model, caches, tokens, 10, 13)
+    with torch.inference_mode(), pytest.raises(ValueError, match="advance"):
+        model(tokens[:, 13:15], context=ForwardContext(caches=caches))
+    assert not caches.broken
+
+
+def test_a_sliding_layer_the_traits_do_not_list_still_gets_a_ring() -> None:
+    """A sliding layer inside a block body (M2-05) has a node path but no entry in ModelTraits.sliding_node_ids,
+    which lists top-level node ids; build_caches reads the window from the layer itself, so it still gets a ring."""
+    model = compiled_decoder()
+    assert model.traits.sliding_node_ids == (SLIDING_PATH,)
+    model.traits = ModelTraits()
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    assert isinstance(caches.cache_for(SLIDING_PATH), RingKeyValueCache)
+    assert isinstance(caches.cache_for(FULL_PATH), KeyValueCache)

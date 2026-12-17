@@ -9,7 +9,7 @@ encoder node (contracts 5.2). Each node's output is an observation point named b
 hook in the pass's ForwardContext sees every point in graph order and may edit the tensor the graph goes on with. An op
 with extra outputs (attention's head outputs and patterns) passes its sibling points to the hook inside its own forward,
 before the node's point. A node's `observe` covers only its own output; its sibling points are emitted whenever the
-pass has a hook. A dynamic pass with KV caches in its context advances them once it is over (caches/). The
+pass has a hook. A pass with KV caches in its context checks and updates them around the graph (caches/). The
 decoder-only parts of the layout's interface (final_norm, unembed, prepare) join with the decoder graphs (M2-05);
 placement is applied by apply_placement (M6) from the spec's `placement{}` field, which Python never plans (contracts
 2.4 rule 10).
@@ -50,11 +50,36 @@ class CompiledModel(nn.Module):
         runs the default one (SDPA, nothing captured, no hook).
 
         The pass gets its own empty `pass_tables`, so tables never carry over from an earlier pass that used the same
-        context; the copy shares everything else (the caches, the hook, the auxiliary loss list). With caches, a
-        dynamic pass advances them by its token count once every layer has written."""
+        context; the copy shares everything else (the caches, the hook, the auxiliary loss list).
+
+        With caches (caches/cache_set.py has the rules): a dynamic pass is checked for room before any layer writes and
+        advances the set by its token count once every layer has written; a static step marks the set as waiting for
+        the session's advance. A pass that raises after it began marks the set broken, because some rings may already
+        hold its keys."""
         if context is None:
             context = ForwardContext()
         context = replace(context, pass_tables={})
+        caches = context.caches
+        is_dynamic = context.decode_position is None
+        # The model's input is one token sequence, [batch, length], so its length is the pass's token count.
+        token_count = input_sequence.shape[1]
+        if caches is not None:
+            caches.check_usable()
+            if is_dynamic:
+                caches.check_room(token_count)
+        try:
+            outputs = self.run_graph(input_sequence, context)
+        except BaseException:
+            if caches is not None:
+                caches.broken = True
+            raise
+        if caches is not None and is_dynamic:
+            caches.advance(token_count)
+        elif caches is not None:
+            caches.static_steps_pending = True
+        return outputs
+
+    def run_graph(self, input_sequence: torch.Tensor, context: ForwardContext) -> dict[str, torch.Tensor]:
         outputs: dict[str, torch.Tensor] = {}
         for step, op_module in zip(self.graph_steps, self.op_modules, strict=True):
             step_inputs = [read_step_input(source, input_sequence, outputs) for source in step.inputs]
@@ -62,9 +87,6 @@ class CompiledModel(nn.Module):
             if is_observed(step.node) and context.hook is not None:
                 output = context.hook.at_point(step.node.node_id, output)
             outputs[step.node.node_id] = output
-        if context.caches is not None and context.decode_position is None:
-            # The model's input is one token sequence, [batch, length], so its length is the pass's token count.
-            context.caches.advance(input_sequence.shape[1])
         return outputs
 
     def point_names(self) -> list[str]:
