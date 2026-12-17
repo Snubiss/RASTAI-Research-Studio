@@ -15,7 +15,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::describe::types::{FieldKind, OPTIONAL, REQUIRED, TypeDescription, enum_of, field, type_description};
+use crate::describe::types::{
+    FieldDescription, FieldKind, OPTIONAL, REQUIRED, TypeDescription, enum_of, field, type_description,
+};
 use crate::documents::model::MODEL_SCHEMA_ID;
 
 /// Every op of contracts 5.3, in its order.
@@ -93,7 +95,7 @@ const CLASSIFIER_HEAD_NAME: &str = "ClassifierHeadAttributes";
 
 // The enum values, as serde writes each enum.
 const POOL_MODE_VALUES: &[&str] = &["max", "mean"];
-const ACTIVATION_FUNCTION_VALUES: &[&str] = &["relu", "gelu", "silu", "tanh", "sigmoid"];
+const ACTIVATION_FUNCTION_VALUES: &[&str] = &["relu", "gelu", "silu", "tanh", "sigmoid", "gelu_tanh"];
 const ATTENTION_VARIANT_VALUES: &[&str] = &["mha", "gqa", "sliding"];
 const FEED_FORWARD_VARIANT_VALUES: &[&str] = &["dense", "gated"];
 const ROPE_SCALING_VALUES: &[&str] = &["none", "linear", "llama3", "yarn"];
@@ -125,6 +127,7 @@ const EXPECTED_POSITIVE: &str = "a whole number of 1 or more";
 const EXPECTED_POSITIVE_NUMBER: &str = "a number above 0";
 const EXPECTED_CLASS_COUNT: &str = "a whole number of 2 or more: a classifier needs two classes at least";
 const EXPECTED_PROBABILITY: &str = "a probability from 0 up to, but not including, 1";
+const EXPECTED_QK_NORM_OFFSET: &str = "true only with qk_norm: the offset is a setting of the query and key norms";
 const EXPECTED_WINDOW: &str = "a window of 1 or more tokens, and only for variant sliding";
 const EXPECTED_KV_HEADS: &str = "a head count of 1 or more that divides head_count; for variant gqa, fewer than \
      head_count; for variant mha, left out or equal to head_count";
@@ -177,7 +180,9 @@ pub enum AttentionVariant {
 ///
 /// The op holds its own projections: query to `head_count * head_dim`, key and value to `kv_head_count * head_dim`
 /// (the same as `head_count` when left out), and the output projection back to `hidden_size`. The projections have no
-/// bias, which the decoder families don't use. `qk_norm` adds an RMS norm of `head_dim` on queries and on keys.
+/// bias, which the decoder families don't use. `qk_norm` adds an RMS norm of `head_dim` on queries and on keys;
+/// `qk_norm_scale_offset` makes those two norms add their learned scale to one, as Gemma 3 stores it. `score_scale`
+/// multiplies the query-key scores before the softmax; left out, it is one over the square root of `head_dim`.
 /// `rope` rotates queries and keys by position; it is part of attention because it acts after the projections and
 /// on the query and key heads only. `window` is the number of tokens a sliding layer looks back over.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +197,10 @@ pub struct AttentionAttributes {
     pub window: Option<u64>,
     #[serde(default)]
     pub qk_norm: bool,
+    #[serde(default)]
+    pub qk_norm_scale_offset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope: Option<RopeSettings>,
 }
@@ -336,6 +345,8 @@ pub enum ActivationFunction {
     Silu,
     Tanh,
     Sigmoid,
+    /// GELU with the tanh approximation (Hugging Face's `gelu_pytorch_tanh`), which Gemma's feed-forward layers use.
+    GeluTanh,
 }
 
 /// Joins its inputs, in `to_input` order, along one axis; the other axes must agree.
@@ -580,6 +591,12 @@ fn check_attention(problems: &mut Vec<AttributeProblem>, attention: &AttentionAt
     if !window_fits {
         problems.push(problem("window", EXPECTED_WINDOW));
     }
+    if attention.qk_norm_scale_offset && !attention.qk_norm {
+        problems.push(problem("qk_norm_scale_offset", EXPECTED_QK_NORM_OFFSET));
+    }
+    if attention.score_scale.is_some_and(|scale| !above_zero(scale)) {
+        problems.push(problem("score_scale", EXPECTED_POSITIVE_NUMBER));
+    }
     if attention.rope.as_ref().is_some_and(|rope| !rope_fits(rope)) {
         problems.push(problem("rope", EXPECTED_ROPE));
     }
@@ -718,53 +735,80 @@ fn describe_layer_norm() -> TypeDescription {
 }
 
 fn describe_attention() -> TypeDescription {
+    let mut fields = attention_size_fields();
+    fields.extend(attention_score_fields());
     type_description(
         ATTENTION_NAME,
         MODEL_SCHEMA_ID,
         "attention over one sequence: [batch, length, hidden_size] to the same shape, with its own projections.",
-        vec![
-            field(
-                "variant",
-                enum_of(ATTENTION_VARIANT_VALUES),
-                REQUIRED,
-                "mha (one key and value head per query head), gqa (grouped key and value heads) or sliding (a window \
-                 of tokens only).",
-            ),
-            field(
-                "hidden_size",
-                FieldKind::Integer,
-                REQUIRED,
-                "Size of its input's last axis and of its output.",
-            ),
-            field("head_count", FieldKind::Integer, REQUIRED, "Query heads."),
-            field(
-                "kv_head_count",
-                FieldKind::Integer,
-                OPTIONAL,
-                "Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide \
-                 head_count.",
-            ),
-            field("head_dim", FieldKind::Integer, REQUIRED, "Size of each head."),
-            field(
-                "window",
-                FieldKind::Integer,
-                OPTIONAL,
-                "Tokens a sliding layer looks back over; required for sliding and left out otherwise.",
-            ),
-            field(
-                "qk_norm",
-                FieldKind::Boolean,
-                OPTIONAL,
-                "Whether queries and keys are RMS-normalized per head before rotation; false by default.",
-            ),
-            field(
-                "rope",
-                FieldKind::Type(ROPE_NAME.to_string()),
-                OPTIONAL,
-                "Rotary position embedding of queries and keys; none when left out.",
-            ),
-        ],
+        fields,
     )
+}
+
+/// The variant, sizes, head counts and window of an attention op.
+fn attention_size_fields() -> Vec<FieldDescription> {
+    vec![
+        field(
+            "variant",
+            enum_of(ATTENTION_VARIANT_VALUES),
+            REQUIRED,
+            "mha (one key and value head per query head), gqa (grouped key and value heads) or sliding (a window \
+                 of tokens only).",
+        ),
+        field(
+            "hidden_size",
+            FieldKind::Integer,
+            REQUIRED,
+            "Size of its input's last axis and of its output.",
+        ),
+        field("head_count", FieldKind::Integer, REQUIRED, "Query heads."),
+        field(
+            "kv_head_count",
+            FieldKind::Integer,
+            OPTIONAL,
+            "Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide \
+                 head_count.",
+        ),
+        field("head_dim", FieldKind::Integer, REQUIRED, "Size of each head."),
+        field(
+            "window",
+            FieldKind::Integer,
+            OPTIONAL,
+            "Tokens a sliding layer looks back over; required for sliding and left out otherwise.",
+        ),
+    ]
+}
+
+/// What an attention op does to its queries and keys before the softmax: their norms, the score scale and RoPE.
+fn attention_score_fields() -> Vec<FieldDescription> {
+    vec![
+        field(
+            "qk_norm",
+            FieldKind::Boolean,
+            OPTIONAL,
+            "Whether queries and keys are RMS-normalized per head before rotation; false by default.",
+        ),
+        field(
+            "qk_norm_scale_offset",
+            FieldKind::Boolean,
+            OPTIONAL,
+            "With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores \
+                 it; false by default.",
+        ),
+        field(
+            "score_scale",
+            FieldKind::Number,
+            OPTIONAL,
+            "Multiplies the query-key scores before the softmax; one over the square root of head_dim when left \
+                 out.",
+        ),
+        field(
+            "rope",
+            FieldKind::Type(ROPE_NAME.to_string()),
+            OPTIONAL,
+            "Rotary position embedding of queries and keys; none when left out.",
+        ),
+    ]
 }
 
 fn describe_rope() -> TypeDescription {
@@ -1004,7 +1048,7 @@ fn describe_activation() -> TypeDescription {
             "function",
             enum_of(ACTIVATION_FUNCTION_VALUES),
             REQUIRED,
-            "relu, gelu, silu, tanh or sigmoid.",
+            "relu, gelu, silu, tanh, sigmoid or gelu_tanh (GELU with the tanh approximation).",
         )],
     )
 }
@@ -1120,6 +1164,8 @@ mod tests {
         };
         assert_eq!(attention.kv_head_count, None);
         assert!(!attention.qk_norm);
+        assert!(!attention.qk_norm_scale_offset);
+        assert_eq!(attention.score_scale, None);
         assert!(attention.rope.is_none());
         let rope: RopeSettings = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
@@ -1170,6 +1216,8 @@ mod tests {
             head_dim: 4,
             window,
             qk_norm: false,
+            qk_norm_scale_offset: false,
+            score_scale: None,
             rope: None,
         })
     }
@@ -1196,6 +1244,23 @@ mod tests {
         for typed in &refused {
             assert!(!op_attribute_problems(typed).is_empty(), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_qk_norm_offset_needs_qk_norm_and_a_score_scale_must_be_positive() {
+        let mut typed = attention(AttentionVariant::Mha, None, None);
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.qk_norm_scale_offset = true;
+            attributes.score_scale = Some(0.0);
+        }
+        let problems = op_attribute_problems(&typed);
+        let attributes: Vec<&str> = problems.iter().map(|problem| problem.attribute).collect();
+        assert_eq!(attributes, ["qk_norm_scale_offset", "score_scale"]);
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.qk_norm = true;
+            attributes.score_scale = Some(0.0625);
+        }
+        assert!(op_attribute_problems(&typed).is_empty());
     }
 
     #[test]
@@ -1242,6 +1307,7 @@ mod tests {
             ActivationFunction::Silu,
             ActivationFunction::Tanh,
             ActivationFunction::Sigmoid,
+            ActivationFunction::GeluTanh,
         ];
         let written: Vec<Value> = functions
             .iter()

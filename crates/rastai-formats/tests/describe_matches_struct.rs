@@ -959,6 +959,8 @@ fn every_decoder_op_attributes_type_matches_its_description() {
         head_dim: 256,
         window: Some(512),
         qk_norm: true,
+        qk_norm_scale_offset: true,
+        score_scale: Some(0.0625),
         rope: Some(rope),
     };
     assert_description_matches(&attention, "AttentionAttributes");
@@ -966,7 +968,7 @@ fn every_decoder_op_attributes_type_matches_its_description() {
         variant: FeedForwardVariant::Gated,
         hidden_size: 1152,
         intermediate_size: 6912,
-        activation: ActivationFunction::Gelu,
+        activation: ActivationFunction::GeluTanh,
     };
     assert_description_matches(&feed_forward, "FeedForwardAttributes");
     assert_description_matches(&ResidualAddAttributes {}, "ResidualAddAttributes");

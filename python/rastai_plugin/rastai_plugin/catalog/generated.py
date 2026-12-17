@@ -220,6 +220,8 @@ RRS_M0604 = "RRS-M0604"
 RRS_M1001 = "RRS-M1001"
 RRS_M1002 = "RRS-M1002"
 RRS_M1003 = "RRS-M1003"
+RRS_M1004 = "RRS-M1004"
+RRS_M1005 = "RRS-M1005"
 RRS_M2001 = "RRS-M2001"
 RRS_M2002 = "RRS-M2002"
 RRS_M2003 = "RRS-M2003"
@@ -2478,6 +2480,28 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Pick another model, or a version of it that needs no remote code.",
         fix_command_id="",
         docs_anchor="rrs-m1003",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M1004,
+        severity="error",
+        title="The model's config.json can't be read",
+        message="The model configuration {file_name} can't be read: {reason}.",
+        basic_text="The file that describes this model's shape can't be used: it isn't valid JSON, it is too large, or a setting the model needs is missing or has the wrong kind of value.",
+        fix_text="Read the reason in the message. A damaged file comes back whole with a fresh download of the model; a file that comes this way from the model's publisher can't be loaded as it is.",
+        fix_command_id="",
+        docs_anchor="rrs-m1004",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M1005,
+        severity="error",
+        title="The model uses a variant its family doesn't support",
+        message="{model_name} is a {family} model with {feature}, which Rastai's {family} family doesn't support.",
+        basic_text="Rastai knows this kind of model, but this one uses a setting or a part that Rastai's version of it can't run yet, such as an image encoder beside the text model.",
+        fix_text="Pick a version of the model without that setting, such as its text-only release.",
+        fix_command_id="",
+        docs_anchor="rrs-m1005",
         retired=False,
     ),
     CatalogEntry(

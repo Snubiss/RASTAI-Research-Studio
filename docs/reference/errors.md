@@ -2614,6 +2614,24 @@ Source: `catalog/errors/RRS-M.json`.
 - **In plain words:** This model only runs with its own downloaded code, which Rastai never runs.
 - **Fix:** Pick another model, or a version of it that needs no remote code.
 
+<a id="rrs-m1004"></a>
+
+### RRS-M1004: The model's config.json can't be read
+
+- **Severity:** error
+- **Message:** The model configuration {file_name} can't be read: {reason}.
+- **In plain words:** The file that describes this model's shape can't be used: it isn't valid JSON, it is too large, or a setting the model needs is missing or has the wrong kind of value.
+- **Fix:** Read the reason in the message. A damaged file comes back whole with a fresh download of the model; a file that comes this way from the model's publisher can't be loaded as it is.
+
+<a id="rrs-m1005"></a>
+
+### RRS-M1005: The model uses a variant its family doesn't support
+
+- **Severity:** error
+- **Message:** {model_name} is a {family} model with {feature}, which Rastai's {family} family doesn't support.
+- **In plain words:** Rastai knows this kind of model, but this one uses a setting or a part that Rastai's version of it can't run yet, such as an image encoder beside the text model.
+- **Fix:** Pick a version of the model without that setting, such as its text-only release.
+
 <a id="rrs-m2001"></a>
 
 ### RRS-M2001: Weights not found in the HF cache or the blob store; nothing is downloaded
