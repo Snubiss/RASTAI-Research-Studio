@@ -18,7 +18,9 @@ service NodeHubService {
   // daemon's own command messages, so a command looks the same from a node as from any other client.
   rpc ExecuteCommand(rastai.commands.v1.ExecuteRequest) returns (rastai.commands.v1.ExecuteResponse);
   // A short-lived secret for one purpose, for a job the daemon started. The daemon answers only for a purpose the
-  // job's JobSpec allows; cloud and archive credentials never leave the daemon (contracts 8.5).
+  // job's kind allows, to a live job on the calling node (contracts 4.9); cloud and archive credentials never leave
+  // the daemon (contracts 8.5). An allowed purpose whose secret isn't saved answers an empty value and no diagnostic,
+  // and the node goes on without it.
   rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
 }
 
@@ -36,7 +38,7 @@ message HeartbeatResponse {}
 // The purpose names a secret is for (contracts 15.7). M2 uses hf_download; M5-E07 adds mysql:<connection_name>.
 message GetSecretRequest {
   string purpose = 1;
-  // The job asking; the daemon checks the purpose against that job's JobSpec.
+  // The job asking; the daemon checks the purpose against that job's kind and node.
   string job_id = 2;
 }
 
@@ -44,6 +46,7 @@ message GetSecretRequest {
 message GetSecretResponse {
   string value = 1;
   int64 expires_unix_ms = 2;
-  // Why the daemon refused the purpose or the job (the catalog code says which); unset on success.
+  // Why the daemon refused the purpose or the job (RRS-S4007), or why the secret store couldn't be read (RRS-S4005,
+  // RRS-S4006, with an empty value the node goes on without); unset on success and when no secret is saved.
   rastai.common.v1.Diagnostic diagnostic = 3;
 }

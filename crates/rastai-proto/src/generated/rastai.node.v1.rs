@@ -345,7 +345,7 @@ pub struct HeartbeatResponse {
 pub struct GetSecretRequest {
     #[prost(string, tag="1")]
     pub purpose: ::prost::alloc::string::String,
-    /// The job asking; the daemon checks the purpose against that job's JobSpec.
+    /// The job asking; the daemon checks the purpose against that job's kind and node.
     #[prost(string, tag="2")]
     pub job_id: ::prost::alloc::string::String,
 }
@@ -356,7 +356,8 @@ pub struct GetSecretResponse {
     pub value: ::prost::alloc::string::String,
     #[prost(int64, tag="2")]
     pub expires_unix_ms: i64,
-    /// Why the daemon refused the purpose or the job (the catalog code says which); unset on success.
+    /// Why the daemon refused the purpose or the job (RRS-S4007), or why the secret store couldn't be read (RRS-S4005,
+    /// RRS-S4006, with an empty value the node goes on without); unset on success and when no secret is saved.
     #[prost(message, optional, tag="3")]
     pub diagnostic: ::core::option::Option<super::super::common::v1::Diagnostic>,
 }
