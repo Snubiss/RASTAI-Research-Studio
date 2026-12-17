@@ -1,7 +1,8 @@
 //! The `secret` area's types (contracts 6.4, 8.5): the OS keychain entries the daemon keeps, by account name.
 //!
 //! A secret's value is an argument of `secret.set` and nothing else. Its field is `secret`, so the command journal
-//! writes it as `"<redacted>"` (contracts 5.1); the listing returns names and stores only, never values.
+//! writes it as `"<redacted>"` (contracts 5.1); the listing returns names and stores only, never values. Its Debug is
+//! hand-written for the same reason: `{:?}` prints the value as `"<redacted>"`.
 //!
 //! A secret lives in one of two stores (contracts 8.5): the OS keychain, or the encrypted file `secrets.enc` when the
 //! keychain was unavailable at the time it was written. Lookups read through both, so `secret.list` says which one
@@ -9,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{command_type, secret};
+use crate::commands::{REDACTED_VALUE, command_type, secret};
 use crate::describe::types::{FieldKind, REQUIRED, TypeDescription, enum_of, field, list_of};
 
 const SET_COMMAND_ID: &str = "secret.set";
@@ -19,11 +20,21 @@ const SECRET_SUMMARY_TYPE: &str = "SecretSummary";
 /// The stores a secret can live in, the keychain first because lookups try it first (contracts 8.5).
 const SECRET_STORES: &[&str] = &["keychain", "encrypted_file"];
 
-/// Store a value under a keychain account name, such as `hf_token`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Store a value under a keychain account name, such as `hf_token`. Debug is hand-written: it never prints the value.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretSetArgs {
     pub name: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for SecretSetArgs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretSetArgs")
+            .field("name", &self.name)
+            .field("value", &REDACTED_VALUE)
+            .finish()
+    }
 }
 
 /// The account name that was written. The value is never echoed back.
@@ -175,4 +186,23 @@ pub fn describe_secret_summary() -> TypeDescription {
         "One secret's account name and the store that holds it.",
         fields,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_prints_the_name_and_never_the_value() {
+        let arguments = SecretSetArgs {
+            name: "hf_token".to_string(),
+            value: "hf_secretvalue123".to_string(),
+        };
+        let printed = format!("{arguments:?} {arguments:#?}");
+        assert!(!printed.contains("hf_secretvalue123"), "{printed}");
+        assert!(
+            printed.contains("hf_token") && printed.contains(REDACTED_VALUE),
+            "{printed}"
+        );
+    }
 }

@@ -8,6 +8,8 @@ import json
 
 import pytest
 from rastai_formats.generated import (
+    HfLoginArgs,
+    SecretSetArgs,
     SharedHeader,
     TrainStartArgs,
     node_status_result_from_json,
@@ -126,3 +128,13 @@ def test_command_arguments_are_keyword_only_and_optional_fields_stay_out() -> No
     assert train_start_args_from_json(written) == arguments
     with pytest.raises(TypeError):
         TrainStartArgs("classification", "textcnn.rrsmodel", "reviews.jsonl")  # type: ignore[misc]
+
+
+def test_a_secret_field_never_shows_in_repr() -> None:
+    # x-rastai-secret fields have their repr off, so a printed value or a traceback never shows the credential (M2-18).
+    secret_set = SecretSetArgs(name="hf_token", value="hf_secretvalue123")
+    login = HfLoginArgs(token="hf_secretvalue123")
+    printed = repr(secret_set) + str(login)
+    assert "hf_secretvalue123" not in printed
+    assert "hf_token" in printed
+    assert login.token == "hf_secretvalue123"

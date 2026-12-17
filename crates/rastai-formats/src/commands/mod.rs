@@ -50,6 +50,9 @@ const NO_ARGUMENTS: &str = "{}";
 const ARGUMENTS_FILE_NAME: &str = "";
 /// What the arguments of a command without a description must be (a plugin's, until its `types.json` is read, M4).
 const ANY_ARGUMENTS_OBJECT: &str = "an object";
+/// What a `{:?}` prints in place of a `secret` field. A struct printed into a log, a panic or a test failure must not
+/// hand out the credential it carries, so every type with a `secret` field has a hand-written Debug that prints this.
+pub(crate) const REDACTED_VALUE: &str = "<redacted>";
 
 /// One core command's argument and result descriptions.
 #[derive(Debug, Clone, Copy)]
