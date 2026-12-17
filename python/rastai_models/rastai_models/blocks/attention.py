@@ -101,6 +101,11 @@ class Attention(OpModule):
             self.inverse_frequencies = self.inverse_frequency_master.to(self.inverse_frequencies.device)
         return module
 
+    def prepare(self, device: str | torch.device) -> None:
+        """The inverse frequencies on `device`, from the float32 master (a meta-built layer has a meta buffer)."""
+        if self.has_rope:
+            self.inverse_frequencies = self.inverse_frequency_master.to(device)
+
     def forward(self, hidden: torch.Tensor, context: ForwardContext | None = None) -> torch.Tensor:
         batch_size, length, _ = hidden.shape
         check_static_step(context, length)

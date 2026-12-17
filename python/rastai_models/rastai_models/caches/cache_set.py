@@ -5,9 +5,9 @@ A layer with a sliding window shorter than the session gets a RingKeyValueCache 
 layer gets a KeyValueCache of the session's maximum length. A window as long as the session or longer never drops a
 position, so that layer gets a KeyValueCache too: a ring would be larger and save nothing. The window is read from the
 layer's own module, the attribute `ModelTraits.sliding_node_ids` is derived from: the traits list top-level nodes by
-id, while the caches are keyed by node path, and a sliding layer inside a block body (M2-05) has a path but no traits
-entry. For top-level nodes the two give the same layers. Each cache takes the device and dtype of its layer's key
-projection, so a model split across devices keeps each layer's cache next to it.
+id, while the caches are keyed by node path, and a sliding layer inside a block body (stamped by graph_order.py) has
+a path but no traits entry. For top-level nodes the two give the same layers. Each cache takes the device and dtype
+of its layer's key projection, so a model split across devices keeps each layer's cache next to it.
 
 The rules a session (M3) follows:
 

@@ -23,12 +23,19 @@ class Embedding(OpModule):
         parsed = embedding_attributes_from_json(attributes)
         self.weight = new_parameter((parsed.vocab_size, parsed.embedding_size), device, dtype)
         scale = DEFAULT_SCALE if parsed.scale is None else parsed.scale
+        # Kept so prepare can build the buffer again on another device (a model compiled on the meta device).
+        self.scale = scale
         # A buffer, not a parameter: it is a constant of the design, not a trained value, so it is neither counted nor
         # saved with the weights. It is built here, not in forward, so a captured decode step copies nothing to the
         # device.
         self.register_buffer(
             "scale_value", torch.tensor(scale, dtype=torch.float32).to(device=device, dtype=dtype), persistent=False
         )
+
+    def prepare(self, device: str | torch.device) -> None:
+        """The scale on `device`, rounded to the buffer's dtype exactly as at build time."""
+        scale = torch.tensor(self.scale, dtype=torch.float32)
+        self.scale_value = scale.to(device=device, dtype=self.scale_value.dtype)
 
     def forward(self, token_ids: torch.Tensor, context: ForwardContext | None = None) -> torch.Tensor:
         return functional.embedding(token_ids, self.weight) * self.scale_value

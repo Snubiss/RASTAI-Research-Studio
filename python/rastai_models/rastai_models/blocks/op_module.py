@@ -31,6 +31,10 @@ class OpModule(nn.Module):
     def init_parameters(self, generator: torch.Generator) -> None:
         """Fills the parameters from `generator` (a fresh design). An op without parameters keeps this."""
 
+    def prepare(self, device: str | torch.device) -> None:
+        """Builds the op's tables (buffers that aren't weights) on `device`. A model compiled on the meta device has
+        meta buffers until this runs (CompiledModel.prepare). An op without tables keeps this."""
+
     def sibling_points(self) -> tuple[str, ...]:
         """The names of the op's extra observation points, without the node path, in the order the hook sees them.
         Only some passes emit each one (the attention pattern only under full capture), so this lists every name the
