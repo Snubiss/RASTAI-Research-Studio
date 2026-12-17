@@ -229,6 +229,7 @@ RRS_M3001 = "RRS-M3001"
 RRS_M3002 = "RRS-M3002"
 RRS_M3003 = "RRS-M3003"
 RRS_M4001 = "RRS-M4001"
+RRS_M4002 = "RRS-M4002"
 RRS_M5001 = "RRS-M5001"
 RRS_M5002 = "RRS-M5002"
 RRS_M5003 = "RRS-M5003"
@@ -2565,6 +2566,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="",
         fix_command_id="",
         docs_anchor="rrs-m4001",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M4002,
+        severity="error",
+        title="The session reached its maximum length",
+        message="This session holds at most {max_length} tokens, and this step would go past it.",
+        basic_text="The conversation is longer than this model session was set up to hold.",
+        fix_text="Start a new session, or load the model with a longer maximum length.",
+        fix_command_id="",
+        docs_anchor="rrs-m4002",
         retired=False,
     ),
     CatalogEntry(

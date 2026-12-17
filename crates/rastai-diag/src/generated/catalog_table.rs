@@ -2162,6 +2162,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         retired: false,
     },
     CatalogEntry {
+        code: "RRS-M4002",
+        severity: Severity::Error,
+        title: "The session reached its maximum length",
+        message: "This session holds at most {max_length} tokens, and this step would go past it.",
+        basic_text: "The conversation is longer than this model session was set up to hold.",
+        fix_text: "Start a new session, or load the model with a longer maximum length.",
+        fix_command_id: "",
+        docs_anchor: "rrs-m4002",
+        retired: false,
+    },
+    CatalogEntry {
         code: "RRS-M5001",
         severity: Severity::Error,
         title: "Doesn't fit the chosen GPUs",

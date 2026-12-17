@@ -2613,6 +2613,15 @@ Source: `catalog/errors/RRS-M.json`.
 - **Message:** CUDA graph capture failed for {model_name}; eager decode is in use.
 - **In plain words:** This model works, but chat will be a little slower.
 
+<a id="rrs-m4002"></a>
+
+### RRS-M4002: The session reached its maximum length
+
+- **Severity:** error
+- **Message:** This session holds at most {max_length} tokens, and this step would go past it.
+- **In plain words:** The conversation is longer than this model session was set up to hold.
+- **Fix:** Start a new session, or load the model with a longer maximum length.
+
 <a id="rrs-m5001"></a>
 
 ### RRS-M5001: Doesn't fit the chosen GPUs
