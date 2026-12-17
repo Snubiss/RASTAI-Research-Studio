@@ -123,10 +123,17 @@ const UNIT: f64 = 1.0;
 const DEFAULT_EMBEDDING_SCALE: f64 = 1.0;
 
 // What a value problem says the value should be.
+/// The range of attention's score_scale (contracts 5.3). It holds every real 1/sqrt(head size) by a wide margin and
+/// keeps a scaled score from overflowing to infinity in float32.
+const MIN_SCORE_SCALE: f64 = 1e-6;
+const MAX_SCORE_SCALE: f64 = 1e6;
 const EXPECTED_POSITIVE: &str = "a whole number of 1 or more";
 const EXPECTED_POSITIVE_NUMBER: &str = "a number above 0";
 const EXPECTED_CLASS_COUNT: &str = "a whole number of 2 or more: a classifier needs two classes at least";
 const EXPECTED_PROBABILITY: &str = "a probability from 0 up to, but not including, 1";
+const EXPECTED_SCORE_SCALE: &str = "a number from 0.000001 to 1000000: a scale outside that range turns the scores into \
+                                    infinities and the softmax into NaN";
+const EXPECTED_EVEN_HEAD_DIM: &str = "an even number when rope is set: rotary embedding turns pairs of values";
 const EXPECTED_QK_NORM_OFFSET: &str = "true only with qk_norm: the offset is a setting of the query and key norms";
 const EXPECTED_WINDOW: &str = "a window of 1 or more tokens, and only for variant sliding";
 const EXPECTED_KV_HEADS: &str = "a head count of 1 or more that divides head_count; for variant gqa, fewer than \
@@ -580,6 +587,9 @@ fn check_attention(problems: &mut Vec<AttributeProblem>, attention: &AttentionAt
     require_positive(problems, "hidden_size", attention.hidden_size);
     require_positive(problems, "head_count", attention.head_count);
     require_positive(problems, "head_dim", attention.head_dim);
+    if attention.rope.is_some() && !attention.head_dim.is_multiple_of(2) {
+        problems.push(problem("head_dim", EXPECTED_EVEN_HEAD_DIM));
+    }
     // A head count of 0 is reported once, at head_count: no key or value head count can be checked against it.
     if attention.head_count > 0 && !kv_heads_fit(attention) {
         problems.push(problem("kv_head_count", EXPECTED_KV_HEADS));
@@ -594,8 +604,8 @@ fn check_attention(problems: &mut Vec<AttributeProblem>, attention: &AttentionAt
     if attention.qk_norm_scale_offset && !attention.qk_norm {
         problems.push(problem("qk_norm_scale_offset", EXPECTED_QK_NORM_OFFSET));
     }
-    if attention.score_scale.is_some_and(|scale| !above_zero(scale)) {
-        problems.push(problem("score_scale", EXPECTED_POSITIVE_NUMBER));
+    if attention.score_scale.is_some_and(|scale| !score_scale_fits(scale)) {
+        problems.push(problem("score_scale", EXPECTED_SCORE_SCALE));
     }
     if attention.rope.as_ref().is_some_and(|rope| !rope_fits(rope)) {
         problems.push(problem("rope", EXPECTED_ROPE));
@@ -612,6 +622,11 @@ fn kv_heads_fit(attention: &AttentionAttributes) -> bool {
         AttentionVariant::Gqa => divides && shares_heads,
         AttentionVariant::Sliding => divides,
     }
+}
+
+/// False for NaN and the infinities too, which fall outside any range.
+fn score_scale_fits(scale: f64) -> bool {
+    (MIN_SCORE_SCALE..=MAX_SCORE_SCALE).contains(&scale)
 }
 
 fn rope_fits(rope: &RopeSettings) -> bool {
@@ -769,7 +784,12 @@ fn attention_size_fields() -> Vec<FieldDescription> {
             "Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide \
                  head_count.",
         ),
-        field("head_dim", FieldKind::Integer, REQUIRED, "Size of each head."),
+        field(
+            "head_dim",
+            FieldKind::Integer,
+            REQUIRED,
+            "Size of each head; even when rope is set.",
+        ),
         field(
             "window",
             FieldKind::Integer,
@@ -799,8 +819,9 @@ fn attention_score_fields() -> Vec<FieldDescription> {
             "score_scale",
             FieldKind::Number,
             OPTIONAL,
-            "Multiplies the query-key scores before the softmax; one over the square root of head_dim when left \
-                 out.",
+            "Multiplies the query-key scores before the softmax, from 0.000001 to 1000000; when left out the scores \
+                 are divided by the square root of head_dim, which can differ from multiplying by its inverse in \
+                 the last bit.",
         ),
         field(
             "rope",
@@ -1222,6 +1243,19 @@ mod tests {
         })
     }
 
+    fn plain_rope() -> RopeSettings {
+        RopeSettings {
+            base: 10_000.0,
+            scaling: RopeScaling::NoScaling,
+            factor: 1.0,
+            original_max_position: 0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        }
+    }
+
     #[test]
     fn attention_head_counts_must_fit_the_variant() {
         let fitting = [
@@ -1259,6 +1293,49 @@ mod tests {
         if let OpAttributes::Attention(attributes) = &mut typed {
             attributes.qk_norm = true;
             attributes.score_scale = Some(0.0625);
+        }
+        assert!(op_attribute_problems(&typed).is_empty());
+    }
+
+    #[test]
+    fn a_score_scale_must_be_inside_its_range() {
+        let mut typed = attention(AttentionVariant::Mha, None, None);
+        for (scale, fits) in [
+            (MIN_SCORE_SCALE, true),
+            (MAX_SCORE_SCALE, true),
+            (0.0625, true),
+            (MIN_SCORE_SCALE / 2.0, false),
+            (MAX_SCORE_SCALE * 2.0, false),
+            (4.5e161, false),
+            (f64::INFINITY, false),
+            (f64::NAN, false),
+        ] {
+            if let OpAttributes::Attention(attributes) = &mut typed {
+                attributes.score_scale = Some(scale);
+            }
+            let problems = op_attribute_problems(&typed);
+            let attributes: Vec<&str> = problems.iter().map(|problem| problem.attribute).collect();
+            let expected: &[&str] = if fits { &[] } else { &["score_scale"] };
+            assert_eq!(attributes, expected, "score_scale {scale}");
+        }
+    }
+
+    #[test]
+    fn a_head_dim_must_be_even_with_rope_only() {
+        let mut typed = attention(AttentionVariant::Mha, None, None);
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.head_dim = 15;
+            attributes.rope = None;
+        }
+        assert!(op_attribute_problems(&typed).is_empty());
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.rope = Some(plain_rope());
+        }
+        let problems = op_attribute_problems(&typed);
+        let attributes: Vec<&str> = problems.iter().map(|problem| problem.attribute).collect();
+        assert_eq!(attributes, ["head_dim"]);
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.head_dim = 16;
         }
         assert!(op_attribute_problems(&typed).is_empty());
     }

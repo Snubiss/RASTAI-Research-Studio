@@ -130,11 +130,11 @@
  * @property {number} hidden_size Size of its input's last axis and of its output.
  * @property {number} head_count Query heads.
  * @property {number} [kv_head_count] Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide head_count.
- * @property {number} head_dim Size of each head.
+ * @property {number} head_dim Size of each head; even when rope is set.
  * @property {number} [window] Tokens a sliding layer looks back over; required for sliding and left out otherwise.
  * @property {boolean} [qk_norm] Whether queries and keys are RMS-normalized per head before rotation; false by default.
  * @property {boolean} [qk_norm_scale_offset] With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores it; false by default.
- * @property {number} [score_scale] Multiplies the query-key scores before the softmax; one over the square root of head_dim when left out.
+ * @property {number} [score_scale] Multiplies the query-key scores before the softmax, from 0.000001 to 1000000; when left out the scores are divided by the square root of head_dim, which can differ from multiplying by its inverse in the last bit.
  * @property {RopeSettings} [rope] Rotary position embedding of queries and keys; none when left out.
  */
 
