@@ -2052,8 +2052,8 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-E2002` | error | Shapes don't match along a graph edge |
 | `RRS-E2003` | error | Graph has a cycle with no recurrent node |
 | `RRS-E2004` | error | Input ranges overlap |
-| `RRS-E2005` | error | Duplicate id (graph node, test, tool, task) |
-| `RRS-E2006` | error | Value isn't in its required form (a theme color that isn't `#rrggbb`, a malformed plugin or command id in a manifest, a project's default node, a ModelSpec op attribute, input range, default size, weights source, or a block instance's `repeat`) |
+| `RRS-E2005` | error | Duplicate id (graph node, test, tool, task; at compile, a stamped node path, parameter name or observation point name that two nodes share) |
+| `RRS-E2006` | error | Value isn't in its required form (a theme color that isn't `#rrggbb`, a malformed plugin or command id in a manifest, a project's default node, a ModelSpec op attribute, input range, default size, weights source, or a block instance's `repeat`; at compile, a block instance's `train_mode` other than `train` or `observe` false, refused until the owner decides what they mean, and a tied unembedding without exactly one embedding of its shape) |
 | `RRS-E2007` | error | Graph node input isn't connected exactly once (a ModelSpec op's input with no edge or input map entry, or with two) |
 | `RRS-E3001` | warning | File requires a plugin that isn't installed or enabled (error when an action needs it) |
 | `RRS-E3002` | warning | No handler for this file type |
@@ -2369,8 +2369,8 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-M2003` | error | The weights hold tensors the ModelSpec doesn't use |
 | `RRS-M2004` | error | Tensor shape mismatch |
 | `RRS-M2005` | error | Weights exist only in pickle format; refused |
-| `RRS-M2006` | error | The sharded weight index (`model.safetensors.index.json`) can't be read: not JSON, the wrong shape, too large, or a shard name that isn't a plain file name |
-| `RRS-M2007` | error | The sharded weight index doesn't match its shard files: a shard it names is missing, a tensor it lists isn't in its shard, or a shard holds a tensor the index doesn't give it |
+| `RRS-M2006` | error | The sharded weight index (`model.safetensors.index.json`) can't be read: not JSON, the wrong shape, too large, more shards than the reader opens, or a shard name that isn't a plain file name |
+| `RRS-M2007` | error | The sharded weight index doesn't match its shard files: a shard it names is missing or can't be opened, a tensor it lists isn't in its shard, or a shard holds a tensor the index doesn't give it. A shard whose own safetensors header is damaged keeps the reader's `RRS-E60xx` code (ADR-0037), not this one |
 | `RRS-M3001` | error | Non-finite logits in the smoke forward |
 | `RRS-M3002` | error | Reference parity outside tolerance |
 | `RRS-M3003` | warning | Reference parity skipped; the compat group isn't installed |
