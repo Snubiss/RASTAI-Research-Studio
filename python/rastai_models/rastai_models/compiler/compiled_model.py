@@ -9,10 +9,13 @@ encoder node (contracts 5.2). Each node's output is an observation point named b
 hook in the pass's ForwardContext sees every point in graph order and may edit the tensor the graph goes on with. An op
 with extra outputs (attention's head outputs and patterns) passes its sibling points to the hook inside its own forward,
 before the node's point. A node's `observe` covers only its own output; its sibling points are emitted whenever the
-pass has a hook. A pass with KV caches in its context checks and updates them around the graph (caches/). The
-decoder-only parts of the layout's interface (final_norm, unembed, prepare) join with the decoder graphs (M2-05);
-placement is applied by apply_placement (M6) from the spec's `placement{}` field, which Python never plans (contracts
-2.4 rule 10).
+pass has a hook. A pass with KV caches in its context checks and updates them around the graph (caches/). Block
+instances are stamped out by graph_order.py, so a step's node id is its path (`blocks.3.attention`) and the head an
+output names may be a block instance's last copy (`head_path`). `prepare` builds each op's per-device tables, which a
+model compiled on the meta device lacks until then (loading.py). The decoder-only `final_norm` and `unembed` of the
+layout's interface, and the context's `last_position_only` and `unembed_output`, join with their first reader, the
+static decode step (M3); placement is applied by apply_placement (M6) from the spec's `placement{}` field, which
+Python never plans (contracts 2.4 rule 10).
 """
 
 from dataclasses import replace
@@ -23,7 +26,7 @@ from torch import nn
 
 from rastai_models.blocks.attention import check_static_step
 from rastai_models.blocks.op_module import OpModule
-from rastai_models.compiler.graph_order import GraphStep, StepInput
+from rastai_models.compiler.graph_order import GraphStep, StepInput, output_path
 from rastai_models.forward_context import ForwardContext
 from rastai_models.model_traits import model_traits_of
 
@@ -37,11 +40,13 @@ class CompiledModel(nn.Module):
         self.traits = model_traits_of(spec)
         self.graph_steps = graph_steps
         self.op_modules = nn.ModuleList(op_modules)
+        # The path of the node whose output `forward` returns: the first head, or its block instance's last copy.
+        self.head_path = output_path(spec, spec.outputs[0].graph_node)
 
     def forward(self, input_sequence: torch.Tensor, *, context: ForwardContext | None = None) -> torch.Tensor:
         outputs = self.run_steps(input_sequence, context=context)
         # TextCNN has one head. Designs with several (a reward head beside the logits) choose theirs in M5.
-        return outputs[self.spec.outputs[0].graph_node]
+        return outputs[self.head_path]
 
     def run_steps(
         self, input_sequence: torch.Tensor, *, context: ForwardContext | None = None
@@ -92,6 +97,18 @@ class CompiledModel(nn.Module):
                 output = context.hook.at_point(step.node.node_id, output)
             outputs[step.node.node_id] = output
         return outputs
+
+    def prepare(self, device: str | torch.device) -> None:
+        """Builds every op's per-device tables (the RoPE inverse frequencies, the embedding scale) on `device`: after
+        bind_weights filled a model compiled on the meta device, and before any graph capture, which may not copy
+        from the CPU. Raises ValueError when a parameter or buffer is still on the meta device afterwards: its
+        weights were never bound."""
+        for op_module in self.op_modules:
+            op_module.prepare(device)
+        left_on_meta = [name for name, tensor in self.named_parameters() if tensor.is_meta]
+        left_on_meta += [name for name, tensor in self.named_buffers() if tensor.is_meta]
+        if left_on_meta:
+            raise ValueError(f"{left_on_meta[:3]} are still on the meta device; bind the weights before prepare")
 
     def point_names(self) -> list[str]:
         """The observation points a pass can emit, in graph order. A node's sibling points come first, in the order its

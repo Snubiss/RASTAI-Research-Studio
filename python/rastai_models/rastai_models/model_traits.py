@@ -5,9 +5,9 @@ cache, ALiBi bias, depth attention (which makes the lens and SAE readouts approx
 are sliding. The traits are derived from the spec's ops, so a design and an imported model give the same answers.
 
 Block bodies (`spec.blocks`) count for the has_* traits: a block instance hides its body's nodes from the top-level
-graph, and a design with a Mixture-of-Experts block still has experts. The sliding ids are the exception. A body's node
-has no graph path until block expansion defines instance paths, so its id would repeat across bodies and across the
-stamped copies; the ring cache can only use ids that name one node.
+graph, and a design with a Mixture-of-Experts block still has experts. The sliding ids are the exception: they list
+top-level ids only, because a body node's id repeats across the stamped copies. Its paths come from block expansion
+(compiler/graph_order.py), and build_caches reads each layer's window from its module, keyed by path.
 """
 
 from dataclasses import dataclass

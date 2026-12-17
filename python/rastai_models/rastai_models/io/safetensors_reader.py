@@ -93,6 +93,18 @@ class SafetensorsFile:
             # BufferError and that hides the real error.
             mapped_tensor = None
             view.release()
+            self.release_pages(self._data_start + tensor["start"], self._data_start + tensor["end"])
+
+    def release_pages(self, start: int, end: int) -> None:
+        """Tells the kernel the mapped pages of bytes [start, end) aren't needed any more. A load copies the tensor
+        out, so without this every page read stays in the process until close: a model loaded from its files would
+        peak at twice its size, the copies plus the pages. The mapping is private and never written, so a dropped
+        page is read from the file again if a later load touches it (a page shared with the next tensor). Where
+        madvise isn't offered (Windows), the pages stay until close."""
+        if not hasattr(mmap, "MADV_DONTNEED"):
+            return
+        page_start = start - start % mmap.PAGESIZE
+        self._mapping.madvise(mmap.MADV_DONTNEED, page_start, end - page_start)
 
     def close(self) -> None:
         if self._mapping is not None:
