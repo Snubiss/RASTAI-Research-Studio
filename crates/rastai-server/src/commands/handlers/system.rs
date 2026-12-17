@@ -198,7 +198,7 @@ fn clean_hf_token(token: &str) -> Result<String, ServerError> {
 /// names, then a HEAD on one file it lists asks the Hub. Only a gated repository needs the token (contracts 8.5), so
 /// a keychain that isn't answering never fails an ungated one. No token for a gated one is `RRS-N3007` with the fix
 /// `hf.login` (or `RRS-S4004` when a keychain that isn't answering may hold it). A license not accepted yet is an
-/// answer, not a failure: `accepted: false` with the page to accept it on, and `RRS-N3005` riding on the result.
+/// answer, not a failure: `accepted: false` with the page to accept it on, and no diagnostic.
 pub(crate) async fn hf_license_check(
     context: &CommandContext<'_>,
     arguments: HfLicenseCheckArgs,
@@ -224,17 +224,10 @@ pub(crate) async fn hf_license_check(
     }
 }
 
-/// The check's result; one not accepted carries `RRS-N3005` (fix `hf.license.check`, as its catalog entry says) the
-/// way a write to the file carries `RRS-S4001`, so the caller has the answer, the link and the code together.
+/// The check's result. One not accepted is the answer `accepted: false` with the page to accept it on, and nothing
+/// else: `RRS-N3005` is an error, and a download gets it on a 403 (flow 1.5), never a successful check (flow 1.4).
 fn license_answer(result: HfLicenseCheckResult) -> CommandOutput {
-    let mut output = sync_result(result_json(&result));
-    if !result.accepted {
-        let not_accepted = NodeError::ModelGated {
-            repository: result.repo_id.clone(),
-        };
-        output.warnings.extend(hub_failure(&not_accepted));
-    }
-    output
+    sync_result(result_json(&result))
 }
 
 /// Why a license check stopped: no token for a gated model, or a diagnostic.

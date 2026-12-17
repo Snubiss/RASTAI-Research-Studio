@@ -16,8 +16,9 @@
 //! - **`GetSecret`** (contracts 4.9, M2-18) hands a value to a job only for a purpose its kind allows: `hf_download`
 //!   to a `download` job that runs on the asking node (starting or running), the Hugging Face token read through
 //!   the secret stores (secrets.rs). The value lives in the node's memory until `expires_unix_ms`,
-//!   `GET_SECRET_LIFETIME_SECONDS` from now, when the node asks again; it never reaches a log or an event here. Anything else gets no value and
-//!   `RRS-S4007`. No token stored is an empty value with no diagnostic: a public model downloads without one.
+//!   `GET_SECRET_LIFETIME_SECONDS` from now, when the node asks again; it never reaches a log or an event here.
+//!   Anything else gets no value and `RRS-S4007`. No token stored is an empty value with no diagnostic: a public
+//!   model downloads without one.
 //! - **`ExecuteCommand`** answers `RRS-P1004` in M1: a call names its plugin only once plugin modules exist (M4), and
 //!   the daemon runs no command without a principal.
 //!

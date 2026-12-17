@@ -1,7 +1,7 @@
 //! The `hf` area's types (contracts 6.4, 6.5): the Hugging Face sign-in and the license check of a gated model.
 //!
-//! The token is an argument, and its field is `secret`: the command journal writes it as `"<redacted>"` (contracts 5.1),
-//! and the hand-written Debug of `HfLoginArgs` prints it the same way.
+//! The token is an argument, and its field is `secret`: the command journal writes it as `"<redacted>"`
+//! (contracts 5.1), and the hand-written Debug of `HfLoginArgs` prints it the same way.
 
 use serde::{Deserialize, Serialize};
 

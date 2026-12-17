@@ -6,9 +6,10 @@
 //! `RRS-N3007`; 429, 5xx or a connection that fails is `RRS-N3014` (nothing changed, try again), never `RRS-N3007`;
 //! any 3xx on whoami or the metadata is `RRS-N3015`, because those are API calls the Hub answers itself. On the
 //! license probe, a HEAD on one file the metadata lists (an LFS file when there is one), a redirect whose Location
-//! leaves the Hub's host means access granted: the Hub redirects a file to its CDN only after its access check. A
-//! redirect that stays on the Hub (a renamed repository, say) says nothing about access and is `RRS-N3015`; no
-//! redirect is followed. A 403 there is "not accepted yet", which the caller answers with `accepted: false`.
+//! leaves the Hub's host means access granted: the Hub redirects a file to its CDN only after its access check, and
+//! that redirect is never followed. Redirects that stay on the Hub (a renamed repository, say) are followed as the
+//! downloader follows them, and the answer at their end decides. A 403 is "not accepted yet", which the caller
+//! answers with `accepted: false`.
 //!
 //! Every answer is read through the streaming client with a cap (`HUB_ANSWER_LIMIT_BYTES`): an answer past it is
 //! `RRS-N3014`, so a broken or hostile endpoint can't grow the daemon's memory.
@@ -22,7 +23,7 @@ use serde_json::Value;
 use rastai_transport::error::TransportError;
 use rastai_transport::http_client::{EgressTag, HttpRequest, HttpTarget, next_body_chunk, open_response_stream};
 
-use crate::downloads::{absolute_location, header_value, percent_encode};
+use crate::downloads::{HF_REDIRECT_LIMIT, HubAccess, Route, header_value, percent_encode, route_for_location};
 use crate::error::NodeError;
 use crate::hf_cache;
 
@@ -144,8 +145,11 @@ pub async fn read_hub_license(
 }
 
 /// True when the account of `token` may read the repository's files: `probe_file` answered, or redirected off the
-/// Hub to its CDN. False on 403: the license isn't accepted yet, or the owner hasn't approved the request. A redirect
-/// that stays on the Hub is `RRS-N3015` and is never followed.
+/// Hub to its CDN. False on 403: the license isn't accepted yet, or the owner hasn't approved the request. Redirects
+/// that stay on the Hub (a path, or the Hub's own address, as a renamed repository answers) are followed the way the
+/// downloader follows them (`route_for_location`), up to `HF_REDIRECT_LIMIT`, and the answer at their end decides; a
+/// redirect off the Hub is never followed, so the token never leaves it. Still on the Hub after the limit, no
+/// Location, or one Rastai doesn't follow is `RRS-N3015`.
 pub async fn probe_license_access(
     endpoint: &HubEndpoint,
     token: &str,
@@ -154,37 +158,85 @@ pub async fn probe_license_access(
 ) -> Result<bool, NodeError> {
     check_repo_id(repo_id)?;
     let what = format!("the license check of {repo_id}");
-    let path = format!(
-        "/{}/resolve/{MAIN_BRANCH}/{}",
-        percent_encode(repo_id, true),
-        percent_encode(probe_file, true)
-    );
-    let response = send_hub_request(hub_request(endpoint, "HEAD", path, Some(token)), &what).await?;
-    match response.status {
-        HTTP_OK => Ok(true),
-        status if is_redirect(status) => redirect_leaves_the_hub(endpoint, &response.headers, &what),
-        HTTP_FORBIDDEN => Ok(false),
-        HTTP_NOT_FOUND => Err(NodeError::ModelNotFound {
-            repository: repo_id.to_string(),
-            file_name: probe_file.to_string(),
-        }),
-        other => Err(api_status_error(other, &what)),
+    let access = HubAccess {
+        hub: endpoint.hub.clone(),
+        egress: endpoint.egress.clone(),
+        token: None,
+    };
+    let mut route = Route {
+        target: endpoint.hub.clone(),
+        path: format!(
+            "/{}/resolve/{MAIN_BRANCH}/{}",
+            percent_encode(repo_id, true),
+            percent_encode(probe_file, true)
+        ),
+        egress: endpoint.egress.clone(),
+    };
+    for _ in 0..=HF_REDIRECT_LIMIT {
+        let answer = send_hub_request(probe_request(&access, &route, token), &what).await?;
+        let hop = match answer.status {
+            HTTP_OK => ProbeHop::Answered(true),
+            HTTP_FORBIDDEN => ProbeHop::Answered(false),
+            HTTP_NOT_FOUND => {
+                return Err(NodeError::ModelNotFound {
+                    repository: repo_id.to_string(),
+                    file_name: probe_file.to_string(),
+                });
+            }
+            status if is_redirect(status) => next_probe_hop(&access, &route, &answer.headers, &what)?,
+            other => return Err(api_status_error(other, &what)),
+        };
+        match hop {
+            ProbeHop::Answered(granted) => return Ok(granted),
+            ProbeHop::Next(next) => route = next,
+        }
+    }
+    Err(NodeError::HubApiRedirect { request: what })
+}
+
+/// What one answer of the probe settles: access granted or not, or the next address on the Hub to ask.
+enum ProbeHop {
+    Answered(bool),
+    Next(Route),
+}
+
+/// A HEAD on the route, with the token only when the route is the Hub itself.
+fn probe_request(access: &HubAccess, route: &Route, token: &str) -> HttpRequest {
+    let mut headers = Vec::new();
+    if route.target == access.hub {
+        headers.push(("Authorization".to_string(), format!("{BEARER_PREFIX}{token}")));
+    }
+    HttpRequest {
+        method: "HEAD".to_string(),
+        target: route.target.clone(),
+        path: route.path.clone(),
+        headers,
+        body: Vec::new(),
+        timeout_ms: HUB_ACCOUNT_TIMEOUT_MS,
+        egress: route.egress.clone(),
     }
 }
 
-/// Access granted only when the Location names another host than the Hub: the CDN, which the Hub sends a file to
-/// after its access check. No Location, a path alone, or an address on the Hub itself is `RRS-N3015`.
-fn redirect_leaves_the_hub(
-    endpoint: &HubEndpoint,
+/// A redirect off the Hub is access granted: the Hub sends a file to its CDN only after its access check, and it
+/// isn't followed. One that stays on the Hub is the next hop. No Location, or one the downloader wouldn't follow, is
+/// `RRS-N3015`.
+fn next_probe_hop(
+    access: &HubAccess,
+    route: &Route,
     headers: &[(String, String)],
     what: &str,
-) -> Result<bool, NodeError> {
-    let target = header_value(headers, LOCATION_HEADER).and_then(absolute_location);
-    match target {
-        Some((target, _)) if target != endpoint.hub => Ok(true),
-        _ => Err(NodeError::HubApiRedirect {
-            request: what.to_string(),
-        }),
+) -> Result<ProbeHop, NodeError> {
+    let not_followed = || NodeError::HubApiRedirect {
+        request: what.to_string(),
+    };
+    let Some(location) = header_value(headers, LOCATION_HEADER) else {
+        return Err(not_followed());
+    };
+    let next = route_for_location(access, route, location).map_err(|_| not_followed())?;
+    if next.target == access.hub {
+        Ok(ProbeHop::Next(next))
+    } else {
+        Ok(ProbeHop::Answered(true))
     }
 }
 
@@ -418,27 +470,45 @@ mod tests {
     }
 
     #[test]
-    fn only_a_redirect_off_the_hub_grants_access() {
-        let endpoint = HubEndpoint {
-            hub: HttpTarget::Https {
-                host: "huggingface.co".to_string(),
-                port: 443,
-            },
+    fn a_redirect_off_the_hub_grants_access_and_one_on_it_is_the_next_hop() {
+        let hub = HttpTarget::Https {
+            host: "huggingface.co".to_string(),
+            port: 443,
+        };
+        let access = HubAccess {
+            hub: hub.clone(),
+            egress: None,
+            token: None,
+        };
+        let route = Route {
+            target: hub.clone(),
+            path: "/org/name/resolve/main/model.gguf".to_string(),
             egress: None,
         };
         let located = |location: &str| vec![("Location".to_string(), location.to_string())];
         let cdn = located("https://cdn-lfs.huggingface.co/repos/ab/cd/file");
-        assert!(redirect_leaves_the_hub(&endpoint, &cdn, "probe").unwrap());
+        assert!(matches!(
+            next_probe_hop(&access, &route, &cdn, "probe"),
+            Ok(ProbeHop::Answered(true))
+        ));
         for staying in [
             "https://huggingface.co/new/name/resolve/main/x",
             "/new/name/resolve/main/x",
-            "",
         ] {
-            let refused = redirect_leaves_the_hub(&endpoint, &located(staying), "probe").unwrap_err();
-            assert_eq!(refused.code(), crate::error::CODE_HUB_API_REDIRECT, "{staying}");
+            let Ok(ProbeHop::Next(next)) = next_probe_hop(&access, &route, &located(staying), "probe") else {
+                panic!("{staying} is the next hop on the Hub");
+            };
+            assert_eq!(
+                (next.target, next.path.as_str()),
+                (hub.clone(), "/new/name/resolve/main/x")
+            );
         }
-        let no_location = redirect_leaves_the_hub(&endpoint, &[], "probe").unwrap_err();
-        assert_eq!(no_location.code(), crate::error::CODE_HUB_API_REDIRECT);
+        for refused in [located("http://127.0.0.1:9/x"), located("ftp://x"), Vec::new()] {
+            let Err(error) = next_probe_hop(&access, &route, &refused, "probe") else {
+                panic!("{refused:?} is not followed");
+            };
+            assert_eq!(error.code(), crate::error::CODE_HUB_API_REDIRECT);
+        }
     }
 
     #[test]

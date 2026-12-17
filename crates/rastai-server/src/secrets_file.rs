@@ -247,6 +247,8 @@ fn open_sealed(path: &Path, key: &[u8], file_bytes: Vec<u8>) -> Result<Vec<u8>, 
 /// opened, since opening a FIFO would wait for a writer forever. The mode is checked on the opened file, so a file
 /// swapped between a check and the open can't slip past it.
 fn read_private_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ServerError> {
+    // A FIFO swapped in between this check and the open below still blocks the open. Only the user who owns the data
+    // folder can make that swap, and the threat model's assumption 1 trusts that user, so it stays out of scope.
     match fs::metadata(path) {
         Ok(metadata) if !metadata.is_file() => return Err(unusable(path, NOT_A_FILE_REASON)),
         Ok(_) => {}

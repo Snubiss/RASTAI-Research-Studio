@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use rastai_core::paths::{DataPaths, encrypted_secrets_path, node_hub_socket_path, rastai_db_path, secrets_key_path};
 use rastai_core::principal::owner_principal;
 use rastai_core::time::now_unix_ms;
+use rastai_diag::diagnostic::Diagnostic;
 use rastai_node::error::CODE_HUB_API_REDIRECT;
 use rastai_node::handshake::request_with_session_token;
 use rastai_node::hf_account::{HF_API_EGRESS_PURPOSE, HUB_ANSWER_LIMIT_BYTES};
@@ -26,11 +27,12 @@ use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::node::v1::GetSecretRequest;
 use rastai_proto::node::v1::node_hub_service_client::NodeHubServiceClient;
 use rastai_server::daemon::RunningDaemon;
+use rastai_server::error::server_error_diagnostic;
 use rastai_server::events::bus::subscribe;
 use rastai_server::keychain::{Keychain, KeychainFailure};
 use rastai_server::nodes::node_hub::{GET_SECRET_LIFETIME_SECONDS, answer_get_secret};
 use rastai_server::secrets::{
-    SECRET_NAME_LIMIT_BYTES, SECRET_VALUE_LIMIT_BYTES, get_optional_secret, get_secret, replace_keychain,
+    SECRET_NAME_LIMIT_BYTES, SECRET_VALUE_LIMIT_BYTES, get_optional_secret, get_secret, list_secrets, replace_keychain,
 };
 use rastai_store::index::journal::get_journal;
 use rastai_store::index::reads::{list_table_columns, list_table_rows, open_index_reader};
@@ -58,6 +60,8 @@ const GATED_REPO: &str = "acme/gated-model";
 const LICENSE_LINK: &str = "https://example.invalid/gated-model/terms";
 const RUN_ID: &str = "run_01JA2B3C4D5E6F7G8H9J0K1M2N";
 const JOB_ID: &str = "job_01JA2B3C4D5E6F7G8H9J0K1M2N";
+/// How long a listing may take with a FIFO in place of a file before the test calls it a hang.
+const FIFO_WAIT_SECONDS: u64 = 10;
 const UNKNOWN_JOB_ID: &str = "job_01JB2B3C4D5E6F7G8H9J0K1M2N";
 const ELSEWHERE_NODE_ID: &str = "node_elsewhere";
 
@@ -809,15 +813,9 @@ async fn a_fifo_in_place_of_either_file_is_s4006_and_never_hangs() {
         std::fs::remove_file(&path).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
         assert!(made.success());
-        let listing = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run(&running, "secret.list", json!({})),
-        )
-        .await;
-        // A timeout here is the hang this guards against.
-        let listing = listing.unwrap();
-        assert_eq!(response_codes(&listing), ["RRS-S4006"], "{path:?}");
-        assert!(listing.diagnostics[0].message.contains("damaged"));
+        let refused = list_within_seconds(&running, &path).unwrap();
+        assert_eq!(refused.code, "RRS-S4006", "{path:?}");
+        assert!(refused.message.contains("damaged"), "{}", refused.message);
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, kept).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -825,6 +823,28 @@ async fn a_fifo_in_place_of_either_file_is_s4006_and_never_hangs() {
     assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
+}
+
+/// Lists the secrets on a thread of its own and waits FIFO_WAIT_SECONDS for its diagnostic (None when the listing
+/// succeeded). An open that blocks can't be timed out from inside, so the wait is on the thread; when it runs out,
+/// opening the FIFO's other end lets the blocked open return, so the thread ends and the test binary can exit, and
+/// the test fails within seconds instead of hanging.
+fn list_within_seconds(running: &RunningDaemon, fifo: &std::path::Path) -> Option<Diagnostic> {
+    let server = running.server.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let lister = std::thread::spawn(move || {
+        let listing = list_secrets(&server.secrets, &server.paths);
+        let _ = sender.send(listing.err().map(|error| server_error_diagnostic(&error)));
+    });
+    let answer = receiver.recv_timeout(std::time::Duration::from_secs(FIFO_WAIT_SECONDS));
+    if answer.is_err() {
+        let other_end = std::fs::OpenOptions::new().write(true).open(fifo);
+        drop(other_end);
+        lister.join().unwrap();
+        panic!("secret.list blocked on the FIFO at {fifo:?} for {FIFO_WAIT_SECONDS} s");
+    }
+    lister.join().unwrap();
+    answer.unwrap()
 }
 
 // Contracts 8.5: a damaged file, a wrong key or a missing key is S4006, and a missing key is never replaced by a new
@@ -1001,9 +1021,10 @@ async fn the_license_check_asks_the_hub_with_the_stored_token() {
 
 // Orchestrator decision of 2026-12-18 (B2 of the PR #323 review): a license not accepted yet is an answer, not a
 // failure. The result says `accepted: false` with the page to accept it on, the model card's link or else
-// huggingface.co/<repo>, and RRS-N3005 rides on it (its fix is the check again), as flow 1.4 says.
+// huggingface.co/<repo>, and nothing else: R2-2 of the review keeps RRS-N3005, an error, off a successful check (it
+// is what a download gets on a 403, flow 1.5), so the result carries no diagnostic.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_license_not_accepted_answers_false_with_its_link_and_n3005() {
+async fn a_license_not_accepted_answers_false_with_its_link_and_no_diagnostic() {
     let paths = test_paths("sec-hf-403");
     let (running, hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
     assert!(run(&running, "hf.login", json!({"token": OTHER_TOKEN})).await.ok);
@@ -1014,9 +1035,7 @@ async fn a_license_not_accepted_answers_false_with_its_link_and_n3005() {
         answer["license_url"],
         json!(format!("https://huggingface.co/{GATED_REPO}"))
     );
-    assert_eq!(warning_codes(&fallback), ["RRS-N3005"]);
-    assert!(fallback.diagnostics[0].message.contains(GATED_REPO));
-    assert_eq!(fallback.diagnostics[0].fix_command_id, "hf.license.check");
+    assert!(fallback.diagnostics.is_empty(), "{:?}", fallback.diagnostics);
     let probe = hub.file_requests("config.json").pop().unwrap();
     assert_eq!(
         probe.authorization.as_deref(),
@@ -1028,7 +1047,7 @@ async fn a_license_not_accepted_answers_false_with_its_link_and_n3005() {
     assert_eq!(answer["accepted"], json!(false));
     assert_eq!(answer["license_url"], json!(LICENSE_LINK));
     assert_eq!(answer["license"], json!("gemma"));
-    assert_eq!(warning_codes(&linked), ["RRS-N3005"]);
+    assert!(linked.diagnostics.is_empty(), "{:?}", linked.diagnostics);
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
@@ -1065,25 +1084,73 @@ async fn a_redirect_off_the_hub_on_a_listed_lfs_file_is_access_granted() {
     remove_test_folder(&paths);
 }
 
-// N7 of the PR #323 review: a redirect that stays on the Hub (no Location, or the Hub's own address, as a renamed
-// repository would answer) says nothing about access: RRS-N3015, never "accepted", and never followed.
+// N7 of the PR #323 review: a redirect with no Location, or one that stays on the Hub past HF_REDIRECT_LIMIT (a loop),
+// says nothing about access: RRS-N3015, never "accepted". The loop is followed as the downloader follows it, the
+// first request and HF_REDIRECT_LIMIT more.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redirect_that_stays_on_the_hub_is_n3015_not_access() {
-    for redirect in [Redirect::NoLocation, Redirect::LoopsToItself] {
+async fn a_redirect_without_location_or_a_loop_on_the_hub_is_n3015_not_access() {
+    for (redirect, requests) in [(Redirect::NoLocation, 1), (Redirect::LoopsToItself, 6)] {
         let paths = test_paths("sec-hf-hub-redirect");
         let (running, hub) = daemon_with_fake_hub(&paths, redirect).await;
         assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
         let check = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
         assert!(!check.ok, "{redirect:?}");
         assert_eq!(response_codes(&check), [CODE_HUB_API_REDIRECT], "{redirect:?}");
-        assert_eq!(
-            hub.file_requests("config.json").len(),
-            1,
-            "{redirect:?} is not followed"
+        assert_eq!(hub.file_requests("config.json").len(), requests, "{redirect:?}");
+        stop_test_daemon(running).await;
+        remove_test_folder(&paths);
+    }
+}
+
+// N7 of the PR #323 review: a path-only redirect (as a renamed repository answers) is followed on the Hub, and the
+// answer at its end decides: 200 with a granted token is accepted, 403 with another is `accepted: false`. Every hop
+// stays on the Hub and carries the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_redirect_is_followed_and_its_end_decides() {
+    for (token, accepted) in [(HF_TOKEN, true), (OTHER_TOKEN, false)] {
+        let paths = test_paths("sec-hf-relative");
+        let (running, hub) = daemon_with_fake_hub(&paths, Redirect::PathToCommit).await;
+        assert!(run(&running, "hf.login", json!({"token": token})).await.ok);
+        let check = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+        assert_eq!(ok_result(&check)["accepted"], json!(accepted), "{token}");
+        assert!(check.diagnostics.is_empty(), "{:?}", check.diagnostics);
+        let hops = hub.file_requests("config.json");
+        assert_eq!(hops.len(), 2);
+        assert!(hops[0].path.contains("/resolve/main/"), "{}", hops[0].path);
+        assert!(hops[1].path.contains("/resolve/0123456789abcdef"), "{}", hops[1].path);
+        let bearer = format!("Bearer {token}");
+        assert!(
+            hops.iter()
+                .all(|hop| hop.authorization.as_deref() == Some(bearer.as_str()))
         );
         stop_test_daemon(running).await;
         remove_test_folder(&paths);
     }
+}
+
+// N7 of the PR #323 review: the token goes only to the Hub. A redirect off it (the CDN) is access granted and never
+// followed, so the CDN never sees a request, with or without the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_probe_never_sends_the_token_off_the_hub() {
+    let paths = test_paths("sec-hf-off-hub");
+    let mut config = FakeFile::plain("config.json", b"{}".to_vec());
+    config.redirect = Redirect::ToCdn;
+    let gated = FakeRepo {
+        files: vec![config],
+        ..repo(GATED_REPO, granted_to(HF_TOKEN), Redirect::None)
+    };
+    let cdn = FakeHub::start(vec![]).await;
+    let hub = FakeHub::start_with_cdn(vec![gated], &cdn).await;
+    hub.add_account(HF_TOKEN, HF_USER);
+    let running = start_test_daemon(&paths).await;
+    *running.server.hf_hub.write().unwrap() = HttpTarget::LoopbackHttp { port: hub.port() };
+    assert!(run(&running, "hf.login", json!({"token": HF_TOKEN})).await.ok);
+    let check = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+    assert_eq!(ok_result(&check)["accepted"], json!(true));
+    assert_eq!(hub.file_requests("config.json").len(), 1);
+    assert!(cdn.requests().is_empty(), "nothing, and so no token, reaches the CDN");
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
 }
 
 // N5 of the PR #323 review: a Hub answer is read up to HUB_ANSWER_LIMIT_BYTES; one past it is RRS-N3014, so a broken

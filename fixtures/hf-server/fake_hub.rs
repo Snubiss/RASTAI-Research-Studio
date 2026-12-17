@@ -44,6 +44,9 @@ pub enum Redirect {
     NoLocation,
     /// A 302 whose Location is the file's own address again, so a chain of redirects never ends.
     LoopsToItself,
+    /// Asked at `main`, a 302 whose Location is only a path, the same file at the repository's commit, sent before
+    /// the gate is checked, as a renamed repository answers. At the commit the file answers itself, gate and all.
+    PathToCommit,
 }
 
 /// One file a repository serves.
@@ -59,8 +62,8 @@ pub struct FakeFile {
     pub drop_every_time: bool,
     /// Whether the file answers a Range request with the whole file (200) instead of the rest (206).
     pub ignores_range: bool,
-    /// Whether a 206 names a Content-Range that starts one byte after the one it sent. The body is still the rest of the
-    /// file, so a client that trusts the range appends the wrong bytes.
+    /// Whether a 206 names a Content-Range that starts one byte after the one it sent. The body is still the rest of
+    /// the file, so a client that trusts the range appends the wrong bytes.
     pub wrong_content_range: bool,
     /// Whether the file redirects instead of answering with its bytes.
     pub redirect: Redirect,
@@ -454,6 +457,9 @@ fn file_answer(repo_name: &str, rest: &str, request: &RecordedRequest, state: &F
     if commit != repo.commit && commit != MAIN_BRANCH {
         return status_only(404);
     }
+    if let Some(moved) = path_to_commit(repo, commit, file_name) {
+        return moved;
+    }
     if let Some(refused) = gate_status(repo, request, GateScope::File) {
         return status_only(refused);
     }
@@ -466,11 +472,26 @@ fn file_answer(repo_name: &str, rest: &str, request: &RecordedRequest, state: &F
     file_body_answer(repo_name, file, request, state)
 }
 
+/// The path-only 302 from `main` to the commit for a file marked `Redirect::PathToCommit`, or None.
+fn path_to_commit(repo: &FakeRepo, commit: &str, file_name: &str) -> Option<Answer> {
+    if commit != MAIN_BRANCH {
+        return None;
+    }
+    let file = repo.files.iter().find(|file| file.name == file_name)?;
+    if file.redirect != Redirect::PathToCommit {
+        return None;
+    }
+    Some(redirect_with_location(format!(
+        "/{}/resolve/{}/{}",
+        repo.name, repo.commit, file.name
+    )))
+}
+
 /// The 302 a file answers with when it redirects, or None when it answers itself. A file that redirects to the CDN
 /// answers itself when this fake has no CDN.
 fn redirect_for(file: &FakeFile, repo_name: &str, commit: &str, state: &FakeState) -> Option<Answer> {
     match file.redirect {
-        Redirect::None => None,
+        Redirect::None | Redirect::PathToCommit => None,
         Redirect::ToCdn => state
             .cdn_port
             .map(|cdn_port| redirect_with_location(cdn_location(cdn_port, repo_name, commit, file))),
