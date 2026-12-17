@@ -23,6 +23,10 @@
 //! A job a restarted node reattached (reattach.rs) enters the table `lost`, holding its run, and ends through
 //! `finish_vanished_job`: it isn't the node's child, so no exit code is ever seen.
 //!
+//! A `download` job (M2-17) runs inside the node, with no process: `start_job` hands it to `download_job.rs`, which
+//! ends it through `finish_download_job` with its `download_finished`, and `signal_job` stops its transfer through the
+//! stop handle in its record (contracts 4.4, "The node-native download job").
+//!
 //! Not here yet: leases and sandbox reservations at admission (M3, M5), an environment still installing that keeps
 //! the job `queued` with `RRS-H2006` (M2-16), and the disk-free check at admission (`RRS-S3001`, with a job's space
 //! estimate).
@@ -45,16 +49,19 @@ use rastai_diag::diagnostic::{Diagnostic, diagnostic};
 use rastai_diag::logger::{log_diagnostic, log_warn};
 use rastai_formats::hashing::hash_bytes;
 use rastai_proto::common::v1::{Diagnostic as ProtoDiagnostic, JobState};
+use rastai_proto::events::v1::DownloadFinished;
 use rastai_proto::node::v1::{JobInfo, JobKind, JobSignal, JobSpec};
 use rastai_proto::worker::v1::worker_service_client::WorkerServiceClient;
 use rastai_proto::worker::v1::{HelloRequest, WorkerInfo};
 use rastai_transport::grpc_channel::connect_grpc_channel;
 use tokio::process::Child;
+use tokio::sync::oneshot;
 use tonic::transport::Channel;
 
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
 use crate::heartbeat::request_heartbeat;
+use crate::jobs::download_job::{DownloadJobOptions, launch_download_job, production_download_job_options};
 use crate::jobs::exit_cause::{
     EXIT_EVENT_LOG_LOCKED, ExitFacts, JobOutcome, NodeKill, OomWatch, ProcessExit, RunLogFacts, StderrTail,
     VanishedFacts, classify_exit, classify_vanished, exit_code_for_info, oom_kill_rose, process_exit_from_status,
@@ -69,7 +76,7 @@ use crate::jobs::spawn::{
     spawn_worker, worker_variables,
 };
 use crate::node::{NodeState, current_hardware};
-use crate::permissions::{JobPermissions, job_permissions};
+use crate::permissions::{JobPermissions, job_permissions, may_ask_for_secret};
 use crate::run_events::forget_run_positions;
 use crate::worker_host_service::request_with_job_token;
 
@@ -113,6 +120,8 @@ pub struct JobOptions {
     /// them: the embedded node's start (rastai-server's daemon.rs) gives it one per folder of `<data>/envs/`, where a
     /// developer links the cpu environment that `just env-cpu` syncs.
     pub environments: Vec<JobEnvironment>,
+    /// Where `download` jobs reach the Hub and how they wait (download_job.rs).
+    pub downloads: DownloadJobOptions,
 }
 
 /// One environment a job can run in: its id (`cpu`, `cuda13`, contracts 8.6) and its folder (`bin/python` inside).
@@ -157,6 +166,8 @@ pub struct JobRecord {
     pub start_refusal: Option<Diagnostic>,
     /// True from admission until the terminal `job.json` is written: the run is this job's.
     pub holds_run: bool,
+    /// A running `download` job's stop handle: `CANCEL`, `TERMINATE` or `KILL` is sent on it once (download_job.rs).
+    pub download_stop: Option<oneshot::Sender<JobSignal>>,
 }
 
 /// The node's line to a registered worker. Debug is hand-written: it never prints the token (spawn.rs,
@@ -192,6 +203,9 @@ enum TerminalWrite {
     AlreadyEnded,
     /// A refused job never wrote a `job.json`, so there is none to finish.
     NothingWritten,
+    /// A `download` job refused before its `job.json` was written: there is no file (nor, with no run.json, a folder)
+    /// to finish, but the run it held is given back.
+    RunOnly(String),
     /// The terminal `job.json` and the run folder it goes in. Boxed because a `JobFile` is far bigger than the other
     /// two variants (clippy's large_enum_variant).
     Write(PathBuf, Box<JobFile>),
@@ -210,6 +224,7 @@ pub fn default_job_options(environments: Vec<JobEnvironment>) -> JobOptions {
         stop_grace: Duration::from_secs(STOP_GRACE_SECONDS),
         host_reconnect_timeout: Duration::from_secs(HOST_RECONNECT_TIMEOUT_SECONDS),
         environments,
+        downloads: production_download_job_options(),
     }
 }
 
@@ -218,6 +233,7 @@ pub fn default_job_options(environments: Vec<JobEnvironment>) -> JobOptions {
 pub async fn start_job(state: &Arc<NodeState>, spec: JobSpec) -> JobInfo {
     match admit_job(state, &spec) {
         Admission::AlreadyKnown(info) | Admission::Refused(info) => info,
+        Admission::Admitted if spec.kind() == JobKind::Download => launch_download_job(state, spec).await,
         Admission::Admitted => launch_job(state, spec).await,
     }
 }
@@ -266,6 +282,9 @@ fn move_job_state(state: &NodeState, job_id: &str, to: JobState, reason: &str, d
 /// Delivers one `JobSignal` (contracts 4.4). None when it was delivered; otherwise `RRS-J0004` with the reason, or
 /// the worker's own refusal from `ControlResponse`.
 pub async fn signal_job(state: &Arc<NodeState>, job_id: &str, signal: JobSignal) -> Option<ProtoDiagnostic> {
+    if job_info(state, job_id).is_some_and(|info| info.kind() == JobKind::Download) {
+        return signal_download_job(state, job_id, signal);
+    }
     let target = match signal_target(state, job_id) {
         Ok(target) => target,
         Err(reason) => return Some(not_delivered(job_id, signal, &reason)),
@@ -377,6 +396,10 @@ fn spec_refusal(state: &NodeState, spec: &JobSpec) -> Option<Diagnostic> {
     let lacks =
         |capability: String| diagnostic("RRS-N0004", &[("node_id", &state.node_id), ("capability", &capability)]);
     let kind = spec.kind();
+    // A download runs inside the node, in no environment (contracts 4.4).
+    if kind == JobKind::Download {
+        return None;
+    }
     if !PYTHON_JOB_KINDS.contains(&kind) {
         return Some(lacks(format!("job kind {}", job_kind_text(kind))));
     }
@@ -453,6 +476,7 @@ fn new_record(state: &NodeState, spec: &JobSpec) -> JobRecord {
         node_kill: None,
         start_refusal: None,
         holds_run: false,
+        download_stop: None,
     }
 }
 
@@ -759,16 +783,38 @@ fn stderr_path_for_diagnostic(state: &NodeState, run_folder: &Path) -> String {
 /// has no arrow for it (a paused job that crashed); that is logged. Then the run's tail positions are forgotten (its
 /// writer is gone for good; a later watch reads from the header), and a heartbeat reports the end at once.
 pub(crate) fn finish_job(state: &NodeState, job_id: &str, outcome: JobOutcome, exit_code: Option<i32>) {
+    finish_job_with_download(state, job_id, outcome, exit_code, None);
+}
+
+/// Ends a `download` job as `finish_job` ends any job, and records its `download.finished` payload in the same step
+/// as its terminal state, so no heartbeat shows one without the other (contracts 4.4).
+pub(crate) fn finish_download_job(
+    state: &NodeState,
+    job_id: &str,
+    outcome: JobOutcome,
+    download_finished: Option<DownloadFinished>,
+) {
+    finish_job_with_download(state, job_id, outcome, None, download_finished);
+}
+
+fn finish_job_with_download(
+    state: &NodeState,
+    job_id: &str,
+    outcome: JobOutcome,
+    exit_code: Option<i32>,
+    download_finished: Option<DownloadFinished>,
+) {
     let held_run = match terminal_job_file_to_write(state, job_id, outcome.state) {
         TerminalWrite::AlreadyEnded => return,
         TerminalWrite::NothingWritten => None,
+        TerminalWrite::RunOnly(run_id) => Some(run_id),
         TerminalWrite::Write(run_folder, job_file) => {
             write_terminal_job_file(job_id, &run_folder, &job_file);
             Some(job_file.run_id)
         }
     };
     let _ = std::fs::remove_file(job_socket_path(&state.paths, job_id));
-    apply_terminal_outcome(state, job_id, &outcome, exit_code);
+    apply_terminal_outcome(state, job_id, &outcome, exit_code, download_finished);
     // A refused job never held its run: the positions belong to the copy that is still running.
     if let Some(run_id) = held_run {
         forget_run_positions(state, &run_id);
@@ -837,6 +883,9 @@ fn terminal_job_file_to_write(state: &NodeState, job_id: &str, final_state: JobS
     if !record.holds_run {
         return TerminalWrite::NothingWritten;
     }
+    if record.info.kind() == JobKind::Download && record.job_file.is_none() {
+        return TerminalWrite::RunOnly(record.spec.run_id.clone());
+    }
     let job_file = terminal_job_file(state, record, final_state);
     TerminalWrite::Write(record.run_folder.clone(), Box::new(job_file))
 }
@@ -854,7 +903,13 @@ fn write_terminal_job_file(job_id: &str, run_folder: &Path, job_file: &JobFile) 
 
 /// Records the outcome on the job and releases its run, under one hold of the table. A job that has ended keeps its
 /// first end, even if two ends race to here.
-fn apply_terminal_outcome(state: &NodeState, job_id: &str, outcome: &JobOutcome, exit_code: Option<i32>) {
+fn apply_terminal_outcome(
+    state: &NodeState,
+    job_id: &str,
+    outcome: &JobOutcome,
+    exit_code: Option<i32>,
+    download_finished: Option<DownloadFinished>,
+) {
     let mut table = lock_jobs(state);
     let Some(record) = find_record_mut(&mut table, job_id) else {
         return;
@@ -873,9 +928,11 @@ fn apply_terminal_outcome(state: &NodeState, job_id: &str, outcome: &JobOutcome,
     record.info.state = outcome.state as i32;
     record.info.exit_code = exit_code;
     record.info.last_error = outcome.diagnostic.as_ref().map(diagnostic_to_proto);
+    record.info.download_finished = download_finished;
     record.reason = outcome.reason.clone();
     record.worker = None;
     record.holds_run = false;
+    record.download_stop = None;
     forget_old_ended_jobs(&mut table);
 }
 
@@ -955,6 +1012,35 @@ fn signal_target(state: &NodeState, job_id: &str) -> Result<SignalTarget, String
         worker: record.worker.clone(),
         process: record.process.clone(),
     })
+}
+
+/// A `download` job takes `CANCEL`, `TERMINATE` and `KILL`, each of which stops its transfer at once through the
+/// stop handle; the job ends when the transfer task has settled it (contracts 4.4). Every other signal, and a second
+/// stop, is not delivered.
+fn signal_download_job(state: &NodeState, job_id: &str, signal: JobSignal) -> Option<ProtoDiagnostic> {
+    if !matches!(signal, JobSignal::Cancel | JobSignal::Terminate | JobSignal::Kill) {
+        return Some(not_delivered(
+            job_id,
+            signal,
+            "a download job takes only CANCEL, TERMINATE and KILL",
+        ));
+    }
+    let stop = {
+        let mut table = lock_jobs(state);
+        find_record_mut(&mut table, job_id).and_then(|record| record.download_stop.take())
+    };
+    let Some(stop) = stop else {
+        return Some(not_delivered(
+            job_id,
+            signal,
+            "the download has already ended or is stopping",
+        ));
+    };
+    if stop.send(signal).is_err() {
+        return Some(not_delivered(job_id, signal, "the download has already ended"));
+    }
+    set_job_state(state, job_id, JobState::Stopping, "", None);
+    None
 }
 
 /// CANCEL: `Control(CANCEL)`, or SIGINT to the group when there is no worker to call or the call fails (the
@@ -1189,6 +1275,32 @@ fn job_info(state: &NodeState, job_id: &str) -> Option<JobInfo> {
     find_record(&table, job_id).map(|record| record.info.clone())
 }
 
+/// The job as `ListJobs` shows it, for download_job.rs.
+pub(crate) fn job_info_of(state: &NodeState, job_id: &str) -> Option<JobInfo> {
+    job_info(state, job_id)
+}
+
+/// Keeps a starting download's stop handle in its record, for `signal_job`, with the time its transfer starts (a
+/// download has no process whose start would set it).
+pub(crate) fn record_download_stop(
+    state: &NodeState,
+    job_id: &str,
+    stop: oneshot::Sender<JobSignal>,
+    started_unix_ms: i64,
+) {
+    let mut table = lock_jobs(state);
+    if let Some(record) = find_record_mut(&mut table, job_id) {
+        record.download_stop = Some(stop);
+        record.info.started_unix_ms = started_unix_ms;
+    }
+}
+
+/// Whether the job's permissions (from its kind, permissions.rs) let it ask `GetSecret` for `purpose`.
+pub(crate) fn job_may_ask_for_secret(state: &NodeState, job_id: &str, purpose: &str) -> bool {
+    let table = lock_jobs(state);
+    find_record(&table, job_id).is_some_and(|record| may_ask_for_secret(&record.permissions, purpose))
+}
+
 fn record_token_hash(state: &NodeState, job_id: &str, token_hash: &str) {
     let mut table = lock_jobs(state);
     if let Some(record) = find_record_mut(&mut table, job_id) {
@@ -1196,8 +1308,8 @@ fn record_token_hash(state: &NodeState, job_id: &str, token_hash: &str) {
     }
 }
 
-/// Keeps the `job.json` just written with the worker's identity, for the terminal one.
-fn record_job_file(state: &NodeState, job_id: &str, job_file: JobFile) {
+/// Keeps the `job.json` just written with the worker's identity (or a download's), for the terminal one.
+pub(crate) fn record_job_file(state: &NodeState, job_id: &str, job_file: JobFile) {
     let mut table = lock_jobs(state);
     if let Some(record) = find_record_mut(&mut table, job_id) {
         record.job_file = Some(job_file);
@@ -1473,8 +1585,8 @@ exec sleep 60
         let job_id = running_job(&state);
         let preempted = classify_exit(&exit_facts_for(&job_id, 75));
         let disk_full = classify_exit(&exit_facts_for(&job_id, 4));
-        apply_terminal_outcome(&state, &job_id, &preempted, Some(75));
-        apply_terminal_outcome(&state, &job_id, &disk_full, Some(4));
+        apply_terminal_outcome(&state, &job_id, &preempted, Some(75), None);
+        apply_terminal_outcome(&state, &job_id, &disk_full, Some(4), None);
         let info = job_info(&state, &job_id).unwrap();
         assert_eq!(info.state(), JobState::Cancelled);
         assert_eq!(info.exit_code, Some(75));
@@ -1502,6 +1614,7 @@ exec sleep 60
             node_kill: None,
             start_refusal: None,
             holds_run: false,
+            download_stop: None,
         }
     }
 

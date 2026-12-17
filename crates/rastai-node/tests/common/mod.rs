@@ -347,10 +347,27 @@ pub fn paired_daemon_handshake(folder: &Path, hub_socket_path: &Path) -> Handsha
     }
 }
 
+/// How the test daemon answers `GetSecret`, and every request it got. With no answer set, the call fails as
+/// unimplemented.
+#[derive(Default)]
+struct SecretScript {
+    answer: Option<SecretAnswer>,
+    requests: Vec<GetSecretRequest>,
+}
+
+/// One `GetSecret` answer: the value, how long from now it lives, and the diagnostic it carries.
+#[derive(Clone)]
+pub struct SecretAnswer {
+    pub value: String,
+    pub lifetime_ms: i64,
+    pub diagnostic: Option<rastai_proto::common::v1::Diagnostic>,
+}
+
 /// The daemon's `NodeHubService` for a test: it keeps every heartbeat it gets, with when it got it. Serving stops
 /// when it is dropped.
 pub struct FakeHub {
     heartbeats: Arc<Mutex<Vec<(Instant, HeartbeatRequest)>>>,
+    secrets: Arc<Mutex<SecretScript>>,
     /// The `rastai-session-token` each heartbeat carried, in the same order.
     session_tokens: Arc<Mutex<Vec<Option<String>>>>,
     handle: tokio::task::JoinHandle<()>,
@@ -364,6 +381,7 @@ impl Drop for FakeHub {
 
 struct FakeHubService {
     heartbeats: Arc<Mutex<Vec<(Instant, HeartbeatRequest)>>>,
+    secrets: Arc<Mutex<SecretScript>>,
     session_tokens: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -388,8 +406,17 @@ impl NodeHubService for FakeHubService {
         Err(Status::unimplemented("the test hub runs no commands"))
     }
 
-    async fn get_secret(&self, _request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
-        Err(Status::unimplemented("the test hub holds no secrets"))
+    async fn get_secret(&self, request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
+        let mut script = self.secrets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        script.requests.push(request.into_inner());
+        let Some(answer) = script.answer.clone() else {
+            return Err(Status::unimplemented("the test hub holds no secrets"));
+        };
+        Ok(Response::new(GetSecretResponse {
+            value: answer.value,
+            expires_unix_ms: rastai_core::time::now_unix_ms() + answer.lifetime_ms,
+            diagnostic: answer.diagnostic,
+        }))
     }
 }
 
@@ -398,8 +425,10 @@ impl NodeHubService for FakeHubService {
 pub fn start_fake_hub(socket_path: &Path) -> FakeHub {
     let heartbeats = Arc::new(Mutex::new(Vec::new()));
     let session_tokens = Arc::new(Mutex::new(Vec::new()));
+    let secrets = Arc::new(Mutex::new(SecretScript::default()));
     let service = FakeHubService {
         heartbeats: Arc::clone(&heartbeats),
+        secrets: Arc::clone(&secrets),
         session_tokens: Arc::clone(&session_tokens),
     };
     let listener = bind_local_socket(socket_path).unwrap();
@@ -409,12 +438,33 @@ pub fn start_fake_hub(socket_path: &Path) -> FakeHub {
     });
     FakeHub {
         heartbeats,
+        secrets,
         session_tokens,
         handle,
     }
 }
 
 impl FakeHub {
+    /// `GetSecret` answers this from now on.
+    // Only tests/download_job.rs sets one; the other test binaries compile this file too.
+    #[allow(dead_code)]
+    pub fn answer_get_secret(&self, answer: SecretAnswer) {
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answer = Some(answer);
+    }
+
+    /// Every `GetSecret` request so far, oldest first.
+    #[allow(dead_code)]
+    pub fn secret_requests(&self) -> Vec<GetSecretRequest> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requests
+            .clone()
+    }
+
     /// Every heartbeat so far, oldest first, with when it arrived.
     pub fn heartbeats(&self) -> Vec<(Instant, HeartbeatRequest)> {
         self.heartbeats

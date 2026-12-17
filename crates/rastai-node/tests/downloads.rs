@@ -18,8 +18,9 @@ use std::time::Duration;
 use common::{TestFolder, new_test_folder};
 use fake_hub::{FakeFile, FakeHub, FakeRepo, GatedAccess, Redirect, patterned_bytes, sha256_hex};
 use rastai_node::downloads::{
-    DOWNLOAD_RETRY_LIMIT, DownloadObserver, DownloadOptions, DownloadOutcome, DownloadRequest, HfTokenSource,
-    LiveDownloadObserver, NoHfToken, RetryPolicy, SilentObserver, download_model, offline_requested, production_hub,
+    DOWNLOAD_RETRY_LIMIT, DownloadObserver, DownloadOptions, DownloadOutcome, DownloadRequest, HfTokenFuture,
+    HfTokenSource, LiveDownloadObserver, NoHfToken, RetryPolicy, SilentObserver, download_model, offline_requested,
+    production_hub,
 };
 use rastai_node::error::NodeError;
 use rastai_node::hf_cache;
@@ -58,12 +59,13 @@ impl DownloadObserver for RecordingObserver {
     }
 }
 
-/// A token source with a fixed answer, standing in for M2-18's GetSecret.
+/// A token source with a fixed answer, standing in for the download job's `DaemonTokenSource`.
 struct FixedToken(Option<String>);
 
 impl HfTokenSource for FixedToken {
-    fn hf_token(&self) -> Option<String> {
-        self.0.clone()
+    fn hf_token(&self) -> HfTokenFuture<'_> {
+        let token = self.0.clone();
+        Box::pin(async move { token })
     }
 }
 
