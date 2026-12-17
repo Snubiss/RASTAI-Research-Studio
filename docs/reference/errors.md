@@ -2659,6 +2659,24 @@ Source: `catalog/errors/RRS-M.json`.
 - **In plain words:** This model's weights are in a format that can run code when it loads, so Rastai refuses them.
 - **Fix:** Use a version of the model with safetensors weights.
 
+<a id="rrs-m2006"></a>
+
+### RRS-M2006: The sharded weight index can't be read
+
+- **Severity:** error
+- **Message:** The weight index {file_name} can't be read: {reason}.
+- **In plain words:** The file that lists this model's weight pieces is damaged.
+- **Fix:** Download the model again.
+
+<a id="rrs-m2007"></a>
+
+### RRS-M2007: The sharded weight index doesn't match its shard files
+
+- **Severity:** error
+- **Message:** The weight index {file_name} doesn't match the shard files beside it: {reason}.
+- **In plain words:** Some of this model's weight pieces are missing or don't match the list of pieces.
+- **Fix:** Download the model again.
+
 <a id="rrs-m3001"></a>
 
 ### RRS-M3001: Non-finite logits in the smoke forward

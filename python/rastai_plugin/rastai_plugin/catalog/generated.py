@@ -225,6 +225,8 @@ RRS_M2002 = "RRS-M2002"
 RRS_M2003 = "RRS-M2003"
 RRS_M2004 = "RRS-M2004"
 RRS_M2005 = "RRS-M2005"
+RRS_M2006 = "RRS-M2006"
+RRS_M2007 = "RRS-M2007"
 RRS_M3001 = "RRS-M3001"
 RRS_M3002 = "RRS-M3002"
 RRS_M3003 = "RRS-M3003"
@@ -2531,6 +2533,28 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Use a version of the model with safetensors weights.",
         fix_command_id="",
         docs_anchor="rrs-m2005",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M2006,
+        severity="error",
+        title="The sharded weight index can't be read",
+        message="The weight index {file_name} can't be read: {reason}.",
+        basic_text="The file that lists this model's weight pieces is damaged.",
+        fix_text="Download the model again.",
+        fix_command_id="",
+        docs_anchor="rrs-m2006",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M2007,
+        severity="error",
+        title="The sharded weight index doesn't match its shard files",
+        message="The weight index {file_name} doesn't match the shard files beside it: {reason}.",
+        basic_text="Some of this model's weight pieces are missing or don't match the list of pieces.",
+        fix_text="Download the model again.",
+        fix_command_id="",
+        docs_anchor="rrs-m2007",
         retired=False,
     ),
     CatalogEntry(

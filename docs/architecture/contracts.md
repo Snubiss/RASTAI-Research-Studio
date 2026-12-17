@@ -2369,6 +2369,8 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-M2003` | error | The weights hold tensors the ModelSpec doesn't use |
 | `RRS-M2004` | error | Tensor shape mismatch |
 | `RRS-M2005` | error | Weights exist only in pickle format; refused |
+| `RRS-M2006` | error | The sharded weight index (`model.safetensors.index.json`) can't be read: not JSON, the wrong shape, too large, or a shard name that isn't a plain file name |
+| `RRS-M2007` | error | The sharded weight index doesn't match its shard files: a shard it names is missing, a tensor it lists isn't in its shard, or a shard holds a tensor the index doesn't give it |
 | `RRS-M3001` | error | Non-finite logits in the smoke forward |
 | `RRS-M3002` | error | Reference parity outside tolerance |
 | `RRS-M3003` | warning | Reference parity skipped; the compat group isn't installed |
