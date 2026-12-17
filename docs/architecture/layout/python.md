@@ -449,7 +449,7 @@ flowchart TD
 - **Sliding layers** use `RingKeyValueCache`: position `p` lives in slot `p % window_size`, keys are stored after RoPE so ring order doesn't matter, and the mask comes from a per-slot position buffer. The spike measured 110 vs 155 tok/s on long contexts without it.
 - **Multi-GPU placement.** The plan is not made here: the daemon's `plan_layer_placement` writes `placement{}` and the runtime applies it. Each device segment gets its own captured graph on its own capture stream. The hidden state is copied into the next segment's static input buffer between replays. A tied embedding stays on the first device; the final hidden state moves back to it for the unembedding.
 - **Plugin samplers** (the sampler/logits-processor extension point) run eagerly, so a session that uses one decodes without a graph. The UI shows the lower tokens/s honestly.
-- **Failure branches.** A capture failure falls back to eager decode with the warning `RRS-M4001`, never a crash. A full cache raises RRS-M4xxx with the session's max length. OOM during prefill is mapped by the worker edge (RRS-H3xxx).
+- **Failure branches.** A capture failure falls back to eager decode with the warning `RRS-M4001`, never a crash. A full cache raises `RRS-M4002` with the session's max length. OOM during prefill is mapped by the worker edge (RRS-H3xxx).
 - **Nothing is persisted here.** Sessions live in GPU memory. Token IDs are logged by the gateway, not by the runtime.
 
 ### 2.4 Newer blocks (§17)

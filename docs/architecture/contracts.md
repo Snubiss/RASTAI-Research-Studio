@@ -2343,6 +2343,7 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-M3002` | error | Reference parity outside tolerance |
 | `RRS-M3003` | warning | Reference parity skipped; the compat group isn't installed |
 | `RRS-M4001` | warning | CUDA graph capture failed; eager decode in use |
+| `RRS-M4002` | error | The session reached its maximum length (a full KV cache) |
 | `RRS-M5001` | error | Doesn't fit the chosen GPUs |
 | `RRS-M5002` | error | One placement unit is larger than any GPU |
 | `RRS-M5003` | error | The dtype isn't supported on every chosen GPU |
