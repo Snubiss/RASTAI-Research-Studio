@@ -1578,7 +1578,7 @@ Lane A · size M · type task · depends on M2-12
 #### M2-19 rastai-server: system and model handlers
 Lane A · size L · type task · depends on M2-16, M2-17, M2-13, M2-18 · claims L1
 
-- **Goal:** The First Run's commands for real: system.hardware, system.env.list and system.env.install (plan, then job), model.list, model.inspect (config, model_type, size, license, gated flag, fits per GPU from safetensors headers, model hash) and model.download (plan with sizes and licenses, free-space check, then job); download.finished indexed into `models`.
+- **Goal:** The First Run's commands for real: system.hardware, system.env.list and system.env.install (plan, then job), model.list, model.inspect (config, model_type, size, license, gated flag, fits per GPU from safetensors headers, model hash) and model.download (plan with sizes and licenses, free-space check, then job); download.finished indexed into `models`. For a gated repository the download goes on only when `hf.license.check` answered `accepted: true`; a successful command is not a license (platform flow 1.5).
 - **Files:** `crates/rastai-server/src/commands/handlers/{system, model}.rs`; `crates/rastai-store/src/index/` (models rows); `tests/model_commands.rs`
 - **Test:** Dry-run plans carry sizes and licenses and change nothing; a model.download job resumes after a daemon kill; model.inspect on the tiny fixture folders.
 - **Docs:** [Flows: platform §1.1–1.5](../architecture/flows/platform.md), [Spec §6, §25](../spec/rastai_spec_v5.md)
