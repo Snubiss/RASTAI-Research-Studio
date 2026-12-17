@@ -515,7 +515,7 @@ class AttentionAttributes:
     head_count: int
     # Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide head_count.
     kv_head_count: int | None = None
-    # Size of each head.
+    # Size of each head; even when rope is set.
     head_dim: int
     # Tokens a sliding layer looks back over; required for sliding and left out otherwise.
     window: int | None = None
@@ -523,7 +523,7 @@ class AttentionAttributes:
     qk_norm: bool | None = None
     # With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores it; false by default.
     qk_norm_scale_offset: bool | None = None
-    # Multiplies the query-key scores before the softmax; one over the square root of head_dim when left out.
+    # Multiplies the query-key scores before the softmax, from 0.000001 to 1000000; when left out the scores are divided by the square root of head_dim, which can differ from multiplying by its inverse in the last bit.
     score_scale: float | None = None
     # Rotary position embedding of queries and keys; none when left out.
     rope: RopeSettings | None = None
