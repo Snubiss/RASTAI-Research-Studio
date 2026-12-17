@@ -9,8 +9,8 @@
 //! refused before it is read or written (`RRS-S4005`); one that can't be read, is damaged or fails authentication is
 //! `RRS-S4006`, and so is a missing key beside an existing `secrets.enc`: a new key would only hide the old secrets.
 //!
-//! Every `{reason}` here is a fixed category word (orchestrator decision 6 of 2026-12-17 on issue #74): a JSON error
-//! from serde can quote the text it choked on, which may be a secret, so no library's message is ever kept. The
+//! Every `{reason}` here is one of 8.5's fixed words (`io_error`, `key_missing`, `damaged`, `authentication_failed`): a
+//! JSON error from serde can quote the text it choked on, which may be a secret, so no library's message is ever kept. The
 //! nonce comes from the operating system's random source through ring, the key from rastai-core's `random_bytes`.
 //! Writes are serialized by the caller (secrets.rs holds its lock across each read and rewrite).
 
@@ -42,16 +42,24 @@ const TEMPORARY_SUFFIX: &str = ".tmp";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const AUTH_FOLDER_MODE: u32 = 0o700;
 const PERMISSION_BITS: u32 = 0o7777;
-const KEY_MISSING_REASON: &str = "its key, secrets.key, is missing";
-const KEY_DAMAGED_REASON: &str = "secrets.key doesn't hold 64 lowercase hex characters";
-const FILE_TOO_SHORT_REASON: &str = "the file is shorter than a nonce and a tag";
-const DECRYPT_FAILED_REASON: &str = "the file is damaged, or was sealed with another key";
-const CONTENT_DAMAGED_REASON: &str = "the decrypted content isn't a secrets object Rastai wrote";
-const ENCRYPT_FAILED_REASON: &str = "the secrets couldn't be sealed";
-const FILE_TOO_LONG_REASON: &str = "the file is longer than any Rastai writes";
-const UNREADABLE_REASON: &str = "the file can't be read";
-const NOT_WRITABLE_REASON: &str = "the file can't be written";
-const NO_RANDOM_REASON: &str = "no random source for a nonce";
+/// The `{reason}` words of `RRS-S4006` (contracts 8.5), and the only text an error here carries.
+pub const REASON_IO_ERROR: &str = "io_error";
+pub const REASON_KEY_MISSING: &str = "key_missing";
+pub const REASON_DAMAGED: &str = "damaged";
+pub const REASON_AUTHENTICATION_FAILED: &str = "authentication_failed";
+// What each failure is, by the word 8.5 gives it. A file too short or too long, a key that isn't 64 hex characters
+// and content that isn't Rastai's object are damaged; a seal that fails or a random source that can't be read is an
+// I/O failure of this machine.
+const KEY_MISSING_REASON: &str = REASON_KEY_MISSING;
+const KEY_DAMAGED_REASON: &str = REASON_DAMAGED;
+const FILE_TOO_SHORT_REASON: &str = REASON_DAMAGED;
+const DECRYPT_FAILED_REASON: &str = REASON_AUTHENTICATION_FAILED;
+const CONTENT_DAMAGED_REASON: &str = REASON_DAMAGED;
+const ENCRYPT_FAILED_REASON: &str = REASON_IO_ERROR;
+const FILE_TOO_LONG_REASON: &str = REASON_DAMAGED;
+const UNREADABLE_REASON: &str = REASON_IO_ERROR;
+const NOT_WRITABLE_REASON: &str = REASON_IO_ERROR;
+const NO_RANDOM_REASON: &str = REASON_IO_ERROR;
 
 /// The secrets `secrets.enc` holds, by account name. Printing it shows the names only, never a value.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -365,10 +373,10 @@ fn sync_folder(_path: &Path) -> Result<(), ServerError> {
 }
 
 /// `RRS-S4006` with one of the fixed reasons at the top.
-fn unusable(path: &Path, reason: &str) -> ServerError {
+fn unusable(path: &Path, reason: &'static str) -> ServerError {
     ServerError::SecretFileUnusable {
         path: path.to_path_buf(),
-        reason: reason.to_string(),
+        reason,
     }
 }
 
@@ -399,6 +407,27 @@ mod tests {
         let mut secrets = FileSecrets::default();
         secrets.insert(name, value);
         secrets
+    }
+
+    // Contracts 10.3: RRS-S4006's `{reason}` is one of four fixed words, so no parser or OS text can reach it.
+    #[test]
+    fn every_file_reason_is_one_of_the_contract_words() {
+        let contract_words = ["io_error", "key_missing", "damaged", "authentication_failed"];
+        let reasons = [
+            KEY_MISSING_REASON,
+            KEY_DAMAGED_REASON,
+            FILE_TOO_SHORT_REASON,
+            DECRYPT_FAILED_REASON,
+            CONTENT_DAMAGED_REASON,
+            ENCRYPT_FAILED_REASON,
+            FILE_TOO_LONG_REASON,
+            UNREADABLE_REASON,
+            NOT_WRITABLE_REASON,
+            NO_RANDOM_REASON,
+        ];
+        for reason in reasons {
+            assert!(contract_words.contains(&reason), "{reason}");
+        }
     }
 
     #[test]

@@ -4,8 +4,7 @@
 //!
 //! How the Hub's answers map (flow 1.4, orchestrator decisions of 2026-10-14 and -15 on issue #74): 401 is
 //! `RRS-N3007`; 429, 5xx or a connection that fails is `RRS-N3014` (nothing changed, try again), never `RRS-N3007`;
-//! any 3xx on whoami or the metadata is `HubApiRedirect` (its own code, orchestrator decision 1 of 2026-12-17),
-//! because those are API calls the Hub answers itself. On the
+//! any 3xx on whoami or the metadata is `RRS-N3015`, because those are API calls the Hub answers itself. On the
 //! license probe, a HEAD on one file, a redirect means access granted: the Hub redirects a file to its CDN only after
 //! its access check. A 403 there is "not accepted yet", which the caller turns into `RRS-N3005`.
 //!
@@ -22,9 +21,8 @@ use crate::downloads::percent_encode;
 use crate::error::NodeError;
 use crate::hf_cache;
 
-/// The egress purpose of the daemon's own Hub API requests (orchestrator decision 3 of 2026-12-17 on issue #74).
-/// PLACEHOLDER: the M2-18 contract's next commit registers the purpose's name; this constant is the one place to
-/// change it.
+/// The egress purpose of the daemon's own Hub API requests: whoami, repository metadata and the license probe
+/// (contracts 7.3 and 15.7).
 pub const HF_API_EGRESS_PURPOSE: &str = "hf_api";
 /// The Hub's "who am I" endpoint: the account a token belongs to.
 pub const HF_WHOAMI_PATH: &str = "/api/whoami-v2";

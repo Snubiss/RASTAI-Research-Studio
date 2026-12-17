@@ -60,20 +60,22 @@ pub enum ServerError {
     /// `daemon.key`, the embedded node's key or its pinned daemon keys can't be used (rastai-node, `RRS-N0006`).
     Node(NodeError),
     /// The keychain refused to read the secret `name`: locked, or access denied. The lookup doesn't go on to
-    /// `secrets.enc`, which may hold an older copy (contracts 8.5). `reason` is the keychain's words, never a value.
-    KeychainReadRefused { name: String, reason: String },
+    /// `secrets.enc`, which may hold an older copy (contracts 8.5). Every `reason` of the secret errors is one of the
+    /// fixed words of 8.5, a `&'static str` so no error's text can reach it.
+    KeychainReadRefused { name: String, reason: &'static str },
     /// The keychain refused to remove the secret `name`; nothing was removed.
-    KeychainDeleteRefused { name: String, reason: String },
-    /// The keychain service didn't answer, and `secrets.enc` doesn't hold `name`, which the keychain may.
-    KeychainNotAnswering { name: String, reason: String },
-    /// The keychain refused a write (`RRS-S3005` with its words, contracts 8.5).
-    KeychainWriteRefused { reason: String },
+    KeychainDeleteRefused { name: String, reason: &'static str },
+    /// The keychain isn't answering, and `secrets.enc` doesn't hold `name`, which a caller needs: the keychain may
+    /// hold it, or it was never saved.
+    KeychainNotAnswering { name: String, reason: &'static str },
+    /// The keychain refused a write (`RRS-S3005`, contracts 8.5).
+    KeychainWriteRefused { reason: &'static str },
     /// `secrets.enc` or `secrets.key` has a mode other than 0600; refused before it is read or written. `mode` is
     /// its permission bits.
     SecretFileTooOpen { path: PathBuf, mode: u32 },
     /// `secrets.enc` or `secrets.key` can't be read or written: an I/O error, a damaged file, a decrypt that fails
-    /// authentication, or a missing key beside an existing `secrets.enc`. `reason` never holds a secret value.
-    SecretFileUnusable { path: PathBuf, reason: String },
+    /// authentication, or a missing key beside an existing `secrets.enc`.
+    SecretFileUnusable { path: PathBuf, reason: &'static str },
 }
 
 impl ServerError {
@@ -230,33 +232,30 @@ mod tests {
     fn the_secret_store_errors_have_their_codes_and_fill_their_placeholders() {
         let path = PathBuf::from("/home/user/.config/rastai/auth/secrets.enc");
         let name = "hf_token".to_string();
-        let reason = "locked or access denied".to_string();
+        let reason = "locked";
         let cases = [
             (
                 ServerError::KeychainReadRefused {
                     name: name.clone(),
-                    reason: reason.clone(),
+                    reason,
                 },
                 "RRS-S4002",
             ),
             (
                 ServerError::KeychainDeleteRefused {
                     name: name.clone(),
-                    reason: reason.clone(),
+                    reason,
                 },
                 "RRS-S4003",
             ),
             (
                 ServerError::KeychainNotAnswering {
                     name: name.clone(),
-                    reason: reason.clone(),
+                    reason,
                 },
                 "RRS-S4004",
             ),
-            (
-                ServerError::KeychainWriteRefused { reason: reason.clone() },
-                "RRS-S3005",
-            ),
+            (ServerError::KeychainWriteRefused { reason }, "RRS-S3005"),
             (
                 ServerError::SecretFileTooOpen {
                     path: path.clone(),
