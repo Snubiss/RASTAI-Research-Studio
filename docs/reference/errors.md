@@ -1279,6 +1279,60 @@ Source: `catalog/errors/RRS-S.json`.
 - **In plain words:** Your system's password store isn't available, so Rastai keeps secrets in its own file.
 - **Fix:** Unlock or install a system keychain to use it instead.
 
+<a id="rrs-s4002"></a>
+
+### RRS-S4002: The OS keychain refused to read a secret
+
+- **Severity:** error
+- **Message:** The OS keychain refused to read the secret {name}: {reason}.
+- **In plain words:** Your system's password store wouldn't let Rastai read a saved secret.
+- **Fix:** Unlock your system keychain, or allow Rastai when it asks, then try again.
+
+<a id="rrs-s4003"></a>
+
+### RRS-S4003: The OS keychain refused to remove a secret
+
+- **Severity:** error
+- **Message:** The OS keychain refused to remove the secret {name}: {reason}. Nothing was removed.
+- **In plain words:** Your system's password store wouldn't let Rastai remove a saved secret.
+- **Fix:** Unlock your system keychain, or allow Rastai when it asks, then try again.
+
+<a id="rrs-s4004"></a>
+
+### RRS-S4004: The OS keychain service isn't answering
+
+- **Severity:** error
+- **Message:** The OS keychain service isn't answering ({reason}), and the secret {name} isn't in Rastai's encrypted file, so it may be kept in the keychain.
+- **In plain words:** Your system's password store isn't running right now, so Rastai can't tell whether it holds this secret.
+- **Fix:** Start or unlock your system keychain (on Linux, the Secret Service, such as GNOME Keyring or KWallet), then try again.
+
+<a id="rrs-s4005"></a>
+
+### RRS-S4005: The encrypted secret store isn't private
+
+- **Severity:** error
+- **Message:** The secret store file {path} has a mode other than 0600, so Rastai won't use it.
+- **In plain words:** Rastai's file of saved secrets could be read or changed by other users, so Rastai won't use it.
+- **Fix:** Run chmod 600 {path}, then try again.
+
+<a id="rrs-s4006"></a>
+
+### RRS-S4006: The encrypted secret store can't be read
+
+- **Severity:** error
+- **Message:** The secret store file {path} can't be read: {reason}.
+- **In plain words:** Rastai's file of saved secrets is unreadable or damaged.
+- **Fix:** Check that you own {path} and can read it. If it is damaged, move it aside and save your secrets again.
+
+<a id="rrs-s4007"></a>
+
+### RRS-S4007: Secret refused to a job
+
+- **Severity:** error
+- **Message:** A secret for {purpose} was refused to job {job_id}: {reason}.
+- **In plain words:** Rastai only hands a saved secret to a job that needs it, and this one doesn't.
+- **Fix:** Nothing to fix on your side if you didn't start this job. If you did, report it: the job asked for a secret its kind doesn't use.
+
 <a id="rrs-s5001"></a>
 
 ### RRS-S5001: Archive database unreachable; retrying with backoff
@@ -1740,12 +1794,21 @@ Source: `catalog/errors/RRS-N.json`.
 
 <a id="rrs-n3013"></a>
 
-### RRS-N3013: Redirect refused: no target, or more than 5 hops
+### RRS-N3013: Redirect refused: no target, more than 5 hops, or a redirect on a Hub API request
 
 - **Severity:** error
-- **Message:** The download of {file_name} stopped at a redirect Rastai won't follow: {reason}.
-- **In plain words:** The server sent the file to an address Rastai won't follow. Trying again gets the same answer, so the download stopped at once.
+- **Message:** The request for {file_name} stopped at a redirect Rastai won't follow: {reason}.
+- **In plain words:** The server sent the request to an address Rastai won't follow. Trying again gets the same answer, so Rastai stopped at once.
 - **Fix:** Try again later or report the repository.
+
+<a id="rrs-n3014"></a>
+
+### RRS-N3014: The Hugging Face Hub is busy or unreachable
+
+- **Severity:** error
+- **Message:** The Hugging Face Hub didn't answer {request}: {reason}. Nothing was changed.
+- **In plain words:** Rastai couldn't reach Hugging Face just now, or it was too busy to answer.
+- **Fix:** Check your connection and try again in a minute.
 
 <a id="rrs-n4001"></a>
 

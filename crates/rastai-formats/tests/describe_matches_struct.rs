@@ -18,6 +18,10 @@ use rastai_formats::commands::job::{
 };
 use rastai_formats::commands::node::{NodeListArgs, NodeListResult, NodeStatusArgs, NodeStatusResult, NodeSummary};
 use rastai_formats::commands::plugin::{PluginListArgs, PluginListResult, PluginSummary};
+use rastai_formats::commands::secret::{
+    SecretDeleteArgs, SecretDeleteResult, SecretListArgs, SecretListResult, SecretSetArgs, SecretSetResult,
+    SecretSummary,
+};
 use rastai_formats::commands::settings::{
     SettingKeySource, SettingsGetArgs, SettingsGetResult, SettingsSetArgs, SettingsSetResult,
 };
@@ -1230,6 +1234,53 @@ fn the_node_types_match_their_descriptions() {
     assert_description_matches(&detail, "NodeStatusResult");
 }
 
+/// `secret.list` names each secret's store (contracts 6.5, 8.5, M2-18): one row per name and store, never a value.
+#[test]
+fn the_secret_types_match_their_descriptions() {
+    let set_args = SecretSetArgs {
+        name: "hf_token".to_string(),
+        value: "hf_example".to_string(),
+    };
+    assert_description_matches(&set_args, "SecretSetArgs");
+    let set = SecretSetResult {
+        name: "hf_token".to_string(),
+    };
+    assert_description_matches(&set, "SecretSetResult");
+    let delete = SecretDeleteArgs {
+        name: "hf_token".to_string(),
+    };
+    assert_description_matches(&delete, "SecretDeleteArgs");
+    let deleted = SecretDeleteResult {
+        name: "hf_token".to_string(),
+        removed: true,
+    };
+    assert_description_matches(&deleted, "SecretDeleteResult");
+    assert_description_matches(&SecretListArgs {}, "SecretListArgs");
+    let in_keychain = SecretSummary {
+        name: "hf_token".to_string(),
+        store: "keychain".to_string(),
+    };
+    let in_file = SecretSummary {
+        name: "mysql.lab".to_string(),
+        store: "encrypted_file".to_string(),
+    };
+    assert_description_matches(&in_keychain, "SecretSummary");
+    assert_description_matches(&in_file, "SecretSummary");
+    let listed = SecretListResult {
+        secrets: vec![in_keychain, in_file],
+    };
+    assert_description_matches(&listed, "SecretListResult");
+    let written = serde_json::to_value(&listed).unwrap();
+    assert_eq!(
+        written,
+        json!({"secrets": [
+            {"name": "hf_token", "store": "keychain"},
+            {"name": "mysql.lab", "store": "encrypted_file"},
+        ]}),
+        "secret.list writes a name and a store per row and nothing else"
+    );
+}
+
 // The closed sets of contracts 6.5 are enum fields, so layer 2, the schemas and the generated types all refuse a
 // value outside them; a free-text field would let `method: "adapter"` through.
 #[test]
@@ -1249,6 +1300,11 @@ fn the_closed_sets_refuse_other_values() {
     };
     assert_value_refused(&plugin, "PluginSummary", "source", "downloaded");
     assert_value_refused(&filled_node(), "NodeSummary", "transport", "quic");
+    let secret = SecretSummary {
+        name: "hf_token".to_string(),
+        store: "keychain".to_string(),
+    };
+    assert_value_refused(&secret, "SecretSummary", "store", "kernel_keyring");
 }
 
 /// Writes `value`, replaces one field with `other_text`, and expects layer 2 to report exactly that field.

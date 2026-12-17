@@ -1,5 +1,29 @@
 {
   "$defs": {
+    "SecretSummary": {
+      "additionalProperties": false,
+      "description": "One secret's account name and the store that holds it.",
+      "properties": {
+        "name": {
+          "description": "The account name, such as hf_token.",
+          "type": "string"
+        },
+        "store": {
+          "description": "keychain for the OS keychain, encrypted_file for secrets.enc.",
+          "enum": [
+            "keychain",
+            "encrypted_file"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "store"
+      ],
+      "title": "SecretSummary",
+      "type": "object"
+    },
     "arguments": {
       "additionalProperties": false,
       "description": "secret.list takes no arguments.",
@@ -10,18 +34,18 @@
     },
     "result": {
       "additionalProperties": false,
-      "description": "The account names the daemon holds, never their values.",
+      "description": "The secrets the daemon holds, by name and store, never their values.",
       "properties": {
-        "names": {
-          "description": "Every account name, never a value.",
+        "secrets": {
+          "description": "Every secret by account name and store, sorted by name; a name both stores hold has a row for each, keychain first. Never a value.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/SecretSummary"
           },
           "type": "array"
         }
       },
       "required": [
-        "names"
+        "secrets"
       ],
       "title": "SecretListResult",
       "type": "object"

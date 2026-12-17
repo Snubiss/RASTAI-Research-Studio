@@ -1570,9 +1570,9 @@ Lane A · size L · type task · depends on M2-14, M2-12
 #### M2-18 rastai-server: secrets, HF sign-in and the license check
 Lane A · size M · type task · depends on M2-12
 
-- **Goal:** Secrets in the OS keychain through the one keyring wrapper, with the kernel keyring and then an encrypted file as headless fallbacks; `secret.*`, hf.login (verified), hf.license.check, and NodeHubService.GetSecret handing a short-lived HF token to a download job only.
+- **Goal:** Secrets in the OS keychain through the one keyring wrapper, then an encrypted file (`secrets.enc`, ring's AEAD) when the keychain is unavailable, read through; `secret.*`, hf.login (verified), hf.license.check, and NodeHubService.GetSecret handing a short-lived HF token to a download job only.
 - **Files:** `crates/rastai-server/src/secrets.rs`; `src/commands/handlers/system.rs` (`secret.*`, `hf.*`); `src/nodes/node_hub.rs` (GetSecret); `tests/secrets.rs` (fake keychain)
-- **Test:** set, list (names only) and delete against a fake keychain; the journal redacts the token field; GetSecret refuses unknown purposes; the fallback warns once with RRS-S4001; `secrets.enc` and its key file are written 0600 through a private temporary file and refused when open to group or others, a test for each (threat model R25); layout 8.3 names the cipher and the key's source, which closes contracts open question 7.
+- **Test:** set, list (names and their stores, never values) and delete against a fake keychain; the journal redacts the token field; GetSecret refuses unknown purposes; the fallback warns once with RRS-S4001; `secrets.enc` and its key file are written 0600 through a private temporary file and refused when open to group or others, a test for each (threat model R25); layout 8.3 names the cipher and the key's source, which closes contracts open question 7.
 - **Docs:** [Layout: Rust control plane §8.3](../architecture/layout/rust-control-plane.md), [Contracts §8.5](../architecture/contracts.md), [Flows: platform §1.4](../architecture/flows/platform.md)
 
 #### M2-19 rastai-server: system and model handlers

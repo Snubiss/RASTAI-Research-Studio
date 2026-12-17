@@ -274,6 +274,7 @@ RRS_N3010 = "RRS-N3010"
 RRS_N3011 = "RRS-N3011"
 RRS_N3012 = "RRS-N3012"
 RRS_N3013 = "RRS-N3013"
+RRS_N3014 = "RRS-N3014"
 RRS_N4001 = "RRS-N4001"
 RRS_N4002 = "RRS-N4002"
 RRS_N4003 = "RRS-N4003"
@@ -360,6 +361,12 @@ RRS_S3004 = "RRS-S3004"
 RRS_S3005 = "RRS-S3005"
 RRS_S3006 = "RRS-S3006"
 RRS_S4001 = "RRS-S4001"
+RRS_S4002 = "RRS-S4002"
+RRS_S4003 = "RRS-S4003"
+RRS_S4004 = "RRS-S4004"
+RRS_S4005 = "RRS-S4005"
+RRS_S4006 = "RRS-S4006"
+RRS_S4007 = "RRS-S4007"
 RRS_S5001 = "RRS-S5001"
 RRS_S5002 = "RRS-S5002"
 RRS_S5003 = "RRS-S5003"
@@ -3055,12 +3062,23 @@ CATALOG: tuple[CatalogEntry, ...] = (
     CatalogEntry(
         code=RRS_N3013,
         severity="error",
-        title="Redirect refused: no target, or more than 5 hops",
-        message="The download of {file_name} stopped at a redirect Rastai won't follow: {reason}.",
-        basic_text="The server sent the file to an address Rastai won't follow. Trying again gets the same answer, so the download stopped at once.",
+        title="Redirect refused: no target, more than 5 hops, or a redirect on a Hub API request",
+        message="The request for {file_name} stopped at a redirect Rastai won't follow: {reason}.",
+        basic_text="The server sent the request to an address Rastai won't follow. Trying again gets the same answer, so Rastai stopped at once.",
         fix_text="Try again later or report the repository.",
         fix_command_id="",
         docs_anchor="rrs-n3013",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_N3014,
+        severity="error",
+        title="The Hugging Face Hub is busy or unreachable",
+        message="The Hugging Face Hub didn't answer {request}: {reason}. Nothing was changed.",
+        basic_text="Rastai couldn't reach Hugging Face just now, or it was too busy to answer.",
+        fix_text="Check your connection and try again in a minute.",
+        fix_command_id="",
+        docs_anchor="rrs-n3014",
         retired=False,
     ),
     CatalogEntry(
@@ -4007,6 +4025,72 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Unlock or install a system keychain to use it instead.",
         fix_command_id="",
         docs_anchor="rrs-s4001",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4002,
+        severity="error",
+        title="The OS keychain refused to read a secret",
+        message="The OS keychain refused to read the secret {name}: {reason}.",
+        basic_text="Your system's password store wouldn't let Rastai read a saved secret.",
+        fix_text="Unlock your system keychain, or allow Rastai when it asks, then try again.",
+        fix_command_id="",
+        docs_anchor="rrs-s4002",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4003,
+        severity="error",
+        title="The OS keychain refused to remove a secret",
+        message="The OS keychain refused to remove the secret {name}: {reason}. Nothing was removed.",
+        basic_text="Your system's password store wouldn't let Rastai remove a saved secret.",
+        fix_text="Unlock your system keychain, or allow Rastai when it asks, then try again.",
+        fix_command_id="",
+        docs_anchor="rrs-s4003",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4004,
+        severity="error",
+        title="The OS keychain service isn't answering",
+        message="The OS keychain service isn't answering ({reason}), and the secret {name} isn't in Rastai's encrypted file, so it may be kept in the keychain.",
+        basic_text="Your system's password store isn't running right now, so Rastai can't tell whether it holds this secret.",
+        fix_text="Start or unlock your system keychain (on Linux, the Secret Service, such as GNOME Keyring or KWallet), then try again.",
+        fix_command_id="",
+        docs_anchor="rrs-s4004",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4005,
+        severity="error",
+        title="The encrypted secret store isn't private",
+        message="The secret store file {path} has a mode other than 0600, so Rastai won't use it.",
+        basic_text="Rastai's file of saved secrets could be read or changed by other users, so Rastai won't use it.",
+        fix_text="Run chmod 600 {path}, then try again.",
+        fix_command_id="",
+        docs_anchor="rrs-s4005",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4006,
+        severity="error",
+        title="The encrypted secret store can't be read",
+        message="The secret store file {path} can't be read: {reason}.",
+        basic_text="Rastai's file of saved secrets is unreadable or damaged.",
+        fix_text="Check that you own {path} and can read it. If it is damaged, move it aside and save your secrets again.",
+        fix_command_id="",
+        docs_anchor="rrs-s4006",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_S4007,
+        severity="error",
+        title="Secret refused to a job",
+        message="A secret for {purpose} was refused to job {job_id}: {reason}.",
+        basic_text="Rastai only hands a saved secret to a job that needs it, and this one doesn't.",
+        fix_text="Nothing to fix on your side if you didn't start this job. If you did, report it: the job asked for a secret its kind doesn't use.",
+        fix_command_id="",
+        docs_anchor="rrs-s4007",
         retired=False,
     ),
     CatalogEntry(

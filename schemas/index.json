@@ -67,7 +67,7 @@
       "schema_id": "rastai.command.secret.delete/1"
     },
     {
-      "content_hash": "blake3:266bd6d0ceea0c96b16bd68c11fb2d01794a6db265f22610c41b0fde755b6db7",
+      "content_hash": "blake3:a5883a0e9fdd87ac4a22b276641aeb0f24ea5024831f7a148177105cd3176bce",
       "file": "commands/rastai.command.secret.list/1.json",
       "schema_id": "rastai.command.secret.list/1"
     },

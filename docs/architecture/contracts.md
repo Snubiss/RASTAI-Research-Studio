@@ -850,7 +850,7 @@ The fields of the messages below are fixed here; the node layout §3.2 explains 
 | `EgressActive` | `events/v1` | `purpose`, `host`, `subject_id` |
 | `DownloadProgress` | `events/v1` | `model_ref`, `bytes_done`, `bytes_total` (the payload of the ephemeral `download.progress`; also a `LiveEvent` payload) |
 | `DownloadFinished` | `events/v1` | `model_ref`, `revision`, `ok`, `model_hash`, `size_bytes`, `Diagnostic diagnostic` (the reason when `ok` is false, e.g. RRS-N3009; a note on a success, e.g. RRS-N3010, or unset) |
-| `GetSecretRequest`, `GetSecretResponse` | `node/v1` | request `purpose` (15.7), `job_id`; response `value`, `expires_unix_ms`, `Diagnostic`. The daemon answers only for a purpose the job's `JobSpec` allows (for `mysql:<connection_name>`, a host in its `network_hosts`). |
+| `GetSecretRequest`, `GetSecretResponse` | `node/v1` | request `purpose` (15.7), `job_id`; response `value`, `expires_unix_ms`, `Diagnostic`. The daemon answers only for a purpose the job allows, and the rule comes from the job's kind (`JobSpec.kind`), because `JobSpec` has no purposes field: `hf_download` only for a job of kind `download` (for `mysql:<connection_name>`, M5-E07, a `data_import` job with that host in its `network_hosts`). An unknown purpose, a purpose the job's kind doesn't allow, or a `job_id` the daemon doesn't know gets no `value` and the `Diagnostic` `RRS-S4007`. |
 
 ---
 
@@ -1170,7 +1170,7 @@ Columns: **Scope**; **Undo** (U = undoable); **Kind**. Every command is `preview
 | `settings.set` | set one key at user or project level; writes the layer's `settings.json` (11.1) | system.admin | | sync |
 | `token.create` / `token.list` / `token.revoke` | scoped API tokens. `token.create` records its principal as the new token's creator (`tokens.created_by`), and `token.revoke` also revokes every live token the revoked one made, directly or through tokens it made (8.2, R28) | system.admin | | sync |
 | `token.login_code.create` | a single-use login code (expires after 60 s) for the UI start URL's `#login=<code>` fragment; called by `rastai open` over `daemon.sock` and by `rastai tunnel` over SSH (as the generated verb `rastai token login-code create`). Owner only: its session runs as the owner, so any other principal, a token or plugin holding system.admin included, is refused with `RRS-C1005` (flows/platform.md 4.1). Result `TokenLoginCodeCreateResult{code, expires_unix_ms, http_port}` | system.admin | | sync |
-| `secret.set` / `secret.delete` / `secret.list` | keychain entries (names only on list) | secrets | | sync |
+| `secret.set` / `secret.delete` / `secret.list` | secrets in the OS keychain or `secrets.enc` (8.5); list gives each name and its store (`SecretSummary`), never a value | secrets | | sync |
 | `hf.login` | store and verify an HF token | secrets | | sync |
 | `hf.license.check` | is a gated model's license accepted | inference.manage | | sync |
 | `storage.usage` (M5) | disk use by category | read | | sync |
@@ -1395,7 +1395,8 @@ Types live in `rastai-formats/src/commands/`; this table lists the fields other 
 | `SystemDoctorArgs` / `SystemDoctorResult` | `node_id` / `node_id`, `backend`; the verdicts arrive as events and in `system.hardware` |
 | `SystemBundleArgs` / `SystemBundleResult` | `path` (a path the user picks; a file already there is refused with `RRS-C0002`; the bundle never includes `plugin-data/`) / `path`, `size_bytes` |
 | `SecretSetArgs` | `name` (the keychain account name), `value` (`secret`) |
-| `SecretSetResult`, `SecretDeleteArgs`, `SecretDeleteResult`, `SecretListResult` | `name` / `name` / `name`, `removed` / `names[]` (account names, never values) |
+| `SecretSetResult`, `SecretDeleteArgs`, `SecretDeleteResult`, `SecretListResult` | `name` / `name` / `name`, `removed` / `secrets[]` (each a `SecretSummary`, never a value) |
+| `SecretSummary` | one row of `secret.list`: `name` (the account name), `store` (`keychain` or `encrypted_file`, 8.5) |
 | `HfLoginArgs` / `HfLoginResult` | `token` (`secret`) / `username` |
 | `HfLicenseCheckArgs` / `HfLicenseCheckResult` | `repo_id` / `repo_id`, `accepted`, `license`, `license_url` (empty when the repository names none) |
 | `ModelListResult` | `models[]` (each a `ModelSummary`) |
@@ -1555,7 +1556,8 @@ Names are `<area>.<what_happened>` in past tense or noun form. Every event type 
 | `<config>/chat-templates/<model_hash12>.jinja` | the user's chat template override for one model |
 | `<config>/desktop-window.json` | the desktop shell's window geometry |
 | `<config>/auth/owner.token` | owner token, mode 0600; any other mode, including one group or others can write such as 0620, refuses the daemon start (`RRS-C1008`). Its text is the token: 32 random bytes written as 64 lowercase hex characters, with an optional trailing newline, and nothing else. A missing file is created on the first start and written atomically (11.1): the text goes to `owner.token.tmp` in the same folder, created with mode 0600 when it is opened (never readable by others, not even briefly), then synced and renamed over `owner.token`, so a crash can't leave a partial token; a leftover `owner.token.tmp` is removed on the next start. The `auth` folder needs to be writable only when the token is created. A file that doesn't hold a 64-lowercase-hex token refuses the start (`RRS-C1010`); the daemon never accepts it as a credential or rewrites it |
-| `<config>/auth/secrets.enc` | encrypted fallback secret store on headless Linux (8.5) |
+| `<config>/auth/secrets.enc` | the encrypted secret store used when the OS keychain isn't available (8.5): ChaCha20-Poly1305, mode 0600, written through `secrets.enc.tmp` like `owner.token`; any other mode is refused (`RRS-S4005`) |
+| `<config>/auth/secrets.key` | the key of `secrets.enc` (8.5): 32 random bytes as 64 lowercase hex characters, mode 0600, written through `secrets.key.tmp`; any other mode is refused (`RRS-S4005`) |
 | `<data>/rastai.db` | index database (WAL) |
 | `<data>/vault.db` | conversations and gateway logs |
 | `<data>/blobs/` | blob store (8.4) |
@@ -1739,7 +1741,17 @@ OS keychain (through `keyring`, `rastai-server/src/secrets.rs`), service `rastai
 | `archive.objects` (M11) | the S3-compatible access key and secret for the archive blob target (later) |
 | `mysql.<connection_name>` | the password of a MySQL dataset source (`MysqlConnection.password_secret`) |
 
-Headless Linux falls back to the kernel keyring, then an encrypted file `<config>/auth/secrets.enc` (section 14). Secrets never enter `.rrsproj`, logs, events, the journal or the archive. Nodes get short-lived values through `NodeHubService.GetSecret`, never archive credentials.
+Secrets never enter `.rrsproj`, logs, events, the journal or the archive. Nodes get short-lived values through `NodeHubService.GetSecret`, never archive credentials.
+
+**Two stores, read through** (owner decision of 2026-10-15 on issue #74; the kernel-keyring step of earlier drafts is dropped). The OS keychain comes first, then the encrypted file `<config>/auth/secrets.enc`, under the same account names:
+
+- **Lookups read through:** the keychain first, then `secrets.enc`, so a secret saved while the keychain was down (a daemon started over SSH, say) is still found later. A keychain that refuses the read (locked, access denied) is `RRS-S4002`, and the lookup doesn't fall through to the file, which may hold an older copy. A keychain service that doesn't answer falls through to the file; a name the file doesn't hold is then `RRS-S4004`, never "missing", because the keychain may hold it.
+- **Writes** go to the keychain when it is available. When it isn't, they go to `secrets.enc` and the daemon warns once with `RRS-S4001`. A keychain that refuses a write keeps `RRS-S3005` with the keychain's reason.
+- **`secret.delete`** removes the name from both stores. A keychain that refuses is `RRS-S4003`, and nothing is removed. A keychain service that doesn't answer leaves the keychain unchecked: the file's copy is removed, and when the file held none the delete is `RRS-S4004`, because the keychain may hold it. So a machine with no keychain service at all still deletes what its file holds.
+- **`secret.list`** returns one `SecretSummary` per name and store (`keychain` or `encrypted_file`, 6.5), never a value; a name both stores hold has a row for each, the keychain's first. With the keychain service not answering it lists the file's rows and warns with `RRS-S4001`.
+- Moving the file's secrets into the keychain once it is back is a later task; until then they stay in the file and are found there.
+
+**`secrets.enc`** is sealed with ring's ChaCha20-Poly1305 AEAD (`CHACHA20_POLY1305`), called directly from one wrapper file, `rastai-server/src/secrets_file.rs`; ChaCha20-Poly1305 is constant-time in software, so it is safe on a CPU without AES instructions, where AES-GCM is not. Its key is the 0600 file `<config>/auth/secrets.key`: 32 bytes from the operating system's random source, written as 64 lowercase hex characters, created with the first write to `secrets.enc`. The file holds a 12-byte nonce, fresh on every write, then the sealed JSON object `{"format_version": 1, "secrets": {<account>: <value>}}` and its 16-byte tag. Both files are written like `owner.token` (8.1): to `<name>.tmp` in the same folder, created 0600 when it is opened, synced, then renamed over the file. Either file with any mode other than 0600 is refused before it is read or written (`RRS-S4005`); one that can't be read, is damaged, or fails authentication on decrypt is `RRS-S4006`, and a missing key beside an existing `secrets.enc` is `RRS-S4006` too, never a new key over the old file. The daemon still starts; only the secrets in the file are unavailable. The key sits beside the data, so against other users the protection is the two files' mode; against the same user there is none (threat model assumption 1, R25).
 
 ### 8.6 Ids and hashes
 
@@ -2171,6 +2183,12 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-S3005` | error | Write failed for a reason other than a full disk (the operating system's reason is attached; a full disk is `RRS-S3002`) |
 | `RRS-S3006` | error | Storage, archive or secret command not available yet (L0 stub, ADR-0017) |
 | `RRS-S4001` | warning | OS keychain unavailable; fallback store in use |
+| `RRS-S4002` | error | The OS keychain refused to read a secret (locked, or access denied); the lookup doesn't fall through to `secrets.enc` (8.5) |
+| `RRS-S4003` | error | The OS keychain refused to remove a secret (locked, or access denied); nothing is removed (8.5) |
+| `RRS-S4004` | error | The OS keychain service isn't answering where the answer depends on it: a lookup or a delete of a name `secrets.enc` doesn't hold (8.5) |
+| `RRS-S4005` | error | `secrets.enc` or `secrets.key` has a mode other than 0600 (open to group or others); refused before it is read or written (fix: `chmod 600 <path>`) |
+| `RRS-S4006` | error | `secrets.enc` or `secrets.key` can't be read: an I/O error, a damaged file, or a decrypt that fails authentication (8.5) |
+| `RRS-S4007` | error | `NodeHubService.GetSecret` refused: an unknown purpose, a purpose the job's kind doesn't allow, or an unknown job (4.9) |
 | `RRS-S5001` | error | Archive database unreachable; retrying with backoff |
 | `RRS-S5002` | error | Archive schema needs a newer Rastai (`min_writer_version`); this daemon stops writing to it |
 | `RRS-S5003` | error | Archive connection without TLS refused (only loopback or a Unix socket may skip TLS) |
@@ -2227,7 +2245,8 @@ The seed for `catalog/errors/` (M1-13 wrote the JSON files from this list). Ever
 | `RRS-N3010` | info | Waiting for another program's download of this file |
 | `RRS-N3011` | error | Another program held this file's download lock for 10 minutes |
 | `RRS-N3012` | info | Transfer cancelled; partial file kept |
-| `RRS-N3013` | error | Redirect refused: no target, or more than 5 hops (not retried) |
+| `RRS-N3013` | error | Redirect refused: no target, more than 5 hops, or any redirect on a Hub API request (repository metadata, whoami) (not retried) |
+| `RRS-N3014` | error | The Hugging Face Hub is busy or unreachable on a sign-in or license check (429, 5xx, a network error); not the token (`RRS-N3007`) |
 | `RRS-N4001` | error | Update signature or hash invalid |
 | `RRS-N4002` | error | Update download failed |
 | `RRS-N4003` | warning | Update would make installed plugins incompatible |
@@ -2888,10 +2907,11 @@ Each has the default to use until the owner decides. Docs and code follow the de
 
 **Decided on 2026-10-13 and removed:** row 24 (a second window gets the session key: the opener hands it over by `postMessage` after the owner approves a locked prompt, and the key never goes into a URL; ADR-0039).
 
+**Decided on 2026-10-15 and removed:** row 7 (the encrypted secret file: ring's ChaCha20-Poly1305 AEAD from one wrapper file in `rastai-server`, its key a 0600 file `<config>/auth/secrets.key`; owner decision on issue #74, 8.5 and control-plane layout 8.3).
+
 | # | Question | Recommended default |
 |---|---|---|
 | 5 | **"Nodes always dial out" (§22) vs SSH**, where the daemon starts the SSH session. | Under SSH the daemon dials, and one SSH session carries both directions (`-L` to `NodeService`, `-R` to `NodeHubService`). With iroh (Phase 2) the node dials; the same two services run over the QUIC connection. |
-| 7 | **Encrypted-file fallback for secrets on headless Linux** needs an AEAD cipher. | Use the AEAD that rustls's crypto provider already ships (no new crate); key derived from a file in `<config>/auth/` (0600). Confirm in the storage ADR. |
 | 8 | **Schema URL domain** (`schemas.<domain>`) and the desktop app id. | `schemas.rastai.dev` once the domain is claimed (§34); app id `dev.rastai.studio` until then. Until Phase 2 the URLs aren't served; the files exist in `schemas/`. |
 | 9 | **Default daemon port.** | `47820`, falling back to the next free port in `47820–47829`; the chosen port is written to `<runtime>/daemon.port`. |
 | 10 | **ROCm environments per GPU architecture** (§22). | One `rocm` environment while there is one card; add `rocm-<gfx arch>` ids only if wheels differ per arch. Decide when the owner's discrete RDNA3+ card arrives, before M10's AMD parity gate. |
@@ -3059,6 +3079,7 @@ An export only the other files of its own package import (`@rastai/client`'s `ST
 | `packages/ui/src/tokens/light.theme.json`, `packages/ui/src/tokens/dark.theme.json`, `packages/ui/src/tokens/high_contrast.theme.json` | the built-in themes as `rastai.theme/1` files, each setting every color role (frontend layout 2.10; high contrast is DESIGN-03, base `dark`); `tokens/built-in-themes.js` imports them, and `crates/rastai-formats/tests/theme_tokens.rs` reads the same files through `read_document` |
 | `packages/ui/src/fonts/Geist[wght].woff2`, `packages/ui/src/fonts/Geist-Italic[wght].woff2`, `packages/ui/src/fonts/GeistMono[wght].woff2`, `packages/ui/src/fonts/OFL.txt`, `packages/ui/src/fonts/README.md` | the bundled Geist and Geist Mono faces (DESIGN-03, ui-design.md 4.5): variable woff2 files copied from github.com/vercel/geist-font release v1.7.2, the SIL OFL 1.1 text beside them, and the source release and file checksums; `styles/base.css` loads them with `@font-face` from this folder (local files only) |
 | `fixtures/ui/fragments.json` | the URL fragments the web app is opened with (frontend layout 2.6): `cases[]` of `fragment`, `search` (the real query string, never read for a code), `login_code` and `fragment_after_removal` (null when there is no code, or nothing to remove); read by `@rastai/client`'s `login.test.js`, and by `apps/web`'s `route.test.js`, which adds each case's route |
+| `<config>/auth/secrets.enc`, `<config>/auth/secrets.key`, `secrets.enc.tmp`, `secrets.key.tmp` | the encrypted secret store and its key (8.1, 8.5): ChaCha20-Poly1305 through ring in `rastai-server/src/secrets_file.rs`, both mode 0600 and written through their `.tmp` file like `owner.token`; a mode other than 0600 is refused (`RRS-S4005`) |
 | `fixtures/hf-server/` | a local fake of the HF endpoints the download client uses |
 | `fixtures/mcp/e2e/` | the three-surfaces golden MCP transcripts (M1-49): `three_surfaces.jsonl` (a token with `read` and `training`) and `chat_only_token.jsonl`, with the format and placeholders in its `README.md` |
 | `docs/architecture/contracts-changes/<task_id>.md` | the change entries of this file after v1.2 item 10, one file per task id (for example `M1-25.md`), each holding that task's entries in the order its PRs added them; a PR adds its own task's file and never edits another task's |

@@ -19,7 +19,7 @@ from rastai_formats.generated.command_node_list import NodeListArgs, node_list_a
 from rastai_formats.generated.command_node_status import NodeStatusArgs, node_status_args_from_json, node_status_args_to_json, NodeStatusResult, node_status_result_from_json, node_status_result_to_json
 from rastai_formats.generated.command_plugin_list import PluginListArgs, plugin_list_args_from_json, plugin_list_args_to_json, PluginListResult, plugin_list_result_from_json, plugin_list_result_to_json, PluginSummary, plugin_summary_from_json, plugin_summary_to_json
 from rastai_formats.generated.command_secret_delete import SecretDeleteArgs, secret_delete_args_from_json, secret_delete_args_to_json, SecretDeleteResult, secret_delete_result_from_json, secret_delete_result_to_json
-from rastai_formats.generated.command_secret_list import SecretListArgs, secret_list_args_from_json, secret_list_args_to_json, SecretListResult, secret_list_result_from_json, secret_list_result_to_json
+from rastai_formats.generated.command_secret_list import SecretListArgs, secret_list_args_from_json, secret_list_args_to_json, SecretListResult, secret_list_result_from_json, secret_list_result_to_json, SecretSummary, secret_summary_from_json, secret_summary_to_json
 from rastai_formats.generated.command_secret_set import SecretSetArgs, secret_set_args_from_json, secret_set_args_to_json, SecretSetResult, secret_set_result_from_json, secret_set_result_to_json
 from rastai_formats.generated.command_settings_get import SettingsGetArgs, settings_get_args_from_json, settings_get_args_to_json, SettingsGetResult, settings_get_result_from_json, settings_get_result_to_json, SettingKeySource, setting_key_source_from_json, setting_key_source_to_json
 from rastai_formats.generated.command_settings_set import SettingsSetArgs, settings_set_args_from_json, settings_set_args_to_json, SettingsSetResult, settings_set_result_from_json, settings_set_result_to_json
@@ -151,6 +151,9 @@ __all__ = [
     "SecretListResult",
     "secret_list_result_from_json",
     "secret_list_result_to_json",
+    "SecretSummary",
+    "secret_summary_from_json",
+    "secret_summary_to_json",
     "SecretSetArgs",
     "secret_set_args_from_json",
     "secret_set_args_to_json",

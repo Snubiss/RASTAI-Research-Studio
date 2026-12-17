@@ -215,6 +215,7 @@ const COMMAND_PART_TYPES: &[fn() -> TypeDescription] = &[
     node::describe_node_summary,
     plugin::describe_plugin_summary,
     settings::describe_setting_key_source,
+    secret::describe_secret_summary,
     token::describe_token_summary,
     train::describe_training_plan,
     train::describe_train_job_args,
