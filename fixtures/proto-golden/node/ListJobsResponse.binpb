@@ -1,8 +1,12 @@
 
-¼
+ 
 job_01JA2B3C4D5E6F7G8H9J0K1M2Qrun_01JA2B3C4D5E6F7G8H9J0K1M2S (Õø0Õø8ûº‘Í’4@‰Jã
-	RRS-J10020Job killed by the kernel's out-of-memory killer."5runs/run_01JA2B3C4D5E6F7G8H9J0K1M2S/stderr.log:2048:1*0Lower the micro-batch size, then resume the run.2train.resume:+{"run_id":"run_01JA2B3C4D5E6F7G8H9J0K1M2S"}
-ó
+	RRS-J10020Job killed by the kernel's out-of-memory killer."5runs/run_01JA2B3C4D5E6F7G8H9J0K1M2S/stderr.log:2048:1*0Lower the micro-batch size, then resume the run.2train.resume:+{"run_id":"run_01JA2B3C4D5E6F7G8H9J0K1M2S"}Rá
+Qwen/Qwen3-0.6B(c1899de289a04d12100db370d81485cdf75e47ca"Gblake3:1ddbbf9e7ade48fcdbfca73f5f0297600240a53ea6128ccbe0cd9c0bdaf3dac8(À“Ý»2Ò
+	RRS-N3010<Waiting for another program's download of model.safetensors."#/model_ref*GNothing to fix: the download continues when the other program finishes.2model.download:{"model_ref":"Qwen/Qwen3-0.6B"}
+×
 job_01JA2B3C4D5E6F7G8H9J0K1M2Vrun_01JA2B3C4D5E6F7G8H9J0K1M2W (ºŽ0ºŽ8×Ý‘Í’4@J›
 	RRS-S3002Disk full during a write.".runs/run_01JA2B3C4D5E6F7G8H9J0K1M2W/events.log*1Free some disk space, then import the data again.2
-storage.gc:{}
+storage.gc:{}Rá
+Qwen/Qwen3-0.6B(c1899de289a04d12100db370d81485cdf75e47ca"Gblake3:1ddbbf9e7ade48fcdbfca73f5f0297600240a53ea6128ccbe0cd9c0bdaf3dac8(À“Ý»2Ò
+	RRS-N3010<Waiting for another program's download of model.safetensors."#/model_ref*GNothing to fix: the download continues when the other program finishes.2model.download:{"model_ref":"Qwen/Qwen3-0.6B"}

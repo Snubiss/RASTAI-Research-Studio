@@ -9,6 +9,7 @@ package rastai.node.v1;
 import "rastai/common/v1/diagnostic.proto";
 import "rastai/common/v1/resources.proto";
 import "rastai/common/v1/states.proto";
+import "rastai/events/v1/payloads.proto";
 
 // The job kinds of contracts 9.1, in that order. The first eleven run as Python worker jobs, the next three are
 // native to the node, and DAEMON_TASK runs inside the daemon and never reaches a node (platform flow).
@@ -92,6 +93,10 @@ message JobInfo {
   optional int32 exit_code = 8;
   // Why the job failed or was refused; unset otherwise.
   rastai.common.v1.Diagnostic last_error = 9;
+  // A download job's outcome once it has ended (contracts 4.4, "The node-native download job"): the download.finished
+  // payload, carried in every heartbeat like the job's state, from which the daemon writes download.finished. Unset
+  // for every other kind, and for a download job that ended before it began.
+  rastai.events.v1.DownloadFinished download_finished = 10;
 }
 
 message SignalJobRequest {
