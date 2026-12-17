@@ -67,7 +67,7 @@ pub enum ServerError {
     KeychainDeleteRefused { name: String, reason: &'static str },
     /// The keychain isn't answering, and `secrets.enc` doesn't hold `name`, which a caller needs: the keychain may
     /// hold it, or it was never saved.
-    KeychainNotAnswering { name: String, reason: &'static str },
+    KeychainNotAnswering { name: String },
     /// The keychain refused a write (`RRS-S3005`, contracts 8.5).
     KeychainWriteRefused { reason: &'static str },
     /// `secrets.enc` or `secrets.key` has a mode other than 0600; refused before it is read or written. `mode` is
@@ -140,11 +140,11 @@ pub fn server_error_diagnostic(error: &ServerError) -> Diagnostic {
 /// The secret stores' errors (contracts 8.5), each naming the secret or the file it is about.
 fn secret_error_diagnostic(error: &ServerError) -> Diagnostic {
     match error {
-        ServerError::KeychainReadRefused { name, reason }
-        | ServerError::KeychainDeleteRefused { name, reason }
-        | ServerError::KeychainNotAnswering { name, reason } => {
+        ServerError::KeychainReadRefused { name, reason } | ServerError::KeychainDeleteRefused { name, reason } => {
             diagnostic(error.code(), &[("name", name), ("reason", reason)])
         }
+        // Contracts 8.5: RRS-S4004 has no `{reason}`; its one cause is the keychain not answering.
+        ServerError::KeychainNotAnswering { name } => diagnostic(error.code(), &[("name", name)]),
         ServerError::KeychainWriteRefused { reason } => diagnostic(error.code(), &[("reason", reason)]),
         ServerError::SecretFileTooOpen { path, .. } => diagnostic(error.code(), &[("path", &path_text(path))]),
         ServerError::SecretFileUnusable { path, reason } => {
@@ -248,13 +248,7 @@ mod tests {
                 },
                 "RRS-S4003",
             ),
-            (
-                ServerError::KeychainNotAnswering {
-                    name: name.clone(),
-                    reason,
-                },
-                "RRS-S4004",
-            ),
+            (ServerError::KeychainNotAnswering { name: name.clone() }, "RRS-S4004"),
             (ServerError::KeychainWriteRefused { reason }, "RRS-S3005"),
             (
                 ServerError::SecretFileTooOpen {

@@ -442,6 +442,12 @@ async fn a_silent_keychain_fails_only_a_caller_that_needs_the_value() {
     install_fake_keychain(&running, FakeMode::NotAnswering);
     let read = get_secret(&running.server.secrets, &paths, "hf_token").unwrap_err();
     assert_eq!(read.code(), "RRS-S4004");
+    let shown = rastai_server::error::server_error_diagnostic(&read);
+    assert!(
+        shown.message.contains("hf_token") && !shown.message.contains("not_answering"),
+        "{}",
+        shown.message
+    );
     let optional = get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
     assert_eq!((optional.value, optional.warning), (None, None));
     let open = run(&running, "hf.license.check", json!({"repo_id": OPEN_REPO})).await;
@@ -462,8 +468,9 @@ async fn a_silent_keychain_fails_only_a_caller_that_needs_the_value() {
     assert_eq!(ok_result(&nothing)["removed"], json!(false));
     assert_eq!(warning_codes(&nothing), ["RRS-S4008"]);
     let message = &nothing.diagnostics[0].message;
+    // Contracts 8.5 (round 3): RRS-S4008 names the command and has no `{reason}`.
     assert!(
-        message.contains("secret.delete") && message.contains("(not_answering)"),
+        message.contains("secret.delete") && !message.contains("not_answering"),
         "{message}"
     );
     assert!(set(&running, "hf_token", SECRET_VALUE).await.ok);
@@ -603,9 +610,9 @@ async fn a_write_never_lands_while_the_file_is_refused() {
     remove_test_folder(&paths);
 }
 
-// Round-3 decision of 2026-12-17: a missing secrets.enc is an empty store. A refused (S4005) or damaged (S4006) file
-// fails a caller that needs the value with its code; an optional caller (a public model's license check, GetSecret
-// for a download) goes on without the secret and carries the code.
+// Contracts 8.5 and 4.9 (round 3 of 2026-12-17): a missing secrets.enc is an empty store. A refused (S4005) or damaged
+// (S4006) file fails a needed caller with its code (`get_secret`, `hf.license.check` even for a public model); an
+// optional caller (GetSecret for a download) goes on without the secret and carries the code.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_file_stops_a_caller_that_needs_the_secret_and_not_an_optional_one() {
     let paths = test_paths("sec-bad-file-optional");
@@ -629,8 +636,7 @@ async fn a_bad_file_stops_a_caller_that_needs_the_secret_and_not_an_optional_one
         assert_eq!(optional.value, None);
         assert_eq!(optional.warning.unwrap().code, code);
         let open = run(&running, "hf.license.check", json!({"repo_id": OPEN_REPO})).await;
-        assert_eq!(ok_result(&open)["accepted"], json!(true));
-        assert_eq!(warning_codes(&open), [code]);
+        assert_eq!(response_codes(&open), [code]);
         let gated = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
         assert_eq!(response_codes(&gated), [code]);
         let answer = answer_get_secret(&running.server, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));

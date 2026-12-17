@@ -186,20 +186,21 @@ pub(crate) async fn hf_license_check(
     arguments: HfLicenseCheckArgs,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
-    // Optional: a public model needs no token, so a refused or damaged file is carried as a warning, not a failure.
+    // Contracts 8.5: the license check is a needed caller, so a refused or damaged file fails it with that code. A
+    // keychain that isn't answering is still no token here: a public model needs none, and a gated one then gets
+    // RRS-S4004 from `missing_token_failure`.
     let found = get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT)
         .map_err(|error| server_failure(&error))?;
+    if let Some(file_failure) = found.warning {
+        return Err(vec![file_failure]);
+    }
     let token = found.value;
     let (endpoint, reports) = hub_endpoint(server, &context.journal_id);
     let repo_id = arguments.repo_id;
     let check = async move { check_license_with_hub(&endpoint, token.as_deref(), &repo_id).await };
     let (answer, ()) = tokio::join!(check, forward_egress_reports(server, reports));
     match answer {
-        Ok(result) => {
-            let mut output = sync_result(result_json(&result));
-            output.warnings.extend(found.warning);
-            Ok(output)
-        }
+        Ok(result) => Ok(sync_result(result_json(&result))),
         Err(LicenseFailure::NoToken) => Err(missing_token_failure(server)),
         Err(LicenseFailure::Refused(failure)) => Err(failure),
     }
