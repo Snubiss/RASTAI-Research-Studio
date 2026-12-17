@@ -305,7 +305,8 @@ def compile_model(spec: ModelSpec, device: str, dtype: torch.dtype) -> CompiledM
     # (RRS-E2006: set them on the body's nodes); a tied unembedding without exactly one embedding of its shape
     # (RRS-E2006); a node path, <path>.<parameter> or observation point name two nodes share (RRS-E2005)
 def load_model(model_folder: Path, device: str, dtype: torch.dtype, spec: ModelSpec | None = None) -> CompiledModel: ...
-    # spec None: the family of the folder's config.json builds it and maps the HF tensor names (M2-06): no family claims
+    # spec None: the family of the folder's config.json builds it and maps the HF tensor names (M2-06), naming the model
+    # in messages by the folder's name (escaped, cut, never the full path): no family claims
     # its model_type RRS-M1001, a config that can't be read (over 4 MiB, not a JSON object, a repeated key, NaN, a
     # field missing, of the wrong kind or out of range) RRS-M1004, a variant the family refuses RRS-M1005. Compiles on
     # the meta device, bind_weights assigns each tensor once on `device`, then prepare(device); returns the model in
@@ -319,7 +320,8 @@ def bind_weights(model: CompiledModel, weight_files: list[SafetensorsFile], fami
     # assign=True); with a family each tensor is renamed (parameter_name) and converted (convert_tensor), its shape
     # checked after conversion. Only floating point converts to floating point (RRS-M2004, checked on what a family's
     # convert_tensor returns). A file name the family maps to None is a tensor the spec doesn't use (RRS-M2003). The
-    # spec's weights[] prefixes and name mappings are not applied yet (M2-06 left them: no caller writes them)
+    # spec's weights[] family, prefixes and name mappings are not applied yet; deferred (#334; no caller
+    # writes them yet)
 def smoke_forward(model: CompiledModel, spec: ModelSpec) -> SmokeResult: ...
     # shapes against the inferred shapes (RRS-M0002), finite outputs (RRS-M3001)
 
@@ -394,7 +396,7 @@ class Family:
     """Maps one HF architecture to ModelSpec blocks and weight names. One file per family."""
     name: str = ""
     model_types: tuple[str, ...] = ()
-    def build_spec(self, config: dict) -> ModelSpec: ...
+    def build_spec(self, config: dict, model_name: str = UNNAMED_MODEL) -> ModelSpec: ...  # model_name for RRS-M1005
     def parameter_name(self, hf_name: str) -> str | None: ...             # HF tensor name → graph parameter path; None
                                                                           # for a name it doesn't know (never a drop)
     def convert_tensor(self, hf_name: str, tensor: Tensor) -> Tensor: ... # transposes, MXFP4 / FP8 dequantization
@@ -530,7 +532,7 @@ flowchart TD
 
 | Spike file | New home | Changes on the way |
 |---|---|---|
-| `gemma3.py` config, `load_config`, `check_supported`, name maps | `families/gemma3.py`; `loading.py` `read_model_config` reads config.json | Builds a ModelSpec instead of a hand-written module tree (M2-06): each layer is a block instance `blocks.<i>` of a `sliding_layer` or `full_layer` body, so any sliding/full pattern is expressed. Gemma specifics become node attributes: RMSNorm `scale_offset`, the query and key norms' `qk_norm_scale_offset`, the embedding `scale` (hidden_size ** 0.5, cast to the weight dtype), attention `score_scale` (query_pre_attn_scalar ** -0.5), `gelu_tanh`, each kind's RoPE base and the full layers' linear scaling, the final softcap. config.json is untrusted: every field is read strictly (`families/family.py`, RRS-M1004), unsupported variants are RRS-M1005, and a seeded mutation test covers it. |
+| `gemma3.py` config, `load_config`, `check_supported`, name maps | `families/gemma3.py`; `loading.py` `read_model_config` reads config.json | Builds a ModelSpec instead of a hand-written module tree (M2-06): each layer is a block instance `blocks.<i>` of a `sliding_layer` or `full_layer` body, so any sliding/full pattern is expressed. Gemma specifics become node attributes: RMSNorm `scale_offset`, the query and key norms' `qk_norm_scale_offset`, the embedding `scale` (hidden_size ** 0.5, cast to the weight dtype), attention `score_scale` (query_pre_attn_scalar ** -0.5), `gelu_tanh`, each kind's RoPE base and the full layers' linear scaling, the final softcap. config.json is untrusted: every field is read strictly (`families/family.py`, RRS-M1004), unsupported variants are RRS-M1005 (naming the model by its folder's name), and a seeded mutation test covers it, running one token through every small spec it builds. The spec's `weights[]` `family`, `prefix` and `name_mapping` are not written or applied yet: the family maps the names in code, deferred (#334). |
 | `gemma3.py` `RMSNorm`, `FeedForward`, RoPE helpers, `Attention`, `DecoderBlock` | `blocks/norms.py`, `feed_forward.py`, `rope.py`, `attention.py`; the block becomes a family block graph | Keep the precision details that made fp32 bit-identical: float32 norms with multiply-before-cast, inverse frequencies on the CPU, float32 angles, float32 softmax cast back. Observer callable returning nothing becomes `PointHook.at_point` returning a tensor (needed for interventions). |
 | `gemma3.py` `KeyValueCache` | `caches/kv_cache.py` | Unchanged API; `ring_cache.py` and `latent_cache.py` added. |
 | `gemma3.py` `load_model` | `loading.py` + `compiler/weights.py` | Same meta-device build and strict `load_state_dict(assign=True)`; sharded indexes; per-family tensor conversion. |

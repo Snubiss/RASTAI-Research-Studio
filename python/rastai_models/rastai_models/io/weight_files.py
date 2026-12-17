@@ -30,6 +30,7 @@ import torch
 from rastai_plugin.catalog.generated import RRS_M2001, RRS_M2005, RRS_M2006, RRS_M2007
 
 from rastai_models.errors import ModelError
+from rastai_models.families.family import shown_text
 from rastai_models.io.safetensors_reader import SafetensorsFile
 from rastai_models.io.safetensors_writer import PARTIAL_SUFFIX, sync_folder, write_safetensors
 
@@ -165,7 +166,7 @@ def refuse_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"the key {key!r} is given twice")
+            raise ValueError(f"the key {shown_text(key)} is given twice")
         result[key] = value
     return result
 

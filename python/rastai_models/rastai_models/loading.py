@@ -47,8 +47,9 @@ def load_model(
     family = None
     if spec is None:
         config = read_model_config(Path(model_folder))
-        family = family_for(config, model_folder)
-        spec = family.build_spec(config)
+        model_name = model_display_name(model_folder)
+        family = family_for(config, model_name)
+        spec = family.build_spec(config, model_name)
     weight_files = open_weight_files(model_folder)
     try:
         model = compile_model(spec, META_DEVICE, dtype)
@@ -59,12 +60,18 @@ def load_model(
     return model.eval()
 
 
-def family_for(config: dict, model_folder: str | Path) -> Family:
+def model_display_name(model_folder: str | Path) -> str:
+    """How an RRS-M1001 or RRS-M1005 message names the model: the folder's own name, escaped and cut, never its full
+    path, as the catalog's {model_name} asks."""
+    return shown_text(Path(model_folder).name)
+
+
+def family_for(config: dict, model_name: str) -> Family:
     family = find_family(config)
     if family is None:
         model_type = config.get(MODEL_TYPE_KEY)
         shown_type = f"model_type {shown_text(model_type)}" if isinstance(model_type, str) else "no model_type"
-        message = f"{model_folder} ({shown_type}) has no in-house family; the compat runtime can run it."
+        message = f"{model_name} ({shown_type}) has no in-house family; the compat runtime can run it."
         raise ModelError(RRS_M1001, message)
     return family
 
@@ -84,8 +91,11 @@ def read_model_config(model_folder: Path) -> dict:
         config = json.loads(
             config_bytes.decode("utf-8"), object_pairs_hook=refuse_repeated_keys, parse_constant=refuse_constant
         )
-    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise config_unreadable(f"it isn't JSON ({error})") from None
+    except ValueError as error:
+        # The hooks' own refusals: a key given twice, or NaN or Infinity. The JSON is well formed; the reason says what.
+        raise config_unreadable(str(error)) from None
     if not isinstance(config, dict):
         raise config_unreadable("it isn't a JSON object")
     return config

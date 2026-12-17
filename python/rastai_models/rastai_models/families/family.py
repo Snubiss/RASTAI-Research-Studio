@@ -29,6 +29,13 @@ MAX_CONFIG_INTEGER = 2**31 - 1
 # A string from the config shown in a message is cut to this many characters: the file is untrusted, and a message
 # must stay readable.
 MAX_SHOWN_CHARACTERS = 64
+# The range of a number a config field may hold. The upper end matches the integers'; the lower end keeps a tiny or
+# subnormal value from reaching a reciprocal or a power and coming back infinite. Every real field (epsilons near
+# 1e-6, RoPE bases near 1e6, scalars near 256) is well inside it.
+MIN_CONFIG_NUMBER = 1e-12
+MAX_CONFIG_NUMBER = float(MAX_CONFIG_INTEGER)
+# How an RRS-M1005 message names the model when the caller gives no name (load_model gives the folder's).
+UNNAMED_MODEL = "This model"
 
 
 class Family:
@@ -41,9 +48,9 @@ class Family:
     name: str = ""
     model_types: tuple[str, ...] = ()
 
-    def build_spec(self, config: dict) -> ModelSpec:
+    def build_spec(self, config: dict, model_name: str = UNNAMED_MODEL) -> ModelSpec:
         """The validated ModelSpec of the model `config` describes. RRS-M1004 for a field it can't read, RRS-M1005 for
-        a variant the family doesn't support."""
+        a variant the family doesn't support, naming the model `model_name`."""
         raise NotImplementedError(f"{type(self).__name__} doesn't build a spec")
 
     def parameter_name(self, hf_name: str) -> str | None:
@@ -77,13 +84,13 @@ def read_integer(config: dict, key: str, minimum: int = 1) -> int:
 
 
 def read_positive_number(config: dict, key: str) -> float:
-    """A finite number above 0, written with or without a point."""
+    """A number from MIN_CONFIG_NUMBER to MAX_CONFIG_NUMBER, written with or without a point."""
     value = read_present(config, key)
     return positive_number(key, value)
 
 
 def read_optional_positive_number(config: dict, key: str) -> float | None:
-    """A finite number above 0, or None when the key is missing or null."""
+    """A number from MIN_CONFIG_NUMBER to MAX_CONFIG_NUMBER, or None when the key is missing or null."""
     value = config.get(key)
     if value is None:
         return None
@@ -133,6 +140,8 @@ def positive_number(key: str, value: object) -> float:
     number = float(value)
     if not math.isfinite(number) or number <= 0:
         raise config_unreadable(f"{key} is {value}, not a number above 0")
+    if number < MIN_CONFIG_NUMBER or number > MAX_CONFIG_NUMBER:
+        raise config_unreadable(f"{key} is {value}, outside {MIN_CONFIG_NUMBER} to {MAX_CONFIG_NUMBER}")
     return number
 
 

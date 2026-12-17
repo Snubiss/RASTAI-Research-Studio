@@ -32,6 +32,7 @@ import rastai_formats
 from rastai_models.errors import ModelError
 from rastai_models.families.family import (
     MODEL_TYPE_KEY,
+    UNNAMED_MODEL,
     Family,
     config_unreadable,
     kind_name,
@@ -72,6 +73,13 @@ CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
 SPEC_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
 DEFAULT_SPEC_DTYPE = "bf16"
 SPEC_BATCH_SIZE = 1
+# The range of the attention op's score_scale (contracts 5.3, check_attention); query_pre_attn_scalar ** -0.5 must
+# land in it, or the scores overflow and the logits are NaN.
+MIN_SCORE_SCALE = 1e-6
+MAX_SCORE_SCALE = 1e6
+# transformers 5 writes RoPE settings per layer type under this key in place of rope_theta, rope_local_base_freq and
+# rope_scaling. Its exact layout can't be checked from here, so it is refused as a variant rather than guessed at.
+ROPE_PARAMETERS_KEY = "rope_parameters"
 
 # The ModelSpec document (contracts 5.2).
 MODEL_SCHEMA_URL = "https://schemas.rastai.dev/rastai.model/1.json"
@@ -150,8 +158,8 @@ class Gemma3Family(Family):
     name = FAMILY_NAME
     model_types = (TEXT_MODEL_TYPE, MULTIMODAL_MODEL_TYPE)
 
-    def build_spec(self, config: dict) -> ModelSpec:
-        return validated_spec(spec_document(read_gemma3_config(config)))
+    def build_spec(self, config: dict, model_name: str = UNNAMED_MODEL) -> ModelSpec:
+        return validated_spec(spec_document(read_gemma3_config(config, model_name)))
 
     def parameter_name(self, hf_name: str) -> str | None:
         return gemma3_parameter_name(hf_name)
@@ -160,9 +168,10 @@ class Gemma3Family(Family):
 # ---- the config ----
 
 
-def read_gemma3_config(config: dict) -> Gemma3Config:
-    """Every field the spec needs, read strictly (RRS-M1004), after the variant checks (RRS-M1005)."""
-    check_supported(config)
+def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3Config:
+    """Every field the spec needs, read strictly (RRS-M1004), after the variant checks (RRS-M1005), which name the
+    model `model_name`."""
+    check_supported(config, model_name)
     layer_count = read_integer(config, "num_hidden_layers")
     if layer_count > MAX_LAYER_COUNT:
         raise config_unreadable(f"num_hidden_layers is {layer_count}, more than the {MAX_LAYER_COUNT} layers allowed")
@@ -172,6 +181,10 @@ def read_gemma3_config(config: dict) -> Gemma3Config:
         raise config_unreadable(
             f"num_key_value_heads ({kv_head_count}) doesn't divide num_attention_heads ({head_count})"
         )
+    head_dim = read_integer(config, "head_dim")
+    # RoPE turns pairs of values, so an odd head size can't be rotated (contracts 5.3 refuses it in the spec too).
+    if head_dim % 2 != 0:
+        raise config_unreadable(f"head_dim is {head_dim}, not an even number: RoPE rotates pairs of values")
     return Gemma3Config(
         vocab_size=read_integer(config, "vocab_size"),
         hidden_size=read_integer(config, "hidden_size"),
@@ -179,14 +192,13 @@ def read_gemma3_config(config: dict) -> Gemma3Config:
         layer_count=layer_count,
         head_count=head_count,
         kv_head_count=kv_head_count,
-        head_dim=read_integer(config, "head_dim"),
-        layer_kinds=read_layer_kinds(config, layer_count),
+        head_dim=head_dim,
+        layer_kinds=read_layer_kinds(config, layer_count, model_name),
         sliding_window=read_integer(config, "sliding_window"),
         full_rope_base=read_positive_number(config, "rope_theta"),
         sliding_rope_base=read_positive_number(config, "rope_local_base_freq"),
-        full_rope_linear_factor=read_linear_rope_factor(config),
-        # The reference's own expression, so the scale is the same double before it reaches the kernel.
-        score_scale=read_positive_number(config, "query_pre_attn_scalar") ** -0.5,
+        full_rope_linear_factor=read_linear_rope_factor(config, model_name),
+        score_scale=read_score_scale(config),
         norm_epsilon=read_positive_number(config, "rms_norm_eps"),
         final_softcap=read_optional_positive_number(config, "final_logit_softcapping"),
         max_positions=read_integer(config, "max_position_embeddings"),
@@ -194,42 +206,63 @@ def read_gemma3_config(config: dict) -> Gemma3Config:
     )
 
 
-def check_supported(config: dict) -> None:
+def read_score_scale(config: dict) -> float:
+    """query_pre_attn_scalar ** -0.5, the reference's own expression, so the scale is the same double before it
+    reaches the kernel; refused (RRS-M1004) outside the range the spec allows."""
+    scale = read_positive_number(config, "query_pre_attn_scalar") ** -0.5
+    if not MIN_SCORE_SCALE <= scale <= MAX_SCORE_SCALE:
+        raise config_unreadable(
+            f"query_pre_attn_scalar gives the score scale {scale}, outside {MIN_SCORE_SCALE} to {MAX_SCORE_SCALE}"
+        )
+    return scale
+
+
+def check_supported(config: dict, model_name: str) -> None:
     """Refuses the variants this family can't build (RRS-M1005): the spike's check_supported, plus the multimodal
-    config, untied embeddings, another norm epsilon and bidirectional attention (EmbeddingGemma)."""
+    config, untied embeddings, another norm epsilon, bidirectional attention (EmbeddingGemma) and the transformers 5
+    rope_parameters layout."""
     model_type = config.get(MODEL_TYPE_KEY)
     if model_type == MULTIMODAL_MODEL_TYPE:
-        raise unsupported("an image encoder (model_type gemma3); only the text model, gemma3_text, is built")
+        raise unsupported(
+            "an image encoder (model_type gemma3); only the text model, gemma3_text, is built", model_name
+        )
+    # A config with rope_parameters and no rope_theta is valid, just newer: "no rope_theta" would call it damaged.
+    if config.get("rope_theta") is None and ROPE_PARAMETERS_KEY in config:
+        raise unsupported(
+            f"its RoPE settings in the newer {ROPE_PARAMETERS_KEY} layout (transformers 5), which isn't supported yet",
+            model_name,
+        )
     activation = read_string(config, "hidden_activation")
     if activation != SUPPORTED_ACTIVATION:
-        raise unsupported(f"the activation {shown_text(activation)}")
+        raise unsupported(f"the activation {shown_text(activation)}", model_name)
     if read_optional_positive_number(config, "attn_logit_softcapping") is not None:
-        raise unsupported("attention logit softcapping")
+        raise unsupported("attention logit softcapping", model_name)
     if read_optional_bool(config, "attention_bias", False):
-        raise unsupported("attention biases")
+        raise unsupported("attention biases", model_name)
     if not read_optional_bool(config, "tie_word_embeddings", True):
-        raise unsupported("an output layer not tied to the embedding")
+        raise unsupported("an output layer not tied to the embedding", model_name)
     if read_optional_bool(config, "use_bidirectional_attention", False):
-        raise unsupported("bidirectional attention")
+        raise unsupported("bidirectional attention", model_name)
     epsilon = read_positive_number(config, "rms_norm_eps")
     if epsilon != SUPPORTED_NORM_EPSILON:
-        raise unsupported(f"the norm epsilon {epsilon}, not {SUPPORTED_NORM_EPSILON}")
+        raise unsupported(f"the norm epsilon {epsilon}, not {SUPPORTED_NORM_EPSILON}", model_name)
 
 
-def unsupported(feature: str) -> ModelError:
-    # The model is named by the folder the caller loads, not by the config's own _name_or_path, which is untrusted.
+def unsupported(feature: str, model_name: str) -> ModelError:
+    """RRS-M1005. `model_name` is the caller's (load_model gives the folder's name), never the config's own
+    _name_or_path, which is untrusted."""
     message = (
-        f"This model is a {FAMILY_NAME} model with {feature}, which Rastai's {FAMILY_NAME} family doesn't support."
+        f"{model_name} is a {FAMILY_NAME} model with {feature}, which Rastai's {FAMILY_NAME} family doesn't support."
     )
     return ModelError(RRS_M1005, message)
 
 
-def read_layer_kinds(config: dict, layer_count: int) -> tuple[str, ...]:
+def read_layer_kinds(config: dict, layer_count: int, model_name: str) -> tuple[str, ...]:
     """Each layer's kind. Newer configs list them in layer_types; older ones give sliding_window_pattern, where every
     pattern-th layer is full (spike gemma3.read_layer_kinds; transformers' Gemma3TextConfig does the same)."""
     layer_types = config.get("layer_types")
     if layer_types is not None:
-        return listed_layer_kinds(layer_types, layer_count)
+        return listed_layer_kinds(layer_types, layer_count, model_name)
     pattern = read_integer(config, "sliding_window_pattern")
     kinds = []
     for layer_index in range(layer_count):
@@ -238,7 +271,7 @@ def read_layer_kinds(config: dict, layer_count: int) -> tuple[str, ...]:
     return tuple(kinds)
 
 
-def listed_layer_kinds(layer_types: object, layer_count: int) -> tuple[str, ...]:
+def listed_layer_kinds(layer_types: object, layer_count: int, model_name: str) -> tuple[str, ...]:
     if not isinstance(layer_types, list):
         raise config_unreadable(f"layer_types is {kind_name(layer_types)}, not a list")
     if len(layer_types) != layer_count:
@@ -247,11 +280,11 @@ def listed_layer_kinds(layer_types: object, layer_count: int) -> tuple[str, ...]
         if not isinstance(layer_type, str):
             raise config_unreadable(f"layer_types holds {kind_name(layer_type)}, not a string")
         if layer_type not in (SLIDING_ATTENTION, FULL_ATTENTION):
-            raise unsupported(f"the layer type {shown_text(layer_type)}")
+            raise unsupported(f"the layer type {shown_text(layer_type)}", model_name)
     return tuple(layer_types)
 
 
-def read_linear_rope_factor(config: dict) -> float | None:
+def read_linear_rope_factor(config: dict, model_name: str) -> float | None:
     """The full layers' linear RoPE factor, or None without rope_scaling. Only linear scaling is Gemma 3's."""
     rope_scaling = read_optional_object(config, "rope_scaling")
     if rope_scaling is None:
@@ -259,7 +292,7 @@ def read_linear_rope_factor(config: dict) -> float | None:
     rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
     if rope_type != LINEAR_ROPE_SCALING:
         shown_type = shown_text(rope_type) if isinstance(rope_type, str) else kind_name(rope_type)
-        raise unsupported(f"the RoPE scaling {shown_type}")
+        raise unsupported(f"the RoPE scaling {shown_type}", model_name)
     return read_positive_number(rope_scaling, "factor")
 
 

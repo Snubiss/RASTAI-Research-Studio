@@ -88,6 +88,11 @@ CONFIG_MUTATIONS = 400
 MUTATION_SEED_PREFIX = "rastai_models.gemma3_config_mutations"
 MAX_EDITS_PER_MUTATION = 3
 MAX_SECONDS_PER_BUILD = 5.0
+# A built spec with at most this many parameters also runs one token on the CPU; a bigger one (a mutated size far
+# past the tiny model's) only compiles on meta, so the test stays quick. The tiny model has 102,688.
+MAX_RUN_PARAMETERS = 2_000_000
+# A repeated key's message stays readable however long the key is.
+MAX_MESSAGE_CHARACTERS = 300
 INTERESTING_BYTES = (b"{", b"}", b"[", b"]", b'"', b",", b":", b"null", b"-", b"0", b"1e999", b"\xff", b"NaN")
 INTERESTING_VALUES = (None, True, False, 0, -1, 1, 2, 1.5, 2**31, 10**400, "", "linear", [], {}, [1], {"factor": 0})
 
@@ -648,6 +653,10 @@ def test_a_tensor_the_family_doesnt_know_is_refused_by_name(tmp_path, fixtures_f
         ({"rope_theta": -1.0}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": 10**400}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": "24"}, CONFIG_UNREADABLE_CODE),
+        ({"query_pre_attn_scalar": 5e-324}, CONFIG_UNREADABLE_CODE),
+        ({"query_pre_attn_scalar": 1e300}, CONFIG_UNREADABLE_CODE),
+        ({"rms_norm_eps": 5e-324}, CONFIG_UNREADABLE_CODE),
+        ({"head_dim": 15}, CONFIG_UNREADABLE_CODE),
         ({"final_logit_softcapping": 0}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": "linear"}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": "linear"}}, CONFIG_UNREADABLE_CODE),
@@ -672,6 +681,37 @@ def test_a_config_the_family_cant_build_gives_its_code(fixtures_folder, changes,
     with pytest.raises(ModelError) as raised:
         Gemma3Family().build_spec(changed_config(fixtures_folder, **changes))
     assert raised.value.code == code
+
+
+def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fixtures_folder) -> None:
+    config = tiny_config(fixtures_folder)
+    for key in ("rope_theta", "rope_local_base_freq", "rope_scaling"):
+        del config[key]
+    config["rope_parameters"] = {
+        "full_attention": {"rope_type": "linear", "rope_theta": 1_000_000.0, "factor": 8.0},
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+    }
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(config)
+    assert raised.value.code == UNSUPPORTED_CODE
+    assert "rope_parameters" in raised.value.message
+    assert "isn't supported yet" in raised.value.message
+
+
+def test_a_score_scale_at_the_edge_of_its_range_builds(fixtures_folder) -> None:
+    # query_pre_attn_scalar 1e-12 gives exactly the largest score_scale the spec allows, 1e6.
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, query_pre_attn_scalar=1e-12))
+    assert node_attributes(spec, "full_layer", "attention")["score_scale"] == 1e6
+
+
+def test_load_model_names_the_folder_in_an_unsupported_variant(tmp_path, fixtures_folder) -> None:
+    folder = tmp_path / "my-gemma"
+    write_model_folder(folder, changed_config(fixtures_folder, attention_bias=True), {}, ONE_SHARD_BYTES)
+    with pytest.raises(ModelError) as raised:
+        load_model(folder, "cpu", torch.float32)
+    assert raised.value.code == UNSUPPORTED_CODE
+    assert raised.value.message.startswith("'my-gemma' is a gemma3 model with attention biases")
+    assert str(tmp_path) not in raised.value.message
 
 
 def test_a_missing_field_is_named(fixtures_folder) -> None:
@@ -710,6 +750,18 @@ def test_a_config_file_that_isnt_a_json_object_is_refused(tmp_path, config_bytes
     with pytest.raises(ModelError) as raised:
         read_model_config(tmp_path)
     assert raised.value.code == CONFIG_UNREADABLE_CODE
+
+
+def test_a_repeated_key_is_named_short_and_not_called_bad_json(tmp_path) -> None:
+    key = "\x1b[31m" + "k" * 100_000
+    (tmp_path / CONFIG_FILE).write_text(json.dumps(key).join(["{", ": 1, ", ": 2}"]), encoding="utf-8")
+    with pytest.raises(ModelError) as raised:
+        read_model_config(tmp_path)
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert "is given twice" in raised.value.message
+    assert "isn't JSON" not in raised.value.message
+    assert "\x1b" not in raised.value.message
+    assert len(raised.value.message) < MAX_MESSAGE_CHARACTERS
 
 
 def test_a_config_file_over_its_cap_is_refused(tmp_path, monkeypatch) -> None:
@@ -764,12 +816,29 @@ def mutated_config_bytes(original: dict, mutation_index: int) -> bytes:
     return json.dumps(mutate_values(original, rng)).encode("utf-8")
 
 
+def run_one_token(spec) -> bool:
+    """Compiles the spec on the CPU in float32 with seeded weights and runs one token through it, when it has at most
+    MAX_RUN_PARAMETERS parameters. Returns whether it ran. Its logits must be finite."""
+    meta_model = compile_model(spec, META_DEVICE, torch.float32)
+    parameter_count = sum(parameter.numel() for parameter in meta_model.graph_parameters().values())
+    if parameter_count > MAX_RUN_PARAMETERS:
+        return False
+    model = compile_model(spec, "cpu", torch.float32)
+    init_weights(model, SEED)
+    with torch.inference_mode():
+        logits = model.eval()(torch.zeros((1, 1), dtype=torch.long))
+    assert torch.isfinite(logits).all()
+    return True
+
+
 @pytest.mark.fuzz
 def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder) -> None:
-    """Every damaged config.json either builds a spec that compiles or is refused with RRS-M1001, RRS-M1004 or
-    RRS-M1005; nothing else escapes and nothing hangs."""
+    """Every damaged config.json is either refused with RRS-M1001, RRS-M1004 or RRS-M1005, or builds a spec that
+    compiles on the meta device and, when it has at most MAX_RUN_PARAMETERS parameters, compiles on the CPU and runs
+    one token to finite logits. Nothing else escapes and nothing hangs."""
     original = tiny_config(fixtures_folder)
     outcomes = {"built": 0, NO_FAMILY_CODE: 0, CONFIG_UNREADABLE_CODE: 0, UNSUPPORTED_CODE: 0}
+    run_count = 0
     for mutation_index in range(CONFIG_MUTATIONS):
         (tmp_path / CONFIG_FILE).write_bytes(mutated_config_bytes(original, mutation_index))
         started = time.monotonic()
@@ -779,7 +848,9 @@ def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder
             if family is None:
                 outcomes[NO_FAMILY_CODE] += 1
                 continue
-            compile_model(family.build_spec(config), META_DEVICE, torch.bfloat16)
+            spec = family.build_spec(config)
+            if run_one_token(spec):
+                run_count += 1
         except ModelError as error:
             assert error.code in (CONFIG_UNREADABLE_CODE, UNSUPPORTED_CODE), (mutation_index, error)
             outcomes[error.code] += 1
@@ -787,6 +858,8 @@ def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder
             outcomes["built"] += 1
         elapsed = time.monotonic() - started
         assert elapsed < MAX_SECONDS_PER_BUILD, f"mutation {mutation_index} took {elapsed:.1f} s"
-    # Every outcome happens, so the mutations reach the field readers and the variant checks, not only the JSON.
+    # Every outcome happens, so the mutations reach the field readers and the variant checks, not only the JSON, and
+    # built specs really run.
     assert all(count > 0 for count in outcomes.values()), outcomes
+    assert run_count > 0, outcomes
     assert sum(outcomes.values()) == CONFIG_MUTATIONS

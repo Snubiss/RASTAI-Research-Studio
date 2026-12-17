@@ -16,7 +16,7 @@ tensors are renamed and converted through its family (families/family.py, `param
 `convert_tensor(hf_name, tensor)`): a conversion may change a shape (a transposed GPT-2 weight), so with a family each
 shape is checked after conversion, and every tensor is loaded and checked before the first is placed. A name the
 family doesn't know (`parameter_name` gives None) is a tensor the spec doesn't use, RRS-M2003 under its file name: a
-family never drops a tensor. The spec's `weights[]` prefixes and name mappings aren't applied yet.
+family never drops a tensor. The spec's `weights[]` family, prefixes and name mappings aren't applied yet (#334).
 
 Two kinds of model:
 - compiled on a real device (a resume, a test): each tensor is copied into its parameter, one at a time;
