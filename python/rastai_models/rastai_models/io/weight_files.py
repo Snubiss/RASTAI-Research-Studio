@@ -60,10 +60,14 @@ MAX_SHARD_COUNT = 512
 # that make a name read backwards, zero-width characters) and lone surrogates (Cs), which no file system stores.
 REFUSED_CHARACTER_CATEGORIES = ("Cc", "Cf", "Cs")
 # Names Windows keeps for devices, whatever their extension and case: `nul.safetensors` opens the null device.
+# Windows also reserves COM and LPT with a superscript 1, 2 or 3.
+SUPERSCRIPT_DIGITS = ("\u00b9", "\u00b2", "\u00b3")
 WINDOWS_DEVICE_NAMES = (
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{number}" for number in range(1, 10)}
     | {f"LPT{number}" for number in range(1, 10)}
+    | {f"COM{digit}" for digit in SUPERSCRIPT_DIGITS}
+    | {f"LPT{digit}" for digit in SUPERSCRIPT_DIGITS}
 )
 # Windows drops trailing spaces and dots from a name, and leading ones hide or disguise it.
 TRIMMED_EDGE_CHARACTERS = (" ", ".")

@@ -30,6 +30,9 @@ from rastai_models.compiler.graph_order import GraphStep, StepInput, output_path
 from rastai_models.forward_context import ForwardContext
 from rastai_models.model_traits import model_traits_of
 
+# The device type whose index-less name means "the current device", which torch reads anew at each allocation.
+CUDA_DEVICE_TYPE = "cuda"
+
 
 class CompiledModel(nn.Module):
     """The compiled graph. `forward` runs every step in order and returns the output of the first head."""
@@ -104,14 +107,17 @@ class CompiledModel(nn.Module):
         from the CPU. Raises ValueError when a parameter or buffer is still on the meta device afterwards (its
         weights were never bound) or on another device than `device` (it was bound to another one): a pass would
         otherwise fail later, inside a kernel, with a message that names no tensor."""
+        # Resolved first, so the tables are built on the one device every tensor is then checked against.
+        wanted = resolve_device(device)
         for op_module in self.op_modules:
-            op_module.prepare(device)
+            op_module.prepare(wanted)
         tensors = list(self.named_parameters()) + list(self.named_buffers())
         left_on_meta = [name for name, tensor in tensors if tensor.is_meta]
         if left_on_meta:
             raise ValueError(f"{left_on_meta[:3]} are still on the meta device; bind the weights before prepare")
-        wanted = torch.device(device)
-        elsewhere = [f"{name} on {tensor.device}" for name, tensor in tensors if not is_on_device(tensor, wanted)]
+        elsewhere = [
+            f"{name} on {tensor.device}" for name, tensor in tensors if not is_on_device(tensor.device, wanted)
+        ]
         if elsewhere:
             raise ValueError(f"{elsewhere[:3]} aren't on {wanted}; bind the weights to the device prepare is given")
 
@@ -150,8 +156,23 @@ def read_step_input(source: StepInput, input_sequence: torch.Tensor, outputs: di
     return input_sequence[:, span.start : span.end]
 
 
-def is_on_device(tensor: torch.Tensor, device: torch.device) -> bool:
-    """`cuda` matches any CUDA device and `cuda:1` only that one, as torch reads a device without an index."""
-    if tensor.device.type != device.type:
+def resolve_device(device: str | torch.device) -> torch.device:
+    """`cuda` without an index becomes the current CUDA device, `cuda:<index>`: otherwise a model bound to `cuda:1`
+    and prepared for `cuda` would get its tables on the current device and pass the check. Other devices are kept as
+    given, so a CPU or meta device never calls into CUDA."""
+    wanted = torch.device(device)
+    if wanted.type == CUDA_DEVICE_TYPE and wanted.index is None:
+        return torch.device(CUDA_DEVICE_TYPE, current_cuda_index())
+    return wanted
+
+
+def current_cuda_index() -> int:
+    return torch.cuda.current_device()
+
+
+def is_on_device(tensor_device: torch.device, wanted: torch.device) -> bool:
+    """Whether a tensor's device is `wanted`, a device resolve_device gave. Only an index-less device that isn't CUDA
+    (`cpu`, `mps`) matches any index of its type."""
+    if tensor_device.type != wanted.type:
         return False
-    return device.index is None or tensor.device.index == device.index
+    return wanted.index is None or tensor_device.index == wanted.index
