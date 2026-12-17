@@ -170,6 +170,26 @@
     "retired": false
   },
   {
+    "code": "RRS-M2006",
+    "severity": "error",
+    "title": "The sharded weight index can't be read",
+    "message": "The weight index {file_name} can't be read: {reason}.",
+    "basic_text": "The file that lists this model's weight pieces is damaged.",
+    "fix_text": "Download the model again.",
+    "docs_anchor": "rrs-m2006",
+    "retired": false
+  },
+  {
+    "code": "RRS-M2007",
+    "severity": "error",
+    "title": "The sharded weight index doesn't match its shard files",
+    "message": "The weight index {file_name} doesn't match the shard files beside it: {reason}.",
+    "basic_text": "Some of this model's weight pieces are missing or don't match the list of pieces.",
+    "fix_text": "Download the model again.",
+    "docs_anchor": "rrs-m2007",
+    "retired": false
+  },
+  {
     "code": "RRS-M3001",
     "severity": "error",
     "title": "Non-finite logits in the smoke forward",
