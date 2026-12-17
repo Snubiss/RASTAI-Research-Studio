@@ -61,6 +61,11 @@ class RingKeyValueCache:
         self.store(position, keys, values)
         return KeyValueView(self.keys, self.values, self.slot_positions, LAYOUT_RING)
 
+    def newest_position(self) -> int:
+        """The newest position the ring holds, EMPTY_SLOT_POSITION while it is empty. It reads the value back from the
+        device, so it is for the eager checks before a dynamic pass, never for a captured step."""
+        return int(self.slot_positions.max().item())
+
     def store(self, positions: torch.Tensor, keys: torch.Tensor, values: torch.Tensor) -> None:
         """Writes the keys and values of at most window_size consecutive positions into their slots. Consecutive
         positions fall in different slots, so no two writes land on the same one."""

@@ -419,3 +419,74 @@ def test_a_sliding_layer_the_traits_do_not_list_still_gets_a_ring() -> None:
     caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
     assert isinstance(caches.cache_for(SLIDING_PATH), RingKeyValueCache)
     assert isinstance(caches.cache_for(FULL_PATH), KeyValueCache)
+
+
+# ---- the advance after static steps, checked against the rings ----
+
+
+def prefilled_then_stepped(model: CompiledModel, step_count: int) -> tuple[CacheSet, int]:
+    """A session with a short prefill and `step_count` static steps after it, not yet advanced."""
+    tokens = prompt_tokens()
+    prefill_length = 10
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    dynamic_decode_logits(model, caches, tokens[:, :prefill_length], [prefill_length])
+    static_steps_from(model, caches, tokens, prefill_length, prefill_length + step_count)
+    return caches, prefill_length + step_count
+
+
+@pytest.mark.parametrize("advance_count", [2, 5])
+def test_a_wrong_advance_count_is_refused(advance_count: int) -> None:
+    """Four steps advanced by two would write the next pass over positions the steps hold; by five, it would leave a
+    hole. Either way the ring's newest position disagrees with the set's length."""
+    model = compiled_decoder()
+    caches, stepped_length = prefilled_then_stepped(model, 4)
+    caches.advance(advance_count)
+    next_tokens = prompt_tokens()[:, stepped_length : stepped_length + 2]
+    with torch.inference_mode(), pytest.raises(ValueError, match="exact count"):
+        model(next_tokens, context=ForwardContext(caches=caches))
+    assert not caches.broken
+
+
+def test_the_exact_advance_count_is_accepted() -> None:
+    model = compiled_decoder()
+    caches, stepped_length = prefilled_then_stepped(model, 4)
+    caches.advance(4)
+    with torch.inference_mode():
+        model(prompt_tokens()[:, stepped_length : stepped_length + 2], context=ForwardContext(caches=caches))
+    assert caches.length == stepped_length + 2
+
+
+def test_a_missing_advance_after_replayed_steps_is_refused() -> None:
+    """A replayed CUDA graph writes the caches with no Python around it, so static_steps_pending is never set; the
+    writes below stand in for such a replay. The ring check still sees the ring ahead of the set's length."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    dynamic_decode_logits(model, caches, tokens[:, :10], [10])
+    step_keys = torch.zeros((BATCH_SIZE, KV_HEAD_COUNT, 1, HEAD_DIM), dtype=DTYPE)
+    for cache in caches.caches.values():
+        cache.write_at(torch.tensor([10]), step_keys, step_keys)
+    assert not caches.static_steps_pending
+    with torch.inference_mode(), pytest.raises(ValueError, match="exact count"):
+        model(tokens[:, 11:13], context=ForwardContext(caches=caches))
+
+
+def test_a_refused_static_step_leaves_the_set_usable() -> None:
+    """A static step with two tokens is refused before the graph runs, so nothing was written and the set is not
+    broken: the session carries on."""
+    model = compiled_decoder()
+    tokens = prompt_tokens()
+    caches = build_caches(model, BATCH_SIZE, MAX_LENGTH)
+    dynamic_decode_logits(model, caches, tokens[:, :10], [10])
+    with torch.inference_mode(), pytest.raises(ValueError, match="exactly one token"):
+        model(tokens[:, 10:12], context=ForwardContext(caches=caches, decode_position=torch.tensor([10])))
+    assert not caches.broken
+    resumed = dynamic_decode_logits(model, caches, tokens[:, 10:20], [10])
+    with torch.inference_mode():
+        assert torch.allclose(resumed, model(tokens[:, :20])[:, 10:], atol=TOLERANCE)
+
+
+def test_the_step_loop_is_private() -> None:
+    """The loop applies none of the cache rules, so only run_steps (and forward) are public ways to run a pass."""
+    model = compiled_decoder()
+    assert not hasattr(model, "run_graph")

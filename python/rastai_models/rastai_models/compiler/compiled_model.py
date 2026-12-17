@@ -21,6 +21,7 @@ import torch
 from rastai_formats.generated.model import GraphNode, ModelSpec
 from torch import nn
 
+from rastai_models.blocks.attention import check_static_step
 from rastai_models.blocks.op_module import OpModule
 from rastai_models.compiler.graph_order import GraphStep, StepInput
 from rastai_models.forward_context import ForwardContext
@@ -54,8 +55,8 @@ class CompiledModel(nn.Module):
 
         With caches (caches/cache_set.py has the rules): a dynamic pass is checked for room before any layer writes and
         advances the set by its token count once every layer has written; a static step marks the set as waiting for
-        the session's advance. A pass that raises after it began marks the set broken, because some rings may already
-        hold its keys."""
+        the session's advance. Every check runs before the graph, so a refused pass leaves the set as it was; any
+        exception inside the graph marks the set broken, because some rings may already hold the pass's keys."""
         if context is None:
             context = ForwardContext()
         context = replace(context, pass_tables={})
@@ -63,12 +64,13 @@ class CompiledModel(nn.Module):
         is_dynamic = context.decode_position is None
         # The model's input is one token sequence, [batch, length], so its length is the pass's token count.
         token_count = input_sequence.shape[1]
+        check_static_step(context, token_count)
         if caches is not None:
             caches.check_usable()
             if is_dynamic:
                 caches.check_room(token_count)
         try:
-            outputs = self.run_graph(input_sequence, context)
+            outputs = self._run_graph(input_sequence, context)
         except BaseException:
             if caches is not None:
                 caches.broken = True
@@ -79,7 +81,9 @@ class CompiledModel(nn.Module):
             caches.static_steps_pending = True
         return outputs
 
-    def run_graph(self, input_sequence: torch.Tensor, context: ForwardContext) -> dict[str, torch.Tensor]:
+    def _run_graph(self, input_sequence: torch.Tensor, context: ForwardContext) -> dict[str, torch.Tensor]:
+        """The step loop of run_steps. Private: it applies none of the cache rules, so a caller goes through
+        run_steps (or forward)."""
         outputs: dict[str, torch.Tensor] = {}
         for step, op_module in zip(self.graph_steps, self.op_modules, strict=True):
             step_inputs = [read_step_input(source, input_sequence, outputs) for source in step.inputs]
