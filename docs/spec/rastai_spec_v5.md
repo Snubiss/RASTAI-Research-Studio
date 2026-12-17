@@ -1347,6 +1347,9 @@ Under Apache-2.0, anyone (companies included) may use the core for free, so ther
 | Better-funded competitors | Depth (the in-house engine), ecosystem and file formats; VC funding is an option, not a requirement |
 
 ## 37. Changes From v4.1
+**v5.4.9 (owner decision of 2026-10-15, M2-18; the status line stays v5.4)**
+- §24: the headless fallback for secrets is the encrypted file alone; the kernel-keyring step is dropped. The owner decided on 2026-10-15 (issue #74) that the order is the OS keychain, then `secrets.enc`, and on 2026-12-17 that M2-18 ships with the file only until the keychain is wired in (#322). Contracts §8.5 has the design.
+
 **v5.4.8 (owner approval of 2026-10-14, M2-15; the status line stays v5.4)**
 - §27: a named license entry for numpy (`0BSD`, one part of its compound license), and the NVIDIA proprietary license on the CUDA runtime packages that the PyTorch CUDA wheels depend on. The owner approved both on 2026-10-14 ("all of those are fine as long as the recommendations are headed"). The NVIDIA packages come with one condition: they are downloaded from PyPI onto the user's machine by an explicit environment install, and never vendored, bundled or redistributed in Rastai's own packages. Replacement path for NVIDIA: none on NVIDIA hardware; the ROCm and CPU environments don't use them.
 

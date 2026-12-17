@@ -143,21 +143,77 @@ mod tests {
         let stub_words = "isn't available in this version";
         let write_failed = find_entry("RRS-S3005").unwrap().message;
         let codes = [
-            "RRS-S4002",
-            "RRS-S4003",
-            "RRS-S4004",
-            "RRS-S4005",
-            "RRS-S4006",
-            "RRS-S4007",
-            "RRS-N3014",
+            ("RRS-S4001", Severity::Warning),
+            ("RRS-S4002", Severity::Error),
+            ("RRS-S4003", Severity::Error),
+            ("RRS-S4004", Severity::Error),
+            ("RRS-S4005", Severity::Error),
+            ("RRS-S4006", Severity::Error),
+            ("RRS-S4007", Severity::Error),
+            ("RRS-S4008", Severity::Warning),
+            ("RRS-N3014", Severity::Error),
+            ("RRS-N3015", Severity::Error),
         ];
-        for code in codes {
+        for (code, severity) in codes {
             let entry = find_entry(code).unwrap_or_else(|| panic!("{code} is in the catalog"));
-            assert_eq!(entry.severity, Severity::Error, "{code}");
+            assert_eq!(entry.severity, severity, "{code}");
             for text in [entry.title, entry.message, entry.basic_text, entry.fix_text] {
                 assert!(!text.contains(stub_words), "{code}: {text}");
             }
             assert_ne!(entry.message, write_failed, "{code}");
         }
+    }
+
+    /// M2-18 ships with the encrypted file only (owner decision of 2026-12-17; the keychain is #322), so the codes a
+    /// user can meet then never send them to start or unlock a keychain. RRS-S4002 and S4003 are left out: they are
+    /// raised only by a keychain that exists and refuses, where unlocking it is the fix.
+    #[test]
+    fn the_file_only_codes_never_ask_for_a_keychain() {
+        let keychain_words = [
+            "unlock",
+            "Unlock",
+            "install",
+            "Install",
+            "Secret Service",
+            "GNOME Keyring",
+            "KWallet",
+        ];
+        for code in [
+            "RRS-S4001",
+            "RRS-S4004",
+            "RRS-S4005",
+            "RRS-S4006",
+            "RRS-S4007",
+            "RRS-S4008",
+        ] {
+            let entry = find_entry(code).unwrap();
+            for word in keychain_words {
+                assert!(!entry.fix_text.contains(word), "{code}: {}", entry.fix_text);
+            }
+        }
+        // A needed secret that is in neither store may simply never have been saved.
+        let needed = find_entry("RRS-S4004").unwrap();
+        assert!(needed.message.contains("never saved"), "{}", needed.message);
+        assert!(needed.fix_text.contains("rastai secret set"), "{}", needed.fix_text);
+    }
+
+    /// RRS-N3013 keeps its M2-17 text, a refused redirect on a file download; a redirect on a Hub API request is
+    /// RRS-N3015 (orchestrator decision of 2026-12-17 on issue #74).
+    #[test]
+    fn a_download_redirect_keeps_its_text_and_an_api_redirect_has_its_own() {
+        let download = find_entry("RRS-N3013").unwrap();
+        assert_eq!(download.title, "Redirect refused: no target, or more than 5 hops");
+        assert_eq!(
+            download.message,
+            "The download of {file_name} stopped at a redirect Rastai won't follow: {reason}."
+        );
+        assert_eq!(
+            download.basic_text,
+            "The server sent the file to an address Rastai won't follow. Trying again gets the same answer, so the download stopped at once."
+        );
+        assert_eq!(download.fix_text, "Try again later or report the repository.");
+        let api = find_entry("RRS-N3015").unwrap();
+        assert!(api.message.contains("{request}"), "{}", api.message);
+        assert!(!api.message.contains("{file_name}"), "{}", api.message);
     }
 }

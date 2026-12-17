@@ -394,9 +394,9 @@
   {
     "code": "RRS-N3013",
     "severity": "error",
-    "title": "Redirect refused: no target, more than 5 hops, or a redirect on a Hub API request",
-    "message": "The request for {file_name} stopped at a redirect Rastai won't follow: {reason}.",
-    "basic_text": "The server sent the request to an address Rastai won't follow. Trying again gets the same answer, so Rastai stopped at once.",
+    "title": "Redirect refused: no target, or more than 5 hops",
+    "message": "The download of {file_name} stopped at a redirect Rastai won't follow: {reason}.",
+    "basic_text": "The server sent the file to an address Rastai won't follow. Trying again gets the same answer, so the download stopped at once.",
     "fix_text": "Try again later or report the repository.",
     "docs_anchor": "rrs-n3013",
     "retired": false
@@ -409,6 +409,16 @@
     "basic_text": "Rastai couldn't reach Hugging Face just now, or it was too busy to answer.",
     "fix_text": "Check your connection and try again in a minute.",
     "docs_anchor": "rrs-n3014",
+    "retired": false
+  },
+  {
+    "code": "RRS-N3015",
+    "severity": "error",
+    "title": "Redirect on a Hugging Face API request refused",
+    "message": "The Hugging Face Hub answered {request} with a redirect, which Rastai doesn't follow on the Hub's own API (not retried).",
+    "basic_text": "Hugging Face sent Rastai to another address instead of answering, so Rastai stopped. Trying again gets the same answer.",
+    "fix_text": "Try again later. If it keeps happening, check that no proxy or sign-in page between you and huggingface.co rewrites the request.",
+    "docs_anchor": "rrs-n3015",
     "retired": false
   },
   {
