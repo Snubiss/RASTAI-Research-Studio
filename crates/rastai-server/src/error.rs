@@ -22,6 +22,7 @@ const CODE_NO_FREE_PORT: &str = "RRS-C1001";
 const CODE_OWNER_TOKEN_TOO_OPEN: &str = "RRS-C1008";
 const CODE_OWNER_TOKEN_UNUSABLE: &str = "RRS-C1010";
 const CODE_DATA_DIRECTORY_NOT_WRITABLE: &str = "RRS-S0004";
+const CODE_DISK_FULL: &str = "RRS-S3002";
 const CODE_WRITE_FAILED: &str = "RRS-S3005";
 const CODE_KEYCHAIN_READ_REFUSED: &str = "RRS-S4002";
 const CODE_KEYCHAIN_DELETE_REFUSED: &str = "RRS-S4003";
@@ -76,6 +77,14 @@ pub enum ServerError {
     /// `secrets.enc` or `secrets.key` can't be read or written: an I/O error, a damaged file, a decrypt that fails
     /// authentication, or a missing key beside an existing `secrets.enc`.
     SecretFileUnusable { path: PathBuf, reason: &'static str },
+    /// `secrets.enc` or `secrets.key` couldn't be written (`RRS-S3005`): the file stays as it was. `reason` is a fixed
+    /// phrase from secrets_file.rs, never an error's text.
+    SecretWriteFailed { path: PathBuf, reason: &'static str },
+    /// The disk filled up while `secrets.enc` or `secrets.key` was written (`RRS-S3002`).
+    SecretDiskFull { path: PathBuf },
+    /// A `secret.set` name or value the stores refuse (`RRS-C0002`). `found` describes it by length and kind, never
+    /// by its text.
+    SecretArgumentInvalid { found: String, expected: &'static str },
 }
 
 impl ServerError {
@@ -98,6 +107,9 @@ impl ServerError {
             ServerError::KeychainWriteRefused { .. } => CODE_WRITE_FAILED,
             ServerError::SecretFileTooOpen { .. } => CODE_SECRET_FILE_TOO_OPEN,
             ServerError::SecretFileUnusable { .. } => CODE_SECRET_FILE_UNUSABLE,
+            ServerError::SecretWriteFailed { .. } => CODE_WRITE_FAILED,
+            ServerError::SecretDiskFull { .. } => CODE_DISK_FULL,
+            ServerError::SecretArgumentInvalid { .. } => CODE_INVALID_ARGUMENTS,
         }
     }
 }
@@ -149,6 +161,14 @@ fn secret_error_diagnostic(error: &ServerError) -> Diagnostic {
         ServerError::SecretFileTooOpen { path, .. } => diagnostic(error.code(), &[("path", &path_text(path))]),
         ServerError::SecretFileUnusable { path, reason } => {
             diagnostic(error.code(), &[("path", &path_text(path)), ("reason", reason)])
+        }
+        ServerError::SecretWriteFailed { path, reason } => {
+            let reason = format!("{reason} ({})", path_text(path));
+            diagnostic(error.code(), &[("reason", &reason)])
+        }
+        ServerError::SecretDiskFull { path } => diagnostic(error.code(), &[("reason", &path_text(path))]),
+        ServerError::SecretArgumentInvalid { found, expected } => {
+            diagnostic(error.code(), &[("found", found), ("expected", expected)])
         }
         // Only the variants above reach here; server_error_diagnostic answers the rest.
         _ => diagnostic(error.code(), &[]),
@@ -256,6 +276,21 @@ mod tests {
                     mode: 0o644,
                 },
                 "RRS-S4005",
+            ),
+            (
+                ServerError::SecretWriteFailed {
+                    path: path.clone(),
+                    reason,
+                },
+                "RRS-S3005",
+            ),
+            (ServerError::SecretDiskFull { path: path.clone() }, "RRS-S3002"),
+            (
+                ServerError::SecretArgumentInvalid {
+                    found: "an empty name".to_string(),
+                    expected: "a name",
+                },
+                "RRS-C0002",
             ),
             (ServerError::SecretFileUnusable { path, reason }, "RRS-S4006"),
         ];

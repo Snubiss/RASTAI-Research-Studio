@@ -26,6 +26,8 @@ What the fake can do, per file or per repository:
 - **Send a wrong Content-Range** (`wrong_content_range`): a 206 whose range starts one byte late.
 - **Answer every request with one status** (`answer_every_request_with`): a busy Hub (429), a broken one (5xx), or a
   302 with no Location, for whatever is asked.
+- **Answer every request with a large body** (`answer_every_request_with_body_of`): a 200 whose body is that many
+  bytes, for a client that must stop reading at its cap.
 
 Every request is recorded (method, path, Range, Authorization), so a test can check what was asked for and what was not.
 Names are plain ASCII: the fake does no percent-decoding. The fake listens on 127.0.0.1 only, so no test reaches the

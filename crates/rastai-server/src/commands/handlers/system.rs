@@ -40,7 +40,9 @@ use crate::commands::handlers::node::node_summaries;
 use crate::error::{ServerError, server_error_diagnostic};
 use crate::events::bus::publish;
 use crate::events::daemon_events::DAEMON_SOURCE;
-use crate::secrets::{HF_TOKEN_ACCOUNT, delete_secret, get_optional_secret, get_secret, list_secrets, set_secret};
+use crate::secrets::{
+    HF_TOKEN_ACCOUNT, delete_secret, get_optional_secret, get_secret, list_secrets, preview_delete_secret, set_secret,
+};
 use crate::server_state::Server;
 use crate::shutdown::request_shutdown;
 
@@ -58,6 +60,9 @@ const HF_LOGIN_COMMAND_ID: &str = "hf.login";
 const EGRESS_ACTIVE_EVENT: &str = "egress.active";
 /// Reports a Hub call's tag can hold before the bus takes them; the transport drops any past it (its section 4.6).
 const EGRESS_REPORT_BUFFER: usize = 16;
+/// The longest Hugging Face token `hf.login` accepts. Real tokens are under 100 characters.
+const HF_TOKEN_LIMIT_BYTES: usize = 1024;
+const HF_TOKEN_EXPECTED: &str = "a token of 1 to 1024 visible ASCII characters with no spaces";
 
 /// The daemon's versions and its nodes, the embedded one first.
 pub(crate) async fn status(
@@ -118,22 +123,13 @@ pub(crate) async fn secret_delete(
     arguments: SecretDeleteArgs,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
-    if context.dry_run {
-        // The real delete fails on a refused or damaged file, so its dry run does too.
-        let found = get_optional_secret(&server.secrets, &server.paths, &arguments.name)
-            .map_err(|error| server_failure(&error))?;
-        if let Some(warning) = found.warning {
-            return Err(vec![warning]);
-        }
-        let held = found.value.is_some();
-        let result = SecretDeleteResult {
-            name: arguments.name,
-            removed: held,
-        };
-        return Ok(sync_result(result_json(&result)));
+    // A dry run answers what the delete would do, with the same refusals and the same RRS-S4008, and removes nothing.
+    let deleted = if context.dry_run {
+        preview_delete_secret(&server.secrets, &server.paths, &arguments.name)
+    } else {
+        delete_secret(&server.secrets, &server.paths, &arguments.name)
     }
-    let deleted =
-        delete_secret(&server.secrets, &server.paths, &arguments.name).map_err(|error| server_failure(&error))?;
+    .map_err(|error| server_failure(&error))?;
     let mut output = sync_result(result_json(&SecretDeleteResult {
         name: arguments.name,
         removed: deleted.removed,
@@ -163,8 +159,8 @@ pub(crate) async fn hf_login(
     arguments: HfLoginArgs,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
+    let token = clean_hf_token(&arguments.token).map_err(|error| server_failure(&error))?;
     let (endpoint, reports) = hub_endpoint(server, &context.journal_id);
-    let token = arguments.token;
     let whoami = async move { hf_whoami(&endpoint, &token).await.map(|username| (username, token)) };
     let (answer, ()) = tokio::join!(whoami, forward_egress_reports(server, reports));
     let (username, token) = answer.map_err(|error| hub_failure(&error))?;
@@ -177,17 +173,39 @@ pub(crate) async fn hf_login(
     Ok(output)
 }
 
+/// A pasted token without the spaces or newline around it, refused before any request when it still isn't one: an
+/// empty one, a long one, or one with a space, a control character or non-ASCII text inside would make an invalid
+/// Authorization header, which the Hub call would report as a Hub out of reach (`RRS-N3014`). The refusal is
+/// `RRS-C0002` and describes the token by kind only.
+fn clean_hf_token(token: &str) -> Result<String, ServerError> {
+    let trimmed = token.trim();
+    let found = if trimmed.is_empty() {
+        "an empty token".to_string()
+    } else if trimmed.len() > HF_TOKEN_LIMIT_BYTES {
+        format!("a token of {} bytes", trimmed.len())
+    } else if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        "a token with a space, a control character or non-ASCII text inside".to_string()
+    } else {
+        return Ok(trimmed.to_string());
+    };
+    Err(ServerError::SecretArgumentInvalid {
+        found,
+        expected: HF_TOKEN_EXPECTED,
+    })
+}
+
 /// Whether the signed-in account may download a gated model: the metadata says if it is gated and which license it
-/// names, then a HEAD on one file asks the Hub. An ungated model needs no token, so its lookup is optional: a keychain
-/// that isn't answering never fails it. No token for a gated one is `RRS-N3007` with the fix `hf.login` (or
-/// `RRS-S4004` when a keychain that isn't answering may hold it); a 403 is `RRS-N3005`.
+/// names, then a HEAD on one file it lists asks the Hub. Only a gated repository needs the token (contracts 8.5), so
+/// a keychain that isn't answering never fails an ungated one. No token for a gated one is `RRS-N3007` with the fix
+/// `hf.login` (or `RRS-S4004` when a keychain that isn't answering may hold it). A license not accepted yet is an
+/// answer, not a failure: `accepted: false` with the page to accept it on, and `RRS-N3005` riding on the result.
 pub(crate) async fn hf_license_check(
     context: &CommandContext<'_>,
     arguments: HfLicenseCheckArgs,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
-    // Contracts 8.5: the license check is a needed caller, so a refused or damaged file fails it with that code. A
-    // keychain that isn't answering is still no token here: a public model needs none, and a gated one then gets
+    // Contracts 8.5: the check needs the token for a gated repository only. A refused or damaged file fails it with
+    // that code either way; a keychain that isn't answering is no token here, and a gated repository then gets
     // RRS-S4004 from `missing_token_failure`.
     let found = get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT)
         .map_err(|error| server_failure(&error))?;
@@ -200,10 +218,23 @@ pub(crate) async fn hf_license_check(
     let check = async move { check_license_with_hub(&endpoint, token.as_deref(), &repo_id).await };
     let (answer, ()) = tokio::join!(check, forward_egress_reports(server, reports));
     match answer {
-        Ok(result) => Ok(sync_result(result_json(&result))),
+        Ok(result) => Ok(license_answer(result)),
         Err(LicenseFailure::NoToken) => Err(missing_token_failure(server)),
         Err(LicenseFailure::Refused(failure)) => Err(failure),
     }
+}
+
+/// The check's result; one not accepted carries `RRS-N3005` (fix `hf.license.check`, as its catalog entry says) the
+/// way a write to the file carries `RRS-S4001`, so the caller has the answer, the link and the code together.
+fn license_answer(result: HfLicenseCheckResult) -> CommandOutput {
+    let mut output = sync_result(result_json(&result));
+    if !result.accepted {
+        let not_accepted = NodeError::ModelGated {
+            repository: result.repo_id.clone(),
+        };
+        output.warnings.extend(hub_failure(&not_accepted));
+    }
+    output
 }
 
 /// Why a license check stopped: no token for a gated model, or a diagnostic.
@@ -252,15 +283,9 @@ async fn check_license_with_hub(
     let Some(token) = token else {
         return Err(LicenseFailure::NoToken);
     };
-    result.accepted = probe_license_access(endpoint, token, repo_id)
+    result.accepted = probe_license_access(endpoint, token, repo_id, &license.probe_file)
         .await
         .map_err(|error| hub_failure(&error))?;
-    if !result.accepted {
-        let gated = NodeError::ModelGated {
-            repository: repo_id.to_string(),
-        };
-        return Err(hub_failure(&gated).into());
-    }
     Ok(result)
 }
 

@@ -230,7 +230,9 @@ pub fn live_download_progress(job_id: &str, model_ref: &str, bytes_done: u64, by
 
 /// Where the Hugging Face token comes from. M2-17's second part fills this from `NodeHubService.GetSecret` (purpose
 /// `hf_download`, which the daemon answers since M2-18) for one job, and the value never reaches job.json, a log or an
-/// event. Until then `NoHfToken` answers none, so only public repositories download.
+/// event. Until then `NoHfToken` answers none, so only public repositories download. The generated
+/// `GetSecretResponse` derives Debug, which prints `value`: the code that fills this must never log or format that
+/// response, only take its `value` out of it.
 pub trait HfTokenSource: Send + Sync {
     fn hf_token(&self) -> Option<String>;
 }
@@ -906,7 +908,7 @@ fn cdn_egress(access: &HubAccess) -> Option<EgressTag> {
 
 /// The target and path of an absolute URL: `https://host[:port]/path`, or `http://127.0.0.1:port/path` for the tests'
 /// loopback fake. Any other form is None, which the caller refuses.
-fn absolute_location(location: &str) -> Option<(HttpTarget, String)> {
+pub(crate) fn absolute_location(location: &str) -> Option<(HttpTarget, String)> {
     if let Some(rest) = location.strip_prefix(HTTPS_PREFIX) {
         let (authority, path) = split_authority(rest);
         if authority.contains('@') {
@@ -940,7 +942,7 @@ fn split_authority(rest: &str) -> (&str, String) {
 }
 
 /// The value of the first header with this name, whatever the case of the name.
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))

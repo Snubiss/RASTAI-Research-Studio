@@ -1,13 +1,15 @@
-//! The OS keychain as the secret stores see it (contracts 8.5; layout rust-control-plane.md 8.3): the `Keychain` trait,
-//! which reads, writes and removes one secret by name and nothing else, because that is all `keyring::Entry` offers,
-//! and `OsKeychain`, the production keychain.
+//! The OS keychain as the secret stores see it (contracts 8.5; layout rust-control-plane.md 8.3): the `Keychain`
+//! trait, which reads, writes and removes one secret by name and nothing else, because that is all `keyring::Entry`
+//! offers, and `OsKeychain`, the production keychain.
 //!
 //! **The OS keychain is not wired in yet** (owner decision of 2026-12-17 on issue #74; the keychain is issue #322).
 //! `keyring` 4.2.0's Linux store runs on zbus 5, which brings three crates cargo-deny refuses as unmaintained
 //! (RUSTSEC-2026-0370, -0371, -0372), so `keyring` isn't in the build. `OsKeychain` answers `NotWiredIn` to every
-//! call: "unavailable" in contracts 8.5's four answers, so secrets.rs keeps every secret in `<config>/auth/secrets.enc`,
-//! a name the file lacks is simply absent, and every write warns once with `RRS-S4001` (`not_wired_in`). Wiring a keychain in changes this file alone: secrets.rs already runs the keychain-first, read-through
-//! order through the trait, and `tests/secrets.rs` proves it against a fake keychain.
+//! call: "unavailable" in contracts 8.5's four answers, so secrets.rs keeps every secret in
+//! `<config>/auth/secrets.enc`, a name the file lacks is simply absent, and every write warns once with `RRS-S4001`
+//! (`not_wired_in`). Wiring a keychain in changes this file alone, which becomes `keyring`'s one wrapper file
+//! (contracts 2.5): secrets.rs already runs the keychain-first, read-through order through the trait, and
+//! `tests/secrets.rs` proves it against a fake keychain.
 
 /// The keychain service every Rastai secret will be kept under; the account is the secret's name (contracts 8.5).
 pub const KEYCHAIN_SERVICE: &str = "rastai";
