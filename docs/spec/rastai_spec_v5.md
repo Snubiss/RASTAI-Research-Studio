@@ -822,7 +822,7 @@ SQLite stays the live store. A MySQL or MariaDB server is an optional long-term 
 - No telemetry and no account. Crash reports go out only if the user opts in.
 - A visible badge shows whenever data leaves the machine, including during archive sync. It is part of the locked security UI (§7).
 - **Gateway logs:** retention setting, incognito chats, and PII/secret redaction on dataset export. Encryption at rest arrives in Phase 2 (`vault.db` → SQLCipher).
-- **Secrets** live in the OS keychain and never go into `.rrsproj`. Headless Linux has no keychain service, so it falls back to the kernel keyring or an encrypted file.
+- **Secrets** live in the OS keychain and never go into `.rrsproj`. Headless Linux has no keychain service, so it falls back to an encrypted file.
 - Cloud credentials never leave the daemon. Nodes get short-lived scoped tokens.
 - **Data policy per project:** `local-only` (the default), `trusted-remote` or `any`. The first time the policy refuses something, the refusal (`RRS-C1009`) offers a one-click fix that changes the project's policy.
 - **The long-term archive is a remote destination** under the data policy (§19). TLS is required except over loopback or a Unix socket; credentials live in the keychain; conversations reach it only by per-project opt-in, never from a local-only project, and only into tables that report encryption.

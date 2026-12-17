@@ -202,7 +202,7 @@ Runs before `model.download` when the plan says the repo is gated, and on `hf.li
 sequenceDiagram
   participant WEB as apps/web
   participant SRV as rastai-server
-  participant KC as OS keychain
+  participant KC as OS keychain, then secrets.enc
   participant HF as Hugging Face Hub
   WEB->>SRV: Execute model.download dry_run
   SRV->>HF: repo metadata, files, sizes, gated flag, license tag
@@ -235,12 +235,13 @@ sequenceDiagram
 - "Sign-in" in the prototype is a pasted read token. An HF OAuth app is Phase 2.
 - Rastai can't accept a license for the user. Acceptance happens on huggingface.co; Rastai only checks it with a HEAD request on one file. A repo whose owner approves requests by hand also returns 403 until approved; the message says so.
 - `hf.login`'s token is a secret argument: it is replaced with `<redacted>` in the command journal and never reaches logs or events.
-- No keychain service (headless Linux) → kernel keyring → encrypted file `<config>/auth/secrets.enc`, with warning `RRS-S4001` naming the fallback in use.
+- Two secret stores, read through (contracts 8.5): the OS keychain, then the encrypted file `<config>/auth/secrets.enc` (ring's ChaCha20-Poly1305, its key the 0600 file `secrets.key`). Reading `hf_token` tries the keychain first, then the file, so a token saved while the keychain was down (a daemon started over SSH) is still found. New writes go to the keychain when it is available; with no keychain service (headless Linux) they go to the file, with warning `RRS-S4001` naming the fallback. There is no kernel-keyring step. A keychain that refuses the read is `RRS-S4002`; a keychain that doesn't answer when the file lacks the token is `RRS-S4004`, not `RRS-N3007`, because the token may still be in the keychain. Moving file secrets into the keychain later is a separate task.
+- The Hub's answers to whoami and to the repository metadata: 401 is `RRS-N3007`; 429, 5xx or a network error is `RRS-N3014` (busy or unreachable, nothing changed; try again), never `RRS-N3007`; any 3xx is `RRS-N3013`. On the license probe (HEAD on one file) a redirect counts as access granted, because the Hub redirects an LFS file to its CDN only after its access check; a 403 is `RRS-N3005` with the model page link (`cardData.license_link`, else `https://huggingface.co/<repo_id>`).
 - The license tag is stored in `models.license` and carries into run records and exports (§10).
 
-**Persisted:** `hf_token` in the OS keychain (durable). Journal rows with the token redacted. Plans and checks write nothing.
+**Persisted:** `hf_token` in the OS keychain, or in `secrets.enc` while the keychain is unavailable (durable). Journal rows with the token redacted. Plans and checks write nothing.
 
-**Tests:** unit tests against `fixtures/hf-server/`: no token → `RRS-N3007`, 403 → `RRS-N3005`, 200 → accepted; a journal test proving the `hf.login` row holds `<redacted>`; a keychain fallback test on a CI runner with no Secret Service.
+**Tests:** unit tests against `fixtures/hf-server/` (never the real Hub): no token → `RRS-N3007`, 403 → `RRS-N3005`, 200 or a redirect → accepted, 429 or 5xx → `RRS-N3014`; a journal test proving the `hf.login` row holds `<redacted>`; read-through tests against a fake keychain (a secret only in the file is found; one in both comes from the keychain; `secret.list` names each store); the file tests (`secrets.enc` and `secrets.key` written 0600 through their `.tmp` file, either refused when open to group or others with `RRS-S4005`, a damaged or wrongly keyed file `RRS-S4006`).
 
 ### 1.5 Model and SAE download job
 

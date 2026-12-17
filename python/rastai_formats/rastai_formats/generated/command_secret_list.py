@@ -10,7 +10,7 @@ Neither validates: rastai-formats validates documents (through the wheel) before
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -31,21 +31,47 @@ def secret_list_args_to_json(value: SecretListArgs) -> dict[str, Any]:
 
 @dataclass(frozen=True, kw_only=True)
 class SecretListResult:
-    "The account names the daemon holds, never their values."
+    "The secrets the daemon holds, by name and store, never their values."
 
-    # Every account name, never a value.
-    names: list[str]
+    # Every secret by account name and store, sorted by name; a name both stores hold has a row for each, keychain first. Never a value.
+    secrets: list[SecretSummary]
 
 
 def secret_list_result_from_json(data: dict[str, Any]) -> SecretListResult:
     """A SecretListResult from its JSON object."""
     return SecretListResult(
-        names=data["names"],
+        secrets=[secret_summary_from_json(item) for item in data["secrets"]],
     )
 
 
 def secret_list_result_to_json(value: SecretListResult) -> dict[str, Any]:
     """The JSON object of a SecretListResult; optional fields that are None are left out."""
     data: dict[str, Any] = {}
-    data["names"] = value.names
+    data["secrets"] = [secret_summary_to_json(item) for item in value.secrets]
+    return data
+
+
+@dataclass(frozen=True, kw_only=True)
+class SecretSummary:
+    "One secret's account name and the store that holds it."
+
+    # The account name, such as hf_token.
+    name: str
+    # keychain for the OS keychain, encrypted_file for secrets.enc.
+    store: Literal["keychain", "encrypted_file"]
+
+
+def secret_summary_from_json(data: dict[str, Any]) -> SecretSummary:
+    """A SecretSummary from its JSON object."""
+    return SecretSummary(
+        name=data["name"],
+        store=data["store"],
+    )
+
+
+def secret_summary_to_json(value: SecretSummary) -> dict[str, Any]:
+    """The JSON object of a SecretSummary; optional fields that are None are left out."""
+    data: dict[str, Any] = {}
+    data["name"] = value.name
+    data["store"] = value.store
     return data

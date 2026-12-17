@@ -7,9 +7,16 @@
  */
 
 /**
- * The account names the daemon holds, never their values.
+ * The secrets the daemon holds, by name and store, never their values.
  * @typedef {object} SecretListResult
- * @property {string[]} names Every account name, never a value.
+ * @property {SecretSummary[]} secrets Every secret by account name and store, sorted by name; a name both stores hold has a row for each, keychain first. Never a value.
+ */
+
+/**
+ * One secret's account name and the store that holds it.
+ * @typedef {object} SecretSummary
+ * @property {string} name The account name, such as hf_token.
+ * @property {"keychain" | "encrypted_file"} store keychain for the OS keychain, encrypted_file for secrets.enc.
  */
 
 export {};

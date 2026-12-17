@@ -12,6 +12,8 @@ from rastai_formats.generated import (
     TrainStartArgs,
     node_status_result_from_json,
     node_status_result_to_json,
+    secret_list_result_from_json,
+    secret_list_result_to_json,
     shared_header_from_json,
     shared_header_to_json,
     train_start_args_from_json,
@@ -44,6 +46,13 @@ NODE_STATUS_RESULT = {
         "last_heartbeat_unix_ms": 1760000000000,
     },
     "jobs": [{"job_id": "job_01J", "run_id": "run_01J", "node_id": "node_01J", "kind": "train", "state": "running"}],
+}
+# A secret.list result: each row a name and its store (contracts 8.5), never a value.
+SECRET_LIST_RESULT = {
+    "secrets": [
+        {"name": "hf_token", "store": "keychain"},
+        {"name": "hf_token", "store": "encrypted_file"},
+    ],
 }
 # Only the four required fields.
 MINIMAL_HEADER = {
@@ -98,6 +107,15 @@ def test_a_command_result_round_trips_through_its_nested_types() -> None:
     assert result.jobs[0].state == "running"
     assert result.telemetry is None
     assert node_status_result_to_json(result) == NODE_STATUS_RESULT
+
+
+def test_the_secret_listing_round_trips_with_each_store() -> None:
+    result = secret_list_result_from_json(json.loads(json.dumps(SECRET_LIST_RESULT)))
+    assert [(row.name, row.store) for row in result.secrets] == [
+        ("hf_token", "keychain"),
+        ("hf_token", "encrypted_file"),
+    ]
+    assert secret_list_result_to_json(result) == SECRET_LIST_RESULT
 
 
 def test_command_arguments_are_keyword_only_and_optional_fields_stay_out() -> None:

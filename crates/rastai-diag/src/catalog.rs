@@ -84,6 +84,7 @@ fn push_value_or_placeholder(filled: &mut String, name: &str, values: &[(&str, &
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -133,5 +134,30 @@ mod tests {
     #[test]
     fn unknown_code_has_no_entry() {
         assert_eq!(find_entry("RRS-E9999"), None);
+    }
+
+    /// The secret store's and the Hub sign-in's own failures (contracts 8.5, 10.3; issue #74): each is an error with
+    /// its own text, never the "not available yet" stub's words and never the generic "a write failed".
+    #[test]
+    fn the_secret_and_hub_failures_have_their_own_texts() {
+        let stub_words = "isn't available in this version";
+        let write_failed = find_entry("RRS-S3005").unwrap().message;
+        let codes = [
+            "RRS-S4002",
+            "RRS-S4003",
+            "RRS-S4004",
+            "RRS-S4005",
+            "RRS-S4006",
+            "RRS-S4007",
+            "RRS-N3014",
+        ];
+        for code in codes {
+            let entry = find_entry(code).unwrap_or_else(|| panic!("{code} is in the catalog"));
+            assert_eq!(entry.severity, Severity::Error, "{code}");
+            for text in [entry.title, entry.message, entry.basic_text, entry.fix_text] {
+                assert!(!text.contains(stub_words), "{code}: {text}");
+            }
+            assert_ne!(entry.message, write_failed, "{code}");
+        }
     }
 }

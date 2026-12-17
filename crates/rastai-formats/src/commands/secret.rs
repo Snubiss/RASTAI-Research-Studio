@@ -1,16 +1,23 @@
 //! The `secret` area's types (contracts 6.4, 8.5): the OS keychain entries the daemon keeps, by account name.
 //!
 //! A secret's value is an argument of `secret.set` and nothing else. Its field is `secret`, so the command journal
-//! writes it as `"<redacted>"` (contracts 5.1); the listing returns names only, never values.
+//! writes it as `"<redacted>"` (contracts 5.1); the listing returns names and stores only, never values.
+//!
+//! A secret lives in one of two stores (contracts 8.5): the OS keychain, or the encrypted file `secrets.enc` when the
+//! keychain was unavailable at the time it was written. Lookups read through both, so `secret.list` says which one
+//! holds each name.
 
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{command_type, secret};
-use crate::describe::types::{FieldKind, REQUIRED, TypeDescription, field, list_of};
+use crate::describe::types::{FieldKind, REQUIRED, TypeDescription, enum_of, field, list_of};
 
 const SET_COMMAND_ID: &str = "secret.set";
 const DELETE_COMMAND_ID: &str = "secret.delete";
 const LIST_COMMAND_ID: &str = "secret.list";
+const SECRET_SUMMARY_TYPE: &str = "SecretSummary";
+/// The stores a secret can live in, the keychain first because lookups try it first (contracts 8.5).
+const SECRET_STORES: &[&str] = &["keychain", "encrypted_file"];
 
 /// Store a value under a keychain account name, such as `hf_token`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +49,19 @@ pub struct SecretDeleteResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretListArgs {}
 
-/// The account names the daemon holds, never their values.
+/// Every secret the daemon holds, by name and store, never its value. A name both stores hold (written to the file
+/// while the keychain was down, and to the keychain later) has a row for each.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretListResult {
-    pub names: Vec<String>,
+    pub secrets: Vec<SecretSummary>,
+}
+
+/// One row of `secret.list`: an account name and the store that holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSummary {
+    pub name: String,
+    /// One of `SECRET_STORES`.
+    pub store: String,
 }
 
 pub fn describe_secret_set_args() -> TypeDescription {
@@ -125,15 +141,38 @@ pub fn describe_secret_list_args() -> TypeDescription {
 
 pub fn describe_secret_list_result() -> TypeDescription {
     let fields = vec![field(
-        "names",
-        list_of(FieldKind::String),
+        "secrets",
+        list_of(FieldKind::Type(SECRET_SUMMARY_TYPE.to_string())),
         REQUIRED,
-        "Every account name, never a value.",
+        "Every secret by account name and store, sorted by name; a name both stores hold has a row for each, keychain first. Never a value.",
     )];
     command_type(
         "SecretListResult",
         LIST_COMMAND_ID,
-        "The account names the daemon holds, never their values.",
+        "The secrets the daemon holds, by name and store, never their values.",
+        fields,
+    )
+}
+
+pub fn describe_secret_summary() -> TypeDescription {
+    let fields = vec![
+        field(
+            "name",
+            FieldKind::String,
+            REQUIRED,
+            "The account name, such as hf_token.",
+        ),
+        field(
+            "store",
+            enum_of(SECRET_STORES),
+            REQUIRED,
+            "keychain for the OS keychain, encrypted_file for secrets.enc.",
+        ),
+    ];
+    command_type(
+        SECRET_SUMMARY_TYPE,
+        LIST_COMMAND_ID,
+        "One secret's account name and the store that holds it.",
         fields,
     )
 }
