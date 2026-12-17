@@ -2257,8 +2257,10 @@ crates/rastai-server/
                               trailing newline (RRS-C1010 refuses a malformed, unreadable or uncreatable token); daemon.key
                               through rastai_node::identity (load_or_create_identity, sign_challenge, verify_challenge), the
                               one Ed25519 wrapper
-    secrets.rs                the only keyring import: get, set, delete, list names and stores; the OS keychain first,
-                              then secrets_file.rs, read through (contracts 8.5)
+    secrets.rs                get, set, delete, list names and stores; the OS keychain first, then secrets_file.rs, read
+                              through (contracts 8.5), behind a small keychain interface a fake implements in tests; the
+                              production keychain answers "unavailable" until follow-up #322 makes this file the only
+                              keyring import
     secrets_file.rs           the only ring import: <config>/auth/secrets.enc sealed with ChaCha20-Poly1305, its key the
                               0600 file secrets.key; both written 0600 through a .tmp file, either refused when its mode
                               isn't 0600 (RRS-S4005), unreadable, damaged or failing to decrypt is RRS-S4006
@@ -2654,11 +2656,11 @@ pub fn delete_secret(account: &str) -> Result<(), ServerError>
 pub fn list_secret_names() -> Result<Vec<String>, ServerError>
 ```
 
-**The secret stores** (contracts 8.5; owner decision of 2026-10-15 on issue #74, which closes contracts open question 7). There are two, the OS keychain through `keyring` in `secrets.rs` and the encrypted file through `ring` in `secrets_file.rs`; the kernel keyring is not one of them. Lookups read through (the keychain, then the file), new writes go to the keychain when it is available, and `secret.list` names each secret's store. The code PR settles the functions' final signatures and registers them in contracts 15.1; the list above is the draft.
+**The secret stores** (contracts 8.5; owner decisions of 2026-10-15 and 2026-12-17 on issue #74; this closes contracts open question 7). There are two, the OS keychain in `secrets.rs` and the encrypted file through `ring` in `secrets_file.rs`; the kernel keyring is not one of them. **The OS keychain is not wired in yet:** `keyring`'s Linux store fails `just deny`, so `secrets.rs` reaches the keychain through a small interface whose production implementation answers "unavailable" and whose test implementation is a fake; follow-up #322 wires `keyring` in behind it. Until then every secret is in `secrets.enc` and each write warns once with `RRS-S4001`. Lookups read through (the keychain, then the file), a write that lands in the keychain removes the name from the file, and `secret.list` names each secret's store; contracts 8.5 has the rules, the codes and the fixed `{reason}` words. The code PR settles the functions' final signatures and registers them in contracts 15.1; the list above is the draft.
 
-- **Cipher:** ring's `CHACHA20_POLY1305` AEAD, called directly from `secrets_file.rs` and nowhere else. It is constant-time in software, so it is safe on a CPU without AES instructions, where AES-GCM is not. A fresh 12-byte nonce from the operating system's random source on every write; the file is the nonce, then the sealed JSON `{"format_version": 1, "secrets": {...}}` and its 16-byte tag.
-- **Key source:** the file `<config>/auth/secrets.key`, 32 bytes from the operating system's random source written as 64 lowercase hex characters, created with the first write to `secrets.enc`. The bytes are the key itself; nothing is derived from a password, because the daemon has to read the file without the user (threat model assumption 1). A missing key beside an existing `secrets.enc` is `RRS-S4006`, never a new key.
-- **Files:** both are written like `owner.token` (`auth_files.rs`): to `<name>.tmp` created 0600 when it is opened, synced, renamed over the file. Either one with a mode other than 0600 is refused before it is read or written (`RRS-S4005`); against other users the mode is the protection (threat model R25).
+- **Cipher:** ring's `CHACHA20_POLY1305` AEAD, called directly from `secrets_file.rs` and nowhere else. It is constant-time in software, so it is safe on a CPU without AES instructions, where AES-GCM is not. A 12-byte nonce from the operating system's random source on every write; the file is the nonce, then the sealed JSON `{"format_version": 1, "secrets": {...}}` and its 16-byte tag.
+- **Key source:** the file `<config>/auth/secrets.key`, 32 bytes from the operating system's random source written as 64 lowercase hex characters, written and synced before the first `secrets.enc`, so a crash between the two never leaves a file without its key. The bytes are the key itself; nothing is derived from a password, because the daemon has to read the file without the user (threat model assumption 1). A missing key beside an existing `secrets.enc` is `RRS-S4006`, never a new key.
+- **Files:** writes are serialized (one read-change-write of `secrets.enc` at a time). Both files are written like `owner.token` (`auth_files.rs`): a leftover `<name>.tmp` is removed, then `<name>.tmp` is opened with create-new and mode 0600 at open, written, synced and renamed over the file. Either one with a mode other than 0600 is refused before it is read or written (`RRS-S4005`), and one that can't be read or decrypted is `RRS-S4006`; a write while either is refused is refused too, never written over the file. Against other users the mode is the protection (threat model R25).
 
 ### 8.3a The request gate (ADR-0034)
 
