@@ -11,7 +11,8 @@ publish.workspace = true
 # the request gate, login codes and origin-bound sessions, /api/health and the Connect JSON of the CommandService
 # messages; M1-27 the Connect envelopes and the Execute path, with prost; M1-30 `/mcp`, with rastai-mcp; M1-28 the bus,
 # Subscribe and the run tails, with http-body; M1-47 the embedded node, the node links, NodeHubService and the
-# scheduler, with rastai-node and tonic. Secrets (M2) bring keyring.
+# scheduler, with rastai-node and tonic; M2-18 secrets.enc, with ring; the OS keychain through keyring
+# joins once a keyring Linux store clears cargo-deny (issue #322).
 [dependencies]
 rastai-diag = { path = "../rastai-diag" }
 # Paths, settings resolution, principals, versions, random bytes and the clock.
@@ -50,6 +51,8 @@ tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", 
 serde_json = { workspace = true }
 # DeserializeOwned, the bound of dispatch.rs's one helper that reads a handler's arguments into its type.
 serde = { workspace = true }
+# ChaCha20-Poly1305 for secrets.enc. Only secrets_file.rs uses it (contracts 2.5).
+ring = { workspace = true }
 
 [dev-dependencies]
 # #[tokio::test] on the multi-threaded runtime, the way rastai-cli runs the daemon; io-util for tests/bus_resume.rs,

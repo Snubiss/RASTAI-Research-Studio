@@ -911,7 +911,7 @@ Thin utility libraries are written in-house when it's cheap to do so. Every exte
 | Foundation | the Tauri updater plugin (`tauri-plugin-updater`) | Signed updates for the desktop shell; ships with the desktop shell (approved 2026-10-11). **Deferred** with the shell (ADR-0040, owner 2026-10-14) | The browser is already a full client |
 | Foundation | SQLite (rusqlite) | Embedded database, the live store on every machine | — |
 | Foundation | Docker / Podman engine, OpenSSH | Containers and remote access | — |
-| Security | blake3, ed25519-dalek, rustls (crypto provider `ring`, with `untrusted` and `getrandom` 0.2 under it; owner approval of 2026-10-14), keyring (OS keychain bindings) | Crypto, identity, TLS, secrets | — |
+| Security | blake3, ed25519-dalek, rustls (crypto provider `ring`, with `untrusted` and `getrandom` 0.2 under it; owner approval of 2026-10-14), `ring`'s ChaCha20-Poly1305 called directly for the encrypted secret file (one wrapper file, `secrets_file.rs`; owner approval of 2026-10-15; replacement path: any AEAD behind that file), keyring (OS keychain bindings) | Crypto, identity, TLS, secrets | — |
 | Security (later) | SQLCipher, iroh / quinn, wasmtime, Sigstore | Encryption at rest, QUIC/NAT traversal, WASM sandbox, signing | — |
 | Compatibility | miniz_oxide | DEFLATE for zip files from untrusted sources, only in `rastai-formats/src/zip/inflate.rs`. A hand-written decompressor is parser risk for no gain; the zip container stays in-house and fuzzed | — |
 | Compatibility | HF `tokenizers` | Exact token IDs for every model | — |

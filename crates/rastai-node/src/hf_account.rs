@@ -1,0 +1,316 @@
+//! The Hugging Face account calls the daemon makes in-process (platform flow 1.4: the HF client lives in rastai-node,
+//! and the daemon calls it because it holds the secrets): `hf_whoami` verifies a token for `hf.login`, and
+//! `read_hub_license` and `probe_license_access` answer `hf.license.check`.
+//!
+//! How the Hub's answers map (flow 1.4, orchestrator decisions of 2026-10-14 and -15 on issue #74): 401 is
+//! `RRS-N3007`; 429, 5xx or a connection that fails is `RRS-N3014` (nothing changed, try again), never `RRS-N3007`;
+//! any 3xx on whoami or the metadata is `HubApiRedirect` (its own code, orchestrator decision 1 of 2026-12-17),
+//! because those are API calls the Hub answers itself. On the
+//! license probe, a HEAD on one file, a redirect means access granted: the Hub redirects a file to its CDN only after
+//! its access check. A 403 there is "not accepted yet", which the caller turns into `RRS-N3005`.
+//!
+//! The token goes in the Authorization header of a request to the Hub and nowhere else: no error, reason or log here
+//! holds it, and `HttpRequest`'s Debug prints the header redacted.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use rastai_transport::error::TransportError;
+use rastai_transport::http_client::{EgressTag, HttpRequest, HttpResponse, HttpTarget, send_request};
+
+use crate::downloads::percent_encode;
+use crate::error::NodeError;
+use crate::hf_cache;
+
+/// The egress purpose of the daemon's own Hub API requests (orchestrator decision 3 of 2026-12-17 on issue #74).
+/// PLACEHOLDER: the M2-18 contract's next commit registers the purpose's name; this constant is the one place to
+/// change it.
+pub const HF_API_EGRESS_PURPOSE: &str = "hf_api";
+/// The Hub's "who am I" endpoint: the account a token belongs to.
+pub const HF_WHOAMI_PATH: &str = "/api/whoami-v2";
+/// The file the license probe asks for: every model repository has one, and a gated repository gates it.
+pub const HF_LICENSE_PROBE_FILE: &str = "config.json";
+/// The model page a license link falls back to (orchestrator decision 1 of 2026-10-14).
+pub const HF_MODEL_PAGE_PREFIX: &str = "https://huggingface.co/";
+const HUB_ACCOUNT_TIMEOUT_MS: u64 = 30_000;
+const MAIN_BRANCH: &str = "main";
+const BEARER_PREFIX: &str = "Bearer ";
+const WHOAMI_REQUEST: &str = "whoami";
+const HTTP_OK: u16 = 200;
+const HTTP_UNAUTHORIZED: u16 = 401;
+const HTTP_FORBIDDEN: u16 = 403;
+const HTTP_NOT_FOUND: u16 = 404;
+const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+const UNPARSED_ANSWER_REASON: &str = "its answer didn't parse";
+
+/// Where the Hub is and the egress tag its requests report under (required for HTTPS, RRS-N3008).
+#[derive(Debug, Clone)]
+pub struct HubEndpoint {
+    pub hub: HttpTarget,
+    pub egress: Option<EgressTag>,
+}
+
+/// What a repository's metadata says about its license. `license_link` is empty when the model card names none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HubLicense {
+    pub gated: bool,
+    pub license: String,
+    pub license_link: String,
+}
+
+#[derive(Deserialize)]
+struct WhoamiJson {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ModelInfoJson {
+    /// `false`, or the gating mode ("auto", "manual") of a gated repository.
+    #[serde(default)]
+    gated: Value,
+    #[serde(default, rename = "cardData")]
+    card_data: Option<CardDataJson>,
+}
+
+#[derive(Deserialize)]
+struct CardDataJson {
+    /// A license id, or a list of them.
+    #[serde(default)]
+    license: Value,
+    #[serde(default)]
+    license_link: Option<String>,
+}
+
+/// The user name of the account `token` belongs to.
+pub async fn hf_whoami(endpoint: &HubEndpoint, token: &str) -> Result<String, NodeError> {
+    let request = hub_request(endpoint, "GET", HF_WHOAMI_PATH.to_string(), Some(token));
+    let response = send_hub_request(request, WHOAMI_REQUEST).await?;
+    if response.status != HTTP_OK {
+        return Err(api_status_error(response.status, WHOAMI_REQUEST));
+    }
+    let account: WhoamiJson = serde_json::from_slice(&response.body).map_err(|_| unparsed_answer(WHOAMI_REQUEST))?;
+    Ok(account.name)
+}
+
+/// Whether `repo_id` is gated and the license its model card names. The token, when there is one, lets a private
+/// repository answer.
+pub async fn read_hub_license(
+    endpoint: &HubEndpoint,
+    token: Option<&str>,
+    repo_id: &str,
+) -> Result<HubLicense, NodeError> {
+    check_repo_id(repo_id)?;
+    let what = format!("the metadata of {repo_id}");
+    let path = format!("/api/models/{}", percent_encode(repo_id, true));
+    let response = send_hub_request(hub_request(endpoint, "GET", path, token), &what).await?;
+    match response.status {
+        HTTP_OK => license_from_body(&response.body, &what),
+        HTTP_NOT_FOUND => Err(NodeError::ModelNotFound {
+            repository: repo_id.to_string(),
+            file_name: String::new(),
+        }),
+        other => Err(api_status_error(other, &what)),
+    }
+}
+
+/// True when the account of `token` may read the repository's files: the probe file answered, or redirected to the
+/// CDN. False on 403: the license isn't accepted yet, or the owner hasn't approved the request.
+pub async fn probe_license_access(endpoint: &HubEndpoint, token: &str, repo_id: &str) -> Result<bool, NodeError> {
+    check_repo_id(repo_id)?;
+    let what = format!("the license check of {repo_id}");
+    let path = format!(
+        "/{}/resolve/{MAIN_BRANCH}/{HF_LICENSE_PROBE_FILE}",
+        percent_encode(repo_id, true)
+    );
+    let response = send_hub_request(hub_request(endpoint, "HEAD", path, Some(token)), &what).await?;
+    match response.status {
+        HTTP_OK => Ok(true),
+        status if is_redirect(status) => Ok(true),
+        HTTP_FORBIDDEN => Ok(false),
+        HTTP_NOT_FOUND => Err(NodeError::ModelNotFound {
+            repository: repo_id.to_string(),
+            file_name: HF_LICENSE_PROBE_FILE.to_string(),
+        }),
+        other => Err(api_status_error(other, &what)),
+    }
+}
+
+/// The page a user accepts the license on: the model card's link, else the model's own page on the Hub.
+pub fn license_page_link(license: &HubLicense, repo_id: &str) -> String {
+    if license.license_link.is_empty() {
+        format!("{HF_MODEL_PAGE_PREFIX}{repo_id}")
+    } else {
+        license.license_link.clone()
+    }
+}
+
+/// A repository id is `name` or `owner/name`, and never a path that leaves the Hub's model routes.
+fn check_repo_id(repo_id: &str) -> Result<(), NodeError> {
+    let folders = repo_id.split('/').count();
+    if !hf_cache::is_safe_relative_name(repo_id) || folders > 2 {
+        return Err(NodeError::UnsafeHubPath {
+            path: repo_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn hub_request(endpoint: &HubEndpoint, method: &str, path: String, token: Option<&str>) -> HttpRequest {
+    let mut headers = Vec::new();
+    if let Some(token) = token {
+        headers.push(("Authorization".to_string(), format!("{BEARER_PREFIX}{token}")));
+    }
+    HttpRequest {
+        method: method.to_string(),
+        target: endpoint.hub.clone(),
+        path,
+        headers,
+        body: Vec::new(),
+        timeout_ms: HUB_ACCOUNT_TIMEOUT_MS,
+        egress: endpoint.egress.clone(),
+    }
+}
+
+/// A connection that failed or timed out is a Hub out of reach (RRS-N3014). A refused egress tag keeps its own code:
+/// it is a bug, not a busy Hub.
+async fn send_hub_request(request: HttpRequest, what: &str) -> Result<HttpResponse, NodeError> {
+    match send_request(request).await {
+        Ok(response) => Ok(response),
+        Err(TransportError::ConnectionFailed { reason }) => Err(NodeError::HubUnavailable {
+            request: what.to_string(),
+            reason,
+        }),
+        Err(TransportError::TimedOut { timeout_ms }) => Err(NodeError::HubUnavailable {
+            request: what.to_string(),
+            reason: format!("no answer within {timeout_ms} ms"),
+        }),
+        Err(other) => Err(NodeError::Transport(other)),
+    }
+}
+
+/// A status an API call didn't expect. Only 401 says the token is wrong; a busy or broken Hub says nothing about it.
+fn api_status_error(status: u16, what: &str) -> NodeError {
+    if status == HTTP_UNAUTHORIZED {
+        return NodeError::HfTokenRejected;
+    }
+    if is_redirect(status) {
+        return NodeError::HubApiRedirect {
+            request: what.to_string(),
+        };
+    }
+    let reason = if status == HTTP_TOO_MANY_REQUESTS {
+        format!("it answered {status}, too many requests")
+    } else {
+        format!("it answered {status}")
+    };
+    NodeError::HubUnavailable {
+        request: what.to_string(),
+        reason,
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    (300..400).contains(&status)
+}
+
+fn unparsed_answer(what: &str) -> NodeError {
+    NodeError::HubUnavailable {
+        request: what.to_string(),
+        reason: UNPARSED_ANSWER_REASON.to_string(),
+    }
+}
+
+fn license_from_body(body: &[u8], what: &str) -> Result<HubLicense, NodeError> {
+    let info: ModelInfoJson = serde_json::from_slice(body).map_err(|_| unparsed_answer(what))?;
+    let gated = match &info.gated {
+        Value::Bool(gated) => *gated,
+        Value::String(_) => true,
+        _ => false,
+    };
+    let (license, license_link) = match info.card_data {
+        Some(card) => (license_text(&card.license), card.license_link.unwrap_or_default()),
+        None => (String::new(), String::new()),
+    };
+    Ok(HubLicense {
+        gated,
+        license,
+        license_link,
+    })
+}
+
+/// A license id as text; a list of them joined with ", ".
+fn license_text(license: &Value) -> String {
+    match license {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => {
+            let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            names.join(", ")
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_401_says_the_token_is_wrong() {
+        assert_eq!(api_status_error(401, "whoami").code(), "RRS-N3007");
+        for busy_or_broken in [429, 500, 502, 503] {
+            assert_eq!(api_status_error(busy_or_broken, "whoami").code(), "RRS-N3014");
+        }
+        for redirect in [301, 302, 307, 308] {
+            let refused = api_status_error(redirect, "whoami");
+            assert_eq!(refused.code(), crate::error::CODE_HUB_API_REDIRECT);
+            assert_ne!(refused.code(), "RRS-N3013", "N3013 is a file download's redirect only");
+        }
+    }
+
+    #[test]
+    fn the_license_link_falls_back_to_the_model_page() {
+        let mut license = HubLicense {
+            gated: true,
+            license: "gemma".to_string(),
+            license_link: String::new(),
+        };
+        assert_eq!(
+            license_page_link(&license, "google/gemma-3-1b-it"),
+            "https://huggingface.co/google/gemma-3-1b-it"
+        );
+        license.license_link = "https://ai.google.dev/gemma/terms".to_string();
+        assert_eq!(
+            license_page_link(&license, "google/gemma-3-1b-it"),
+            license.license_link
+        );
+    }
+
+    #[test]
+    fn the_metadata_gives_gated_and_the_license() {
+        let body = br#"{"gated": "manual", "cardData": {"license": "gemma", "license_link": "https://x"}}"#;
+        let license = license_from_body(body, "m").unwrap();
+        assert!(license.gated);
+        assert_eq!(
+            (license.license.as_str(), license.license_link.as_str()),
+            ("gemma", "https://x")
+        );
+        let open = license_from_body(
+            br#"{"gated": false, "cardData": {"license": ["mit", "apache-2.0"]}}"#,
+            "m",
+        )
+        .unwrap();
+        assert!(!open.gated);
+        assert_eq!(open.license, "mit, apache-2.0");
+        assert_eq!(license_from_body(b"not json", "m").unwrap_err().code(), "RRS-N3014");
+    }
+
+    #[test]
+    fn a_repo_id_that_leaves_the_model_routes_is_refused() {
+        assert!(check_repo_id("google/gemma-3-1b-it").is_ok());
+        assert!(check_repo_id("gpt2").is_ok());
+        for unsafe_id in ["../api", "a/b/c", "", "a/../../b"] {
+            assert!(check_repo_id(unsafe_id).is_err(), "{unsafe_id}");
+        }
+    }
+}

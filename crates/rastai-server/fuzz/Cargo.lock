@@ -769,6 +769,7 @@ dependencies = [
  "rastai-proto",
  "rastai-store",
  "rastai-transport",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

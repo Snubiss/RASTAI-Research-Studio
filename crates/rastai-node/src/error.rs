@@ -26,6 +26,11 @@ const CODE_MODEL_OFFLINE: &str = "RRS-N3006";
 const CODE_DOWNLOAD_INTERRUPTED: &str = "RRS-N3009";
 const CODE_DOWNLOAD_LOCK_TIMEOUT: &str = "RRS-N3011";
 const CODE_REDIRECT_REFUSED: &str = "RRS-N3013";
+const CODE_HF_TOKEN_REJECTED: &str = "RRS-N3007";
+const CODE_HUB_UNAVAILABLE: &str = "RRS-N3014";
+/// A redirect on a Hub API request (orchestrator decision 1 of 2026-12-17 on issue #74). PLACEHOLDER: the M2-18
+/// contract's next commit registers this code and fixes its number; this constant is the one place to renumber.
+pub const CODE_HUB_API_REDIRECT: &str = "RRS-N3015";
 /// What N0003's message shows when the running node's process id can't be read.
 const UNKNOWN_PROCESS_ID: &str = "unknown";
 /// What N0002's message shows for a signature checked without a node to name (see `SignatureRefused`).
@@ -79,6 +84,17 @@ pub enum NodeError {
     RedirectRefused { file_name: String, reason: String },
     /// The Hub listed a file name or revision that would leave the cache folder (RRS-N3001).
     UnsafeHubPath { path: String },
+    /// The Hub answered 401: the Hugging Face token is missing or it refused it (RRS-N3007). Never a busy or broken
+    /// Hub, which is `HubUnavailable`.
+    HfTokenRejected,
+    /// The Hub was busy (429), broken (5xx) or out of reach for `request` ("whoami", "the metadata of <repo>"), so
+    /// nothing changed and a retry may work (RRS-N3014). `reason` is the status or the connection's words, never a
+    /// token.
+    HubUnavailable { request: String, reason: String },
+    /// The Hub answered an API request (whoami, a repository's metadata) with a redirect. Those requests are answered
+    /// by the Hub itself, so a redirect is refused, never followed, and a retry gets the same answer
+    /// (`CODE_HUB_API_REDIRECT`). `request` names the request, never its path or token.
+    HubApiRedirect { request: String },
 }
 
 impl NodeError {
@@ -102,6 +118,9 @@ impl NodeError {
             NodeError::RedirectRefused { .. } => CODE_REDIRECT_REFUSED,
             NodeError::DownloadHashMismatch { .. } => CODE_DOWNLOAD_HASH_MISMATCH,
             NodeError::UnsafeHubPath { .. } => CODE_PATH_OUTSIDE_ALLOWED,
+            NodeError::HfTokenRejected => CODE_HF_TOKEN_REJECTED,
+            NodeError::HubUnavailable { .. } => CODE_HUB_UNAVAILABLE,
+            NodeError::HubApiRedirect { .. } => CODE_HUB_API_REDIRECT,
         }
     }
 }
@@ -180,6 +199,10 @@ fn download_error_diagnostic(error: &NodeError) -> Diagnostic {
             diagnostic(CODE_REDIRECT_REFUSED, &[("file_name", file_name), ("reason", reason)])
         }
         NodeError::UnsafeHubPath { path } => diagnostic(CODE_PATH_OUTSIDE_ALLOWED, &[("path", path)]),
+        NodeError::HubUnavailable { request, reason } => {
+            diagnostic(CODE_HUB_UNAVAILABLE, &[("request", request), ("reason", reason)])
+        }
+        NodeError::HubApiRedirect { request } => diagnostic(CODE_HUB_API_REDIRECT, &[("request", request)]),
         // Only the variants above reach here; the other arms of node_error_diagnostic answer the rest.
         _ => diagnostic(error.code(), &[]),
     }

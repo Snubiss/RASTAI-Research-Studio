@@ -1,13 +1,15 @@
 # fixtures/hf-server
 
-A local fake of the Hugging Face Hub endpoints the node's downloader uses (layout rust-node-gateway-proto.md 7.9). The
-tests in `crates/rastai-node/tests/downloads.rs` include `fake_hub.rs` with `#[path]`, so it is test code and never
-part of the node.
+A local fake of the Hugging Face Hub endpoints the node's downloader and the daemon's sign-in use (layout
+rust-node-gateway-proto.md 7.9). The tests in `crates/rastai-node/tests/downloads.rs` and
+`crates/rastai-server/tests/secrets.rs` include `fake_hub.rs` with `#[path]`, so it is test code and never part of the
+node or the daemon.
 
 | Endpoint | Answers |
 |---|---|
-| `GET /api/models/<repo>` and `GET /api/models/<repo>/revision/<revision>` | the commit and the file list (`siblings`), with `lfs.sha256` for an LFS file and `blobId` for a plain one; `main` and the commit are the known revisions, anything else is 404 |
-| `GET /<repo>/resolve/<commit>/<file>` | the file's bytes; a `Range: bytes=N-` gets 206 with the rest, or 200 with the whole file when the fake is set to ignore Range; past the end is 416 |
+| `GET /api/models/<repo>` and `GET /api/models/<repo>/revision/<revision>` | the commit and the file list (`siblings`), with `lfs.sha256` for an LFS file and `blobId` for a plain one; `main` and the commit are the known revisions, anything else is 404. `gated` is `false`, or `"manual"` for a gated repository; `cardData` holds `license` and `license_link` when the test set them (`set_license`) |
+| `GET` or `HEAD /<repo>/resolve/<revision>/<file>` | the file's bytes (none for HEAD, with the same headers); `main` and the commit are the known revisions; a `Range: bytes=N-` gets 206 with the rest, or 200 with the whole file when the fake is set to ignore Range; past the end is 416 |
+| `GET /api/whoami-v2` | `{"name": <user>}` for a bearer token the test added (`add_account`), else 401 |
 
 What the fake can do, per file or per repository:
 
@@ -22,6 +24,8 @@ What the fake can do, per file or per repository:
   `/fake-cdn/`; the CDN fake records its own requests. `NoLocation` answers 302 with no Location header, and
   `LoopsToItself` answers 302 to the file's own address, so a client that follows redirects never ends.
 - **Send a wrong Content-Range** (`wrong_content_range`): a 206 whose range starts one byte late.
+- **Answer every request with one status** (`answer_every_request_with`): a busy Hub (429), a broken one (5xx), or a
+  302 with no Location, for whatever is asked.
 
 Every request is recorded (method, path, Range, Authorization), so a test can check what was asked for and what was not.
 Names are plain ASCII: the fake does no percent-decoding. The fake listens on 127.0.0.1 only, so no test reaches the

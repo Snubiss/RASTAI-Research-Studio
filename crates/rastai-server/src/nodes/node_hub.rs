@@ -13,6 +13,11 @@
 //!   run on a task of their own: the node's hub client gives up on a call after a few seconds, and the server then
 //!   drops the call's handler, which must never stop a beat halfway (a job's end recorded but its run never
 //!   settled). The answer still waits for them, so a beat that was answered has been applied.
+//! - **`GetSecret`** (contracts 4.9, M2-18) hands a value to a job only for a purpose its kind allows: `hf_download`
+//!   to a `download` job that runs on the asking node (starting or running), the Hugging Face token read through the secret stores
+//!   (secrets.rs). The value lives in the node's memory until `expires_unix_ms`, `GET_SECRET_LIFETIME_SECONDS` from
+//!   now, when the node asks again; it never reaches a log or an event here. Anything else gets no value and
+//!   `RRS-S4007`. No token stored is an empty value with no diagnostic: a public model downloads without one.
 //! - **`ExecuteCommand`** answers `RRS-P1004` in M1: a call names its plugin only once plugin modules exist (M4), and
 //!   the daemon runs no command without a principal.
 //!
@@ -23,13 +28,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use rastai_core::paths::node_hub_socket_path;
+use rastai_core::states::parse_job_state;
 use rastai_core::time::now_unix_ms;
 use rastai_core::wire::diagnostic_to_proto;
-use rastai_diag::diagnostic::diagnostic;
+use rastai_diag::diagnostic::{Diagnostic, diagnostic};
 use rastai_diag::logger::log_warn;
 use rastai_node::handshake::session_token_from_metadata;
 use rastai_proto::commands::v1::{ExecuteRequest, ExecuteResponse};
-use rastai_proto::common::v1::{EventClass, NodeState, NodeTelemetry};
+use rastai_proto::common::v1::{EventClass, JobState, NodeState, NodeTelemetry};
 use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::{BusEvent, EventPayload};
 use rastai_proto::node::v1::node_hub_service_server::{NodeHubService, NodeHubServiceServer};
@@ -39,10 +45,11 @@ use rastai_transport::local_socket::bind_local_socket;
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status};
 
-use crate::error::ServerError;
+use crate::error::{ServerError, server_error_diagnostic};
 use crate::events::bus::publish;
 use crate::nodes::node_links::{link_state, node_of_session_token, note_heartbeat, session_token_is_current};
-use crate::nodes::reconcile::{SnapshotScope, apply_job_snapshot};
+use crate::nodes::reconcile::{SnapshotScope, apply_job_snapshot, read_job};
+use crate::secrets::{HF_TOKEN_ACCOUNT, get_optional_secret};
 use crate::server_state::Server;
 use crate::shutdown::wait_until_stopping;
 
@@ -51,11 +58,23 @@ const CODE_SESSION_TOKEN_REFUSED: &str = "RRS-N0009";
 const HANDSHAKE_SETTLE_MS: u64 = 2000;
 const HANDSHAKE_SETTLE_POLL_MS: u64 = 10;
 const CODE_PLUGIN_COMMAND_NOT_AVAILABLE: &str = "RRS-P1004";
-/// The secret area's "not available yet" code (catalog/README.md): `GetSecret` answers with it until M2-18 builds the
-/// purposes, and as a Diagnostic in the response, not a gRPC error (contracts 4).
-const CODE_SECRET_NOT_AVAILABLE: &str = "RRS-S3006";
-/// The call the refusal's "not available yet" message names.
-const GET_SECRET_CALL: &str = "GetSecret";
+/// A secret refused to a job: an unknown purpose, a purpose its kind doesn't allow, or a job the daemon doesn't know
+/// (contracts 4.9). A Diagnostic in the response, not a gRPC error (contracts 4).
+const CODE_SECRET_REFUSED: &str = "RRS-S4007";
+const GET_SECRET_CALL: &str = "NodeHubService.GetSecret";
+/// How long a node keeps a value from `GetSecret` before it asks again: long enough for a download's listing and its
+/// first files, short enough that a token deleted with `secret.delete` stops being used soon after.
+pub const GET_SECRET_LIFETIME_SECONDS: i64 = 900;
+const MILLISECONDS_PER_SECOND: i64 = 1000;
+/// The one purpose M2 answers (contracts 4.9), and the job kind it is for.
+const HF_DOWNLOAD_PURPOSE: &str = "hf_download";
+const DOWNLOAD_JOB_KIND: &str = "download";
+const UNKNOWN_PURPOSE_REASON: &str = "the daemon hands out no secret for that purpose";
+const UNKNOWN_JOB_REASON: &str = "the daemon knows no such job on this node";
+const NOT_RUNNING_REASON: &str = "the job isn't running";
+/// The job states in which a job's process runs on the node: the daemon records `starting` until the node's next
+/// report says `running`, and a download asks for its token as soon as it starts.
+const RUNNING_JOB_STATES: &[JobState] = &[JobState::Starting, JobState::Running];
 const HEARTBEAT_CALL: &str = "NodeHubService.Heartbeat";
 const EXECUTE_COMMAND_CALL: &str = "NodeHubService.ExecuteCommand";
 const NODE_HEARTBEAT_EVENT: &str = "node.heartbeat";
@@ -106,13 +125,17 @@ impl NodeHubService for NodeHubHandler {
         Ok(Response::new(HeartbeatResponse {}))
     }
 
-    async fn get_secret(&self, _request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
-        let refusal = diagnostic(CODE_SECRET_NOT_AVAILABLE, &[("command_id", GET_SECRET_CALL)]);
-        Ok(Response::new(GetSecretResponse {
-            value: String::new(),
-            expires_unix_ms: 0,
-            diagnostic: Some(diagnostic_to_proto(&refusal)),
-        }))
+    async fn get_secret(&self, request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
+        let server = self.live_server()?;
+        let session_token = session_token_from_metadata(request.metadata());
+        let Some(node_id) = node_of_session_token(&server, session_token.as_deref()) else {
+            return Err(token_refused(GET_SECRET_CALL));
+        };
+        Ok(Response::new(answer_get_secret(
+            &server,
+            &node_id,
+            &request.into_inner(),
+        )))
     }
 
     async fn execute_command(&self, request: Request<ExecuteRequest>) -> Result<Response<ExecuteResponse>, Status> {
@@ -165,6 +188,58 @@ pub async fn apply_heartbeat(server: &Arc<Server>, beat: HeartbeatRequest) {
     }
     note_heartbeat(server, &beat.node_id, beat.telemetry).await;
     apply_job_snapshot(server, &beat.node_id, &beat.jobs, SnapshotScope::TheseJobs).await;
+}
+
+/// The answer to one `GetSecret` from `node_id`'s current session (see the top).
+pub fn answer_get_secret(server: &Server, node_id: &str, request: &GetSecretRequest) -> GetSecretResponse {
+    if let Err(reason) = check_secret_purpose(server, node_id, request) {
+        let refusal = diagnostic(
+            CODE_SECRET_REFUSED,
+            &[
+                ("purpose", &request.purpose),
+                ("job_id", &request.job_id),
+                ("reason", &reason),
+            ],
+        );
+        return refused_secret(&refusal);
+    }
+    // Optional: a public model downloads without a token, so a keychain that isn't answering is no token here.
+    match get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT) {
+        Ok(Some(value)) => GetSecretResponse {
+            value,
+            expires_unix_ms: now_unix_ms() + GET_SECRET_LIFETIME_SECONDS * MILLISECONDS_PER_SECOND,
+            diagnostic: None,
+        },
+        Ok(None) => GetSecretResponse::default(),
+        Err(error) => refused_secret(&server_error_diagnostic(&error)),
+    }
+}
+
+/// Ok when the purpose is one the job's kind allows and the job runs on the asking node; else why not.
+fn check_secret_purpose(server: &Server, node_id: &str, request: &GetSecretRequest) -> Result<(), String> {
+    if request.purpose != HF_DOWNLOAD_PURPOSE {
+        return Err(UNKNOWN_PURPOSE_REASON.to_string());
+    }
+    let job = match read_job(server, &request.job_id) {
+        Some(job) if job.node_id == node_id => job,
+        _ => return Err(UNKNOWN_JOB_REASON.to_string()),
+    };
+    if job.kind != DOWNLOAD_JOB_KIND {
+        return Err(format!("a {} job doesn't use {HF_DOWNLOAD_PURPOSE}", job.kind));
+    }
+    let running = parse_job_state(&job.state).is_some_and(|state| RUNNING_JOB_STATES.contains(&state));
+    if !running {
+        return Err(NOT_RUNNING_REASON.to_string());
+    }
+    Ok(())
+}
+
+fn refused_secret(refusal: &Diagnostic) -> GetSecretResponse {
+    GetSecretResponse {
+        value: String::new(),
+        expires_unix_ms: 0,
+        diagnostic: Some(diagnostic_to_proto(refusal)),
+    }
 }
 
 /// `node.heartbeat`, ephemeral: the dashboard's telemetry (contracts 7.3).

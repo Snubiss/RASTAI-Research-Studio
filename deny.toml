@@ -109,6 +109,13 @@ deny = [
   { crate = "pyo3", wrappers = ["rastai-formats-python"], reason = "one owner: the Python binding crate" },
   { crate = "wasm-bindgen", wrappers = ["rastai-formats-wasm"], reason = "one owner: the WASM binding crate" },
   { crate = "keyring", wrappers = ["rastai-server"], reason = "one owner: rastai-server (secrets.rs)" },
+  # ring is rustls's crypto provider (M2-14), with rustls-webpki checking certificates through it; rastai-server calls
+  # its ChaCha20-Poly1305 directly, in secrets_file.rs only (M2-18, owner approval of 2026-10-15 on issue #74).
+  { crate = "ring", wrappers = [
+    "rustls",
+    "rustls-webpki",
+    "rastai-server",
+  ], reason = "one owner of our own: rastai-server (secrets_file.rs); rustls's crypto provider underneath" },
   { crate = "blake3", wrappers = ["rastai-formats"], reason = "one owner: rastai-formats (hashing.rs)" },
   { crate = "miniz_oxide", wrappers = ["rastai-formats"], reason = "one owner: rastai-formats (inflate, ADR-0037)" },
   { crate = "ed25519-dalek", wrappers = ["rastai-node"], reason = "one owner: rastai-node (identity.rs)" },

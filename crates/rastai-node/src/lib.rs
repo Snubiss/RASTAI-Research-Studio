@@ -6,6 +6,7 @@ pub mod error;
 pub mod handshake;
 pub mod hardware;
 pub mod heartbeat;
+pub mod hf_account;
 pub mod hf_cache;
 pub mod hub_client;
 pub mod identity;

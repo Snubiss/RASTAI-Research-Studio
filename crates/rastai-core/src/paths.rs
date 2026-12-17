@@ -67,6 +67,7 @@ const DESKTOP_WINDOW_FILE: &str = "desktop-window.json";
 const AUTH_FOLDER: &str = "auth";
 const OWNER_TOKEN_FILE: &str = "owner.token";
 const ENCRYPTED_SECRETS_FILE: &str = "secrets.enc";
+const SECRETS_KEY_FILE: &str = "secrets.key";
 
 // <data>
 const RASTAI_DB_FILE: &str = "rastai.db";
@@ -237,9 +238,14 @@ pub fn owner_token_path(paths: &DataPaths) -> PathBuf {
     paths.config.join(AUTH_FOLDER).join(OWNER_TOKEN_FILE)
 }
 
-/// `<config>/auth/secrets.enc`: the encrypted secret store on headless Linux (contracts 8.5).
+/// `<config>/auth/secrets.enc`: the encrypted secret store (contracts 8.5), the OS keychain's fallback.
 pub fn encrypted_secrets_path(paths: &DataPaths) -> PathBuf {
     paths.config.join(AUTH_FOLDER).join(ENCRYPTED_SECRETS_FILE)
+}
+
+/// `<config>/auth/secrets.key`, mode 0600: the key of `secrets.enc` (contracts 8.5).
+pub fn secrets_key_path(paths: &DataPaths) -> PathBuf {
+    paths.config.join(AUTH_FOLDER).join(SECRETS_KEY_FILE)
 }
 
 // ---- <data> ----
@@ -764,6 +770,7 @@ mod tests {
             (user_settings_path(&paths), "/r/config/settings.json"),
             (owner_token_path(&paths), "/r/config/auth/owner.token"),
             (encrypted_secrets_path(&paths), "/r/config/auth/secrets.enc"),
+            (secrets_key_path(&paths), "/r/config/auth/secrets.key"),
             (
                 chat_template_override_path(&paths, "abcdef012345"),
                 "/r/config/chat-templates/abcdef012345.jinja",
