@@ -17,14 +17,13 @@
 //! - Every `{reason}` is one of 8.5's fixed words, from keychain.rs or secrets_file.rs.
 //!
 //! **This version has no keychain** (keychain.rs, issue #322): `OsKeychain` is unavailable (`not_wired_in`), so the
-//! file holds every secret, none of the keychain codes can be raised, and the first write warns once with
+//! file holds every secret, none of the keychain codes can be raised, and every write warns once with
 //! `RRS-S4001`. The keychain rules run unchanged against the fake keychain of tests/secrets.rs.
 //!
 //! The file is read and rewritten whole under `file_lock`, a std mutex never held across an await, so writes are
 //! serialized. The keychain's calls are short and synchronous, as `keyring`'s are.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rastai_core::paths::DataPaths;
@@ -32,7 +31,7 @@ use rastai_diag::diagnostic::{Diagnostic, diagnostic};
 use rastai_diag::logger::log_diagnostic;
 use rastai_formats::commands::secret::SecretSummary;
 
-use crate::error::ServerError;
+use crate::error::{ServerError, server_error_diagnostic};
 use crate::keychain::{Keychain, KeychainFailure, OsKeychain};
 use crate::secrets_file::{FileSecrets, read_file_secrets, write_file_secrets};
 
@@ -50,17 +49,24 @@ const CODE_ONLY_FILE_CHECKED: &str = "RRS-S4008";
 const DELETE_COMMAND_ID: &str = "secret.delete";
 const LIST_COMMAND_ID: &str = "secret.list";
 
-/// The secret stores of one daemon: its keychain, the file's lock, and whether the fallback warning has been given.
+/// The secret stores of one daemon: its keychain and the file's lock.
 pub struct SecretStores {
     keychain: RwLock<Arc<dyn Keychain>>,
     file_lock: Mutex<()>,
-    fallback_warned: AtomicBool,
 }
 
-/// Where a write went, and the `RRS-S4001` warning when it was the daemon's first write to the file instead.
+/// Where a write went, and the `RRS-S4001` warning when it went to the file instead of the keychain.
 #[derive(Debug)]
 pub struct SecretWritten {
     pub store: &'static str,
+    pub warning: Option<Diagnostic>,
+}
+
+/// What an optional lookup found: the value, or none, with `RRS-S4005`/`RRS-S4006` when a refused or damaged file
+/// could not be read and the caller goes on without the secret.
+#[derive(Debug, PartialEq)]
+pub struct OptionalSecret {
+    pub value: Option<String>,
     pub warning: Option<Diagnostic>,
 }
 
@@ -91,7 +97,6 @@ pub fn new_secret_stores() -> SecretStores {
     SecretStores {
         keychain: RwLock::new(Arc::new(OsKeychain)),
         file_lock: Mutex::new(()),
-        fallback_warned: AtomicBool::new(false),
     }
 }
 
@@ -114,16 +119,36 @@ pub fn get_secret(stores: &SecretStores, paths: &DataPaths, name: &str) -> Resul
 }
 
 /// The secret's value for a caller that can go on without it (the HF token of a public model, `GetSecret`): a
-/// keychain that isn't answering while the file lacks the name is the same as no secret.
+/// keychain that isn't answering while the file lacks the name is the same as no secret, and so is a file that is
+/// refused or damaged, whose code the caller carries as a warning (contracts 8.5). A keychain that refuses still
+/// stops the call with `RRS-S4002`.
 pub fn get_optional_secret(
     stores: &SecretStores,
     paths: &DataPaths,
     name: &str,
-) -> Result<Option<String>, ServerError> {
-    match look_up(stores, paths, name)? {
-        Lookup::Found(value) => Ok(Some(value)),
-        Lookup::Absent | Lookup::MaybeInKeychain => Ok(None),
-    }
+) -> Result<OptionalSecret, ServerError> {
+    let found = match look_up(stores, paths, name) {
+        Ok(found) => found,
+        Err(error) if is_file_failure(&error) => {
+            return Ok(OptionalSecret {
+                value: None,
+                warning: Some(server_error_diagnostic(&error)),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let value = match found {
+        Lookup::Found(value) => Some(value),
+        Lookup::Absent | Lookup::MaybeInKeychain => None,
+    };
+    Ok(OptionalSecret { value, warning: None })
+}
+
+fn is_file_failure(error: &ServerError) -> bool {
+    matches!(
+        error,
+        ServerError::SecretFileTooOpen { .. } | ServerError::SecretFileUnusable { .. }
+    )
 }
 
 /// Stores the value in the keychain when it answers, then takes the name out of the file. Otherwise in the file. The
@@ -158,7 +183,7 @@ pub fn set_secret(
     write_file_secrets(paths, &secrets)?;
     Ok(SecretWritten {
         store: ENCRYPTED_FILE_STORE,
-        warning: fallback_warning(stores, failure),
+        warning: Some(fallback_warning(failure)),
     })
 }
 
@@ -291,15 +316,13 @@ fn only_file_checked(failure: KeychainFailure, command_id: &str) -> Option<Diagn
     Some(warning)
 }
 
-/// `RRS-S4001` the first time this daemon writes to the file instead of the keychain, and never again: the fallback
-/// is a standing fact, not news on every write. The daemon's log gets it too.
-fn fallback_warning(stores: &SecretStores, failure: KeychainFailure) -> Option<Diagnostic> {
-    if stores.fallback_warned.swap(true, Ordering::SeqCst) {
-        return None;
-    }
+/// `RRS-S4001` for a write that went to the file instead of the keychain. The daemon's log gets it too.
+// Contracts 8.5 and 10.3: every write that lands in the file carries one RRS-S4001, so each result says where the
+// secret went.
+fn fallback_warning(failure: KeychainFailure) -> Diagnostic {
     let warning = diagnostic(CODE_KEYCHAIN_FALLBACK, &[("reason", failure.reason())]);
     log_diagnostic(&warning, &[]);
-    Some(warning)
+    warning
 }
 
 fn lock_file(stores: &SecretStores) -> MutexGuard<'_, ()> {

@@ -29,7 +29,7 @@ use rastai_server::daemon::RunningDaemon;
 use rastai_server::events::bus::subscribe;
 use rastai_server::keychain::{Keychain, KeychainFailure};
 use rastai_server::nodes::node_hub::{GET_SECRET_LIFETIME_SECONDS, answer_get_secret};
-use rastai_server::secrets::{get_secret, replace_keychain};
+use rastai_server::secrets::{get_optional_secret, get_secret, replace_keychain};
 use rastai_store::index::journal::get_journal;
 use rastai_store::index::reads::{list_table_columns, list_table_rows, open_index_reader};
 use rastai_store::index::runs::{JobRow, RunRow};
@@ -274,15 +274,16 @@ async fn lookups_read_through_and_a_keychain_write_leaves_the_file() {
         [row("hf_token", "encrypted_file")]
     );
     // The keychain is back: the next write lands there and the file's copy goes.
-    assert!(set(&running, "hf_token", "newer-value").await.ok);
+    let landed = set(&running, "hf_token", "newer-value").await;
+    assert!(landed.ok && landed.diagnostics.is_empty(), "{:?}", landed.diagnostics);
     assert_eq!(stored_value(&running, "hf_token").as_deref(), Some("newer-value"));
     assert_eq!(
         listed(&run(&running, "secret.list", json!({})).await),
         [row("hf_token", "keychain")]
     );
     keychain.set_mode(FakeMode::NotAnswering);
-    let left = rastai_server::secrets::get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
-    assert_eq!(left, None, "no older copy is left in the file");
+    let left = get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
+    assert_eq!(left.value, None, "no older copy is left in the file");
     // Both stores hold a name only when the keychain went away after it was written there; the keychain's row is first.
     assert!(set(&running, "hf_token", "while-down").await.ok);
     keychain.set_mode(FakeMode::Answers);
@@ -296,9 +297,10 @@ async fn lookups_read_through_and_a_keychain_write_leaves_the_file() {
     remove_test_folder(&paths);
 }
 
-// Acceptance (#74): the fallback warns once with RRS-S4001.
+// Acceptance (#74): the fallback warns once with RRS-S4001. Contracts 8.5 and 10.3 settle "once": every write that
+// goes to the file carries exactly one, and a write the keychain takes carries none.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_fallback_to_the_file_warns_once_with_s4001() {
+async fn every_write_to_the_file_warns_once_with_s4001() {
     let paths = test_paths("sec-warn-once");
     let running = start_test_daemon(&paths).await;
     install_fake_keychain(&running, FakeMode::NotAnswering);
@@ -308,7 +310,8 @@ async fn the_fallback_to_the_file_warns_once_with_s4001() {
     let message = &first.diagnostics[0].message;
     assert!(message.contains("(not_answering)"), "{message}");
     let second = set(&running, "archive.mysql", SECRET_VALUE).await;
-    assert!(second.ok && second.diagnostics.is_empty(), "{:?}", second.diagnostics);
+    assert!(second.ok, "{:?}", second.diagnostics);
+    assert_eq!(warning_codes(&second), ["RRS-S4001"]);
     // Contracts 8.5: the listing says only the file was checked while the keychain isn't answering.
     let listing = run(&running, "secret.list", json!({})).await;
     assert_eq!(warning_codes(&listing), ["RRS-S4008"]);
@@ -324,10 +327,10 @@ async fn the_fallback_to_the_file_warns_once_with_s4001() {
     remove_test_folder(&paths);
 }
 
-// The production keychain of this version (none, issue #322): every secret goes to the file, the one warning says so
-// plainly, and a name the file lacks is missing, not "the keychain may hold it".
+// The production keychain of this version (none, issue #322): every secret goes to the file, each write's warning says
+// so plainly, and a name the file lacks is missing, not "the keychain may hold it".
 #[tokio::test(flavor = "multi_thread")]
-async fn without_a_keychain_the_file_holds_everything_and_says_why_once() {
+async fn without_a_keychain_the_file_holds_everything_and_says_why() {
     let paths = test_paths("sec-no-keychain");
     let running = start_test_daemon(&paths).await;
     let listing = run(&running, "secret.list", json!({})).await;
@@ -340,7 +343,8 @@ async fn without_a_keychain_the_file_holds_everything_and_says_why_once() {
     assert_eq!(warning_codes(&written), ["RRS-S4001"]);
     assert!(written.diagnostics[0].message.contains("(not_wired_in)"));
     let again = set(&running, "archive.objects", SECRET_VALUE).await;
-    assert!(again.ok && again.diagnostics.is_empty(), "{:?}", again.diagnostics);
+    assert!(again.ok, "{:?}", again.diagnostics);
+    assert_eq!(warning_codes(&again), ["RRS-S4001"]);
     assert_eq!(
         listed(&run(&running, "secret.list", json!({})).await),
         [
@@ -438,8 +442,8 @@ async fn a_silent_keychain_fails_only_a_caller_that_needs_the_value() {
     install_fake_keychain(&running, FakeMode::NotAnswering);
     let read = get_secret(&running.server.secrets, &paths, "hf_token").unwrap_err();
     assert_eq!(read.code(), "RRS-S4004");
-    let optional = rastai_server::secrets::get_optional_secret(&running.server.secrets, &paths, "hf_token");
-    assert_eq!(optional.unwrap(), None);
+    let optional = get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
+    assert_eq!((optional.value, optional.warning), (None, None));
     let open = run(&running, "hf.license.check", json!({"repo_id": OPEN_REPO})).await;
     assert_eq!(ok_result(&open)["accepted"], json!(true));
     let gated = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
@@ -596,6 +600,47 @@ async fn a_write_never_lands_while_the_file_is_refused() {
     std::fs::write(&secrets_path, &sealed).unwrap();
     assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(SECRET_VALUE));
     stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Round-3 decision of 2026-12-17: a missing secrets.enc is an empty store. A refused (S4005) or damaged (S4006) file
+// fails a caller that needs the value with its code; an optional caller (a public model's license check, GetSecret
+// for a download) goes on without the secret and carries the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_file_stops_a_caller_that_needs_the_secret_and_not_an_optional_one() {
+    let paths = test_paths("sec-bad-file-optional");
+    let (running, _hub) = daemon_with_fake_hub(&paths, Redirect::None).await;
+    let secrets_path = encrypted_secrets_path(&paths);
+    assert!(!secrets_path.exists());
+    assert_eq!(get_secret(&running.server.secrets, &paths, "hf_token").unwrap(), None);
+    assert!(set(&running, "hf_token", HF_TOKEN).await.ok);
+    insert_job(&running, ELSEWHERE_NODE_ID, "download", "running").await;
+    let sealed = std::fs::read(&secrets_path).unwrap();
+    for code in ["RRS-S4005", "RRS-S4006"] {
+        if code == "RRS-S4005" {
+            std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        } else {
+            std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&secrets_path, b"damaged").unwrap();
+        }
+        let needed = get_secret(&running.server.secrets, &paths, "hf_token").unwrap_err();
+        assert_eq!(needed.code(), code);
+        let optional = get_optional_secret(&running.server.secrets, &paths, "hf_token").unwrap();
+        assert_eq!(optional.value, None);
+        assert_eq!(optional.warning.unwrap().code, code);
+        let open = run(&running, "hf.license.check", json!({"repo_id": OPEN_REPO})).await;
+        assert_eq!(ok_result(&open)["accepted"], json!(true));
+        assert_eq!(warning_codes(&open), [code]);
+        let gated = run(&running, "hf.license.check", json!({"repo_id": GATED_REPO})).await;
+        assert_eq!(response_codes(&gated), [code]);
+        let answer = answer_get_secret(&running.server, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+        assert!(answer.value.is_empty() && answer.expires_unix_ms == 0);
+        assert_eq!(answer.diagnostic.unwrap().code, code);
+    }
+    std::fs::write(&secrets_path, &sealed).unwrap();
+    assert_eq!(stored_value(&running, "hf_token").as_deref(), Some(HF_TOKEN));
+    stop_test_daemon(running).await;
+    assert!(!everything_logged(&paths).contains(HF_TOKEN));
     remove_test_folder(&paths);
 }
 

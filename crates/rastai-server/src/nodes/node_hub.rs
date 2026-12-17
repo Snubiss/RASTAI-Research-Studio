@@ -206,14 +206,21 @@ pub fn answer_get_secret(server: &Server, node_id: &str, request: &GetSecretRequ
         );
         return refused_secret(&refusal);
     }
-    // Optional: a public model downloads without a token, so a keychain that isn't answering is no token here.
+    // Optional (contracts 4.9, 8.5): a public model downloads without a token, so a token never saved, a keychain that
+    // isn't answering, or a refused or damaged file is an empty value and the node goes on; a bad file's code comes
+    // with it so the download can say why a gated file then fails.
     match get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT) {
-        Ok(Some(value)) => GetSecretResponse {
-            value,
-            expires_unix_ms: now_unix_ms() + GET_SECRET_LIFETIME_SECONDS * MILLISECONDS_PER_SECOND,
-            diagnostic: None,
+        Ok(found) => match found.value {
+            Some(value) => GetSecretResponse {
+                value,
+                expires_unix_ms: now_unix_ms() + GET_SECRET_LIFETIME_SECONDS * MILLISECONDS_PER_SECOND,
+                diagnostic: None,
+            },
+            None => GetSecretResponse {
+                diagnostic: found.warning.as_ref().map(diagnostic_to_proto),
+                ..GetSecretResponse::default()
+            },
         },
-        Ok(None) => GetSecretResponse::default(),
         Err(error) => refused_secret(&server_error_diagnostic(&error)),
     }
 }

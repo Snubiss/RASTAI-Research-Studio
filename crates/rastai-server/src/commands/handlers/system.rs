@@ -94,7 +94,7 @@ pub(crate) async fn shutdown(
     Ok(sync_result(result_json(&result)))
 }
 
-/// Stores a secret under its name: the keychain when it answers, else `secrets.enc` with `RRS-S4001` the first time.
+/// Stores a secret under its name: the keychain when it answers, else `secrets.enc` with one `RRS-S4001`.
 /// A dry run stores nothing.
 pub(crate) async fn secret_set(
     context: &CommandContext<'_>,
@@ -119,9 +119,13 @@ pub(crate) async fn secret_delete(
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
     if context.dry_run {
-        let held = get_optional_secret(&server.secrets, &server.paths, &arguments.name)
-            .map_err(|error| server_failure(&error))?
-            .is_some();
+        // The real delete fails on a refused or damaged file, so its dry run does too.
+        let found = get_optional_secret(&server.secrets, &server.paths, &arguments.name)
+            .map_err(|error| server_failure(&error))?;
+        if let Some(warning) = found.warning {
+            return Err(vec![warning]);
+        }
+        let held = found.value.is_some();
         let result = SecretDeleteResult {
             name: arguments.name,
             removed: held,
@@ -182,14 +186,20 @@ pub(crate) async fn hf_license_check(
     arguments: HfLicenseCheckArgs,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
-    let token = get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT)
+    // Optional: a public model needs no token, so a refused or damaged file is carried as a warning, not a failure.
+    let found = get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT)
         .map_err(|error| server_failure(&error))?;
+    let token = found.value;
     let (endpoint, reports) = hub_endpoint(server, &context.journal_id);
     let repo_id = arguments.repo_id;
     let check = async move { check_license_with_hub(&endpoint, token.as_deref(), &repo_id).await };
     let (answer, ()) = tokio::join!(check, forward_egress_reports(server, reports));
     match answer {
-        Ok(result) => Ok(sync_result(result_json(&result))),
+        Ok(result) => {
+            let mut output = sync_result(result_json(&result));
+            output.warnings.extend(found.warning);
+            Ok(output)
+        }
         Err(LicenseFailure::NoToken) => Err(missing_token_failure(server)),
         Err(LicenseFailure::Refused(failure)) => Err(failure),
     }
