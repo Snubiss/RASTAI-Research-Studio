@@ -74,20 +74,25 @@ pub async fn dispatch(context: &CommandContext<'_>, arguments_json: &str) -> Res
         "plugin.list" => plugin::list(context, typed_arguments(command_id, arguments_json)?).await,
         // The M2 commands are honest L0 stubs until their handlers land (ADR-0017, plan M2-12).
         "system.hardware" | "system.env.list" | "system.env.install" | "system.doctor" | "system.bundle"
-        | "secret.set" | "secret.delete" | "secret.list" | "hf.login" | "hf.license.check" | "model.list"
-        | "model.inspect" | "model.download" => not_yet_available(context),
-        _ => dispatch_jobs_and_nodes(context, arguments_json).await,
+        | "model.list" | "model.inspect" | "model.download" => not_yet_available(context),
+        _ => dispatch_secrets_jobs_and_nodes(context, arguments_json).await,
     }
 }
 
-/// The rest of `dispatch`: the job, training and node commands, then the plugin host. Two matches in a row, each id
-/// in one of them, because one match of every arm is past clippy's cognitive-complexity limit (ADR-0023).
-async fn dispatch_jobs_and_nodes(
+/// The rest of `dispatch`: the secret and Hugging Face commands, the job, training and node commands, then the
+/// plugin host. Two matches in a row, each id in one of them, because one match of every arm is past clippy's
+/// cognitive-complexity limit (ADR-0023).
+async fn dispatch_secrets_jobs_and_nodes(
     context: &CommandContext<'_>,
     arguments_json: &str,
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let command_id = context.command.command_id.as_str();
     match command_id {
+        "secret.set" => system::secret_set(context, typed_arguments(command_id, arguments_json)?).await,
+        "secret.delete" => system::secret_delete(context, typed_arguments(command_id, arguments_json)?).await,
+        "secret.list" => system::secret_list(context, typed_arguments(command_id, arguments_json)?).await,
+        "hf.login" => system::hf_login(context, typed_arguments(command_id, arguments_json)?).await,
+        "hf.license.check" => system::hf_license_check(context, typed_arguments(command_id, arguments_json)?).await,
         "job.list" => job::list(context, typed_arguments(command_id, arguments_json)?).await,
         "job.get" => job::get(context, typed_arguments(command_id, arguments_json)?).await,
         "job.cancel" => job::cancel(context, typed_arguments(command_id, arguments_json)?).await,

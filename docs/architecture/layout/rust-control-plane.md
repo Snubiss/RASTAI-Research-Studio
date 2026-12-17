@@ -2790,6 +2790,7 @@ pub fn blob_response_headers(stored_media_type: &str, content_hash: &str) -> Vec
 | External | prost | Connect message encoding | `http/connect.rs` |
 | External | serde_json | Connect JSON, handler results | `http/connect_json.rs` |
 | External | keyring | OS keychain (§27, owner decision 1) | `secrets.rs` |
+| External | ring | ChaCha20-Poly1305 for `secrets.enc` (§27; owner approval of 2026-10-15 on issue #74) | `secrets_file.rs` |
 
 `ed25519-dalek` is not a dependency of this crate (contracts §2.5): the daemon key is loaded, and challenges signed and verified, by `rastai_node::identity`. `mysql_async` isn't either: only `rastai-archive` talks to MySQL, and this crate hands it credentials as plain values.
 

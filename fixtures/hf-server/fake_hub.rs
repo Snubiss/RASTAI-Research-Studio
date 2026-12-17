@@ -1,11 +1,12 @@
-//! A local fake of the Hugging Face Hub endpoints the node's downloader uses (layout rust-node-gateway-proto.md 7.9),
-//! served over plain HTTP on 127.0.0.1 so no test reaches the network. It answers the file listing
-//! (`GET /api/models/<repo>` and `GET /api/models/<repo>/revision/<revision>`) and file bytes
-//! (`GET /<repo>/resolve/<commit>/<file>`, with a Range request resumed as 206). Every request is recorded, so a test
+//! A local fake of the Hugging Face Hub endpoints the node's downloader and the daemon's sign-in use (layout
+//! rust-node-gateway-proto.md 7.9), served over plain HTTP on 127.0.0.1 so no test reaches the network. It answers the
+//! file listing (`GET /api/models/<repo>` and `GET /api/models/<repo>/revision/<revision>`, with `gated` and the
+//! license's `cardData`), file bytes (`GET` or `HEAD /<repo>/resolve/<revision>/<file>`, with a Range request resumed as
+//! 206) and the account of a token (`GET /api/whoami-v2`). Every request is recorded, so a test
 //! can check what was asked for and what was not. A file can answer with a redirect (a CDN, no Location, or a loop), as
 //! the Hub does for an LFS file; the CDN a redirect names is a second fake that serves the same files under `/fake-cdn/`.
 //!
-//! The tests include this file with `#[path]` (see tests/downloads.rs): it is test code, not part of the node. Names
+//! The tests include this file with `#[path]` (rastai-node's tests/downloads.rs, rastai-server's tests/secrets.rs): it is test code, not part of the node. Names
 //! are plain ASCII, so there is no percent-decoding here.
 #![allow(clippy::unwrap_used)]
 
@@ -25,6 +26,10 @@ const GIT_BLOB_ID_HEX_DIGITS: usize = 40;
 const MAIN_BRANCH: &str = "main";
 /// The path prefix a redirected file request lands on: the CDN fake serves the same files under it.
 const CDN_PATH_PREFIX: &str = "/fake-cdn";
+const WHOAMI_PATH: &str = "/api/whoami-v2";
+const BEARER_PREFIX: &str = "Bearer ";
+/// What the listing's `gated` says for a gated repository; the Hub says "auto" or "manual".
+const GATED_MODE: &str = "manual";
 
 /// How a file answers instead of with its bytes: with a 302, as the Hub does for an LFS file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,8 +118,28 @@ pub struct RecordedRequest {
     pub authorization: Option<String>,
 }
 
+/// A Hub account: the token that signs in as it, and its user name.
+#[derive(Clone)]
+struct FakeAccount {
+    token: String,
+    name: String,
+}
+
+/// The license a repository's model card names: `cardData.license`, and `cardData.license_link` when there is one.
+#[derive(Clone)]
+struct FakeLicense {
+    repo_name: String,
+    license: String,
+    license_link: Option<String>,
+}
+
 struct FakeState {
     repos: Vec<FakeRepo>,
+    accounts: Mutex<Vec<FakeAccount>>,
+    licenses: Mutex<Vec<FakeLicense>>,
+    /// When set, every request gets this status and nothing else: a busy Hub (429), a broken one (5xx), a redirect
+    /// with no Location (302).
+    forced_status: Mutex<Option<u16>>,
     /// This fake's own port, which a looping redirect names.
     port: u16,
     /// The port of the CDN fake that redirected files go to, when this fake redirects at all.
@@ -148,6 +173,9 @@ impl FakeHub {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(FakeState {
             repos,
+            accounts: Mutex::new(Vec::new()),
+            licenses: Mutex::new(Vec::new()),
+            forced_status: Mutex::new(None),
             port: address.port(),
             cdn_port,
             requests: Mutex::new(Vec::new()),
@@ -167,6 +195,37 @@ impl FakeHub {
 
     pub fn port(&self) -> u16 {
         self.address.port()
+    }
+
+    /// `GET /api/whoami-v2` with `Authorization: Bearer <token>` answers `{"name": <name>}` from now on; any other
+    /// token gets 401.
+    // Only rastai-server's tests/secrets.rs calls it; the node's tests compile this file too.
+    #[allow(dead_code)]
+    pub fn add_account(&self, token: &str, name: &str) {
+        let account = FakeAccount {
+            token: token.to_string(),
+            name: name.to_string(),
+        };
+        self.state.accounts.lock().unwrap().push(account);
+    }
+
+    /// The repository's listing names this license in `cardData`, with its link when one is given.
+    // Only rastai-server's tests/secrets.rs calls it; the node's tests compile this file too.
+    #[allow(dead_code)]
+    pub fn set_license(&self, repo_name: &str, license: &str, license_link: Option<&str>) {
+        let named = FakeLicense {
+            repo_name: repo_name.to_string(),
+            license: license.to_string(),
+            license_link: license_link.map(str::to_string),
+        };
+        self.state.licenses.lock().unwrap().push(named);
+    }
+
+    /// Every request gets `status` alone from now on (None goes back to normal answers).
+    // Only rastai-server's tests/secrets.rs calls it; the node's tests compile this file too.
+    #[allow(dead_code)]
+    pub fn answer_every_request_with(&self, status: Option<u16>) {
+        *self.state.forced_status.lock().unwrap() = status;
     }
 
     /// Every request so far, in the order the fake received them.
@@ -259,11 +318,26 @@ struct Answer {
     send_body_bytes: usize,
 }
 
+/// A HEAD answers like a GET with the same headers and no body.
 fn answer_for(request: &RecordedRequest, state: &FakeState) -> Answer {
-    if request.method != "GET" {
+    let mut answer = answer_for_get(request, state);
+    if request.method == "HEAD" {
+        answer.send_body_bytes = 0;
+    }
+    answer
+}
+
+fn answer_for_get(request: &RecordedRequest, state: &FakeState) -> Answer {
+    if request.method != "GET" && request.method != "HEAD" {
         return status_only(405);
     }
+    if let Some(status) = *state.forced_status.lock().unwrap() {
+        return status_only(status);
+    }
     let path = request.path.split('?').next().unwrap_or("");
+    if path == WHOAMI_PATH {
+        return whoami_answer(request, state);
+    }
     let path = match path.strip_prefix(CDN_PATH_PREFIX) {
         Some(rest) if rest.starts_with('/') => rest,
         _ => path,
@@ -291,17 +365,48 @@ fn listing_answer(listing: &str, request: &RecordedRequest, state: &FakeState) -
     if let Some(refused) = gate_status(repo, request, GateScope::Listing) {
         return status_only(refused);
     }
-    let body = listing_json(repo).to_string().into_bytes();
+    let license = find_license(state, repo_name);
+    let body = listing_json(repo, license.as_ref()).to_string().into_bytes();
     json_answer(body)
+}
+
+/// The account of the bearer token, or 401 for a token the fake doesn't know.
+fn whoami_answer(request: &RecordedRequest, state: &FakeState) -> Answer {
+    let token = request
+        .authorization
+        .as_deref()
+        .and_then(|value| value.strip_prefix(BEARER_PREFIX));
+    let accounts = state.accounts.lock().unwrap();
+    match accounts.iter().find(|account| Some(account.token.as_str()) == token) {
+        Some(account) => json_answer(json!({ "name": account.name, "type": "user" }).to_string().into_bytes()),
+        None => status_only(401),
+    }
+}
+
+fn find_license(state: &FakeState, repo_name: &str) -> Option<FakeLicense> {
+    let licenses = state.licenses.lock().unwrap();
+    licenses.iter().find(|named| named.repo_name == repo_name).cloned()
 }
 
 fn revision_is_known(repo: &FakeRepo, revision: &str) -> bool {
     revision.is_empty() || revision == MAIN_BRANCH || revision == repo.commit
 }
 
-fn listing_json(repo: &FakeRepo) -> Value {
+fn listing_json(repo: &FakeRepo, license: Option<&FakeLicense>) -> Value {
     let siblings: Vec<Value> = repo.files.iter().map(sibling_json).collect();
-    json!({ "sha": repo.commit, "siblings": siblings })
+    let gated = match repo.gated {
+        Some(_) => json!(GATED_MODE),
+        None => json!(false),
+    };
+    let mut listing = json!({ "sha": repo.commit, "siblings": siblings, "gated": gated });
+    if let Some(named) = license {
+        let mut card = json!({ "license": named.license });
+        if let Some(link) = &named.license_link {
+            card["license_link"] = json!(link);
+        }
+        listing["cardData"] = card;
+    }
+    listing
 }
 
 fn sibling_json(file: &FakeFile) -> Value {
@@ -332,7 +437,7 @@ fn file_answer(repo_name: &str, rest: &str, request: &RecordedRequest, state: &F
     let Some(repo) = find_repo(state, repo_name) else {
         return status_only(404);
     };
-    if commit != repo.commit {
+    if commit != repo.commit && commit != MAIN_BRANCH {
         return status_only(404);
     }
     if let Some(refused) = gate_status(repo, request, GateScope::File) {
@@ -524,6 +629,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         416 => "Range Not Satisfiable",
         _ => "Status",
     }

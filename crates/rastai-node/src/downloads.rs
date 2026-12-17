@@ -228,9 +228,9 @@ pub fn live_download_progress(job_id: &str, model_ref: &str, bytes_done: u64, by
     }
 }
 
-/// Where the Hugging Face token comes from. M2-18 fills this from `NodeHubService.GetSecret` (purpose `hf_download`) for
-/// one job, and the value never reaches job.json, a log or an event. Until then `NoHfToken` answers none, so only
-/// public repositories download.
+/// Where the Hugging Face token comes from. M2-17's second part fills this from `NodeHubService.GetSecret` (purpose
+/// `hf_download`, which the daemon answers since M2-18) for one job, and the value never reaches job.json, a log or an
+/// event. Until then `NoHfToken` answers none, so only public repositories download.
 pub trait HfTokenSource: Send + Sync {
     fn hf_token(&self) -> Option<String>;
 }
@@ -1085,7 +1085,7 @@ fn resolve_path(repo_id: &str, commit: &str, file_name: &str) -> String {
 
 /// Percent-encodes everything but letters, digits and `-._~`, and `/` when `keep_slash` is set, so a revision such as
 /// `refs/pr/1` becomes one path part.
-fn percent_encode(text: &str, keep_slash: bool) -> String {
+pub(crate) fn percent_encode(text: &str, keep_slash: bool) -> String {
     let mut encoded = String::new();
     for byte in text.bytes() {
         let plain =

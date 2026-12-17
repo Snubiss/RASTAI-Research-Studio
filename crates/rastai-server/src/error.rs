@@ -22,6 +22,12 @@ const CODE_NO_FREE_PORT: &str = "RRS-C1001";
 const CODE_OWNER_TOKEN_TOO_OPEN: &str = "RRS-C1008";
 const CODE_OWNER_TOKEN_UNUSABLE: &str = "RRS-C1010";
 const CODE_DATA_DIRECTORY_NOT_WRITABLE: &str = "RRS-S0004";
+const CODE_WRITE_FAILED: &str = "RRS-S3005";
+const CODE_KEYCHAIN_READ_REFUSED: &str = "RRS-S4002";
+const CODE_KEYCHAIN_DELETE_REFUSED: &str = "RRS-S4003";
+const CODE_KEYCHAIN_NOT_ANSWERING: &str = "RRS-S4004";
+const CODE_SECRET_FILE_TOO_OPEN: &str = "RRS-S4005";
+const CODE_SECRET_FILE_UNUSABLE: &str = "RRS-S4006";
 /// What `RRS-C0002` says a listen address should be.
 const LISTEN_ADDRESS_EXPECTED: &str = "an address of this machine and a port this user may open";
 
@@ -53,6 +59,21 @@ pub enum ServerError {
     Transport(TransportError),
     /// `daemon.key`, the embedded node's key or its pinned daemon keys can't be used (rastai-node, `RRS-N0006`).
     Node(NodeError),
+    /// The keychain refused to read the secret `name`: locked, or access denied. The lookup doesn't go on to
+    /// `secrets.enc`, which may hold an older copy (contracts 8.5). `reason` is the keychain's words, never a value.
+    KeychainReadRefused { name: String, reason: String },
+    /// The keychain refused to remove the secret `name`; nothing was removed.
+    KeychainDeleteRefused { name: String, reason: String },
+    /// The keychain service didn't answer, and `secrets.enc` doesn't hold `name`, which the keychain may.
+    KeychainNotAnswering { name: String, reason: String },
+    /// The keychain refused a write (`RRS-S3005` with its words, contracts 8.5).
+    KeychainWriteRefused { reason: String },
+    /// `secrets.enc` or `secrets.key` has a mode other than 0600; refused before it is read or written. `mode` is
+    /// its permission bits.
+    SecretFileTooOpen { path: PathBuf, mode: u32 },
+    /// `secrets.enc` or `secrets.key` can't be read or written: an I/O error, a damaged file, a decrypt that fails
+    /// authentication, or a missing key beside an existing `secrets.enc`. `reason` never holds a secret value.
+    SecretFileUnusable { path: PathBuf, reason: String },
 }
 
 impl ServerError {
@@ -69,6 +90,12 @@ impl ServerError {
             ServerError::Store(error) => error.code(),
             ServerError::Transport(error) => error.code(),
             ServerError::Node(error) => error.code(),
+            ServerError::KeychainReadRefused { .. } => CODE_KEYCHAIN_READ_REFUSED,
+            ServerError::KeychainDeleteRefused { .. } => CODE_KEYCHAIN_DELETE_REFUSED,
+            ServerError::KeychainNotAnswering { .. } => CODE_KEYCHAIN_NOT_ANSWERING,
+            ServerError::KeychainWriteRefused { .. } => CODE_WRITE_FAILED,
+            ServerError::SecretFileTooOpen { .. } => CODE_SECRET_FILE_TOO_OPEN,
+            ServerError::SecretFileUnusable { .. } => CODE_SECRET_FILE_UNUSABLE,
         }
     }
 }
@@ -104,6 +131,25 @@ pub fn server_error_diagnostic(error: &ServerError) -> Diagnostic {
         ServerError::Transport(transport_error) => transport_error_diagnostic(transport_error),
         ServerError::Node(node_error) => node_error_diagnostic(node_error),
         ServerError::NoFreePort { .. } | ServerError::Core(CoreError::HomeNotFound) => diagnostic(error.code(), &[]),
+        _ => secret_error_diagnostic(error),
+    }
+}
+
+/// The secret stores' errors (contracts 8.5), each naming the secret or the file it is about.
+fn secret_error_diagnostic(error: &ServerError) -> Diagnostic {
+    match error {
+        ServerError::KeychainReadRefused { name, reason }
+        | ServerError::KeychainDeleteRefused { name, reason }
+        | ServerError::KeychainNotAnswering { name, reason } => {
+            diagnostic(error.code(), &[("name", name), ("reason", reason)])
+        }
+        ServerError::KeychainWriteRefused { reason } => diagnostic(error.code(), &[("reason", reason)]),
+        ServerError::SecretFileTooOpen { path, .. } => diagnostic(error.code(), &[("path", &path_text(path))]),
+        ServerError::SecretFileUnusable { path, reason } => {
+            diagnostic(error.code(), &[("path", &path_text(path)), ("reason", reason)])
+        }
+        // Only the variants above reach here; server_error_diagnostic answers the rest.
+        _ => diagnostic(error.code(), &[]),
     }
 }
 
@@ -178,6 +224,54 @@ mod tests {
         assert_eq!(no_port.code(), "RRS-C1001");
         assert_eq!(not_writable.code(), "RRS-S0004");
         assert_eq!(bad_flag.code(), "RRS-C0002");
+    }
+
+    #[test]
+    fn the_secret_store_errors_have_their_codes_and_fill_their_placeholders() {
+        let path = PathBuf::from("/home/user/.config/rastai/auth/secrets.enc");
+        let name = "hf_token".to_string();
+        let reason = "locked or access denied".to_string();
+        let cases = [
+            (
+                ServerError::KeychainReadRefused {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                },
+                "RRS-S4002",
+            ),
+            (
+                ServerError::KeychainDeleteRefused {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                },
+                "RRS-S4003",
+            ),
+            (
+                ServerError::KeychainNotAnswering {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                },
+                "RRS-S4004",
+            ),
+            (
+                ServerError::KeychainWriteRefused { reason: reason.clone() },
+                "RRS-S3005",
+            ),
+            (
+                ServerError::SecretFileTooOpen {
+                    path: path.clone(),
+                    mode: 0o644,
+                },
+                "RRS-S4005",
+            ),
+            (ServerError::SecretFileUnusable { path, reason }, "RRS-S4006"),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code);
+            let shown = server_error_diagnostic(&error);
+            assert_eq!(shown.code, code);
+            assert!(!shown.message.contains('{'), "{}", shown.message);
+        }
     }
 
     #[test]

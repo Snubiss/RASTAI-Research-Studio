@@ -4,7 +4,7 @@
 //! M1-26 brought the fields startup and sign-in need; M1-27 the command registry, the settings layers that sit above
 //! the files, the idempotency locks and the port; M1-32 the plugin host; M1-30 the MCP sessions; M1-28 the bus, the
 //! daemon's own event log and the tailed runs; SEC-01 the plugin-host lock; M1-47 the daemon's identity, the node
-//! links and the scheduler. The gateway and the rest join with the tasks that build them.
+//! links and the scheduler; M2-18 the secret stores and the Hub that `hf.*` asks. The gateway and the rest join with the tasks that build them.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -18,9 +18,11 @@ use rastai_formats::describe::json_schema::json_schema_for;
 use rastai_formats::describe::registry::describe_all_types;
 use rastai_formats::describe::types::TypeDescription;
 use rastai_mcp::server::session::McpSession;
+use rastai_node::downloads::production_hub;
 use rastai_node::identity::NodeIdentity;
 use rastai_proto::commands::v1::CommandDescriptor;
 use rastai_store::store::Store;
+use rastai_transport::http_client::HttpTarget;
 use tokio::sync::{oneshot, watch};
 
 use crate::commands::journal::IdempotencyKeyLock;
@@ -30,6 +32,7 @@ use crate::http::sessions::AuthState;
 use crate::nodes::node_links::NodeLinks;
 use crate::plugin_host::load::PluginHost;
 use crate::scheduler::queue::{Scheduler, new_scheduler};
+use crate::secrets::{SecretStores, new_secret_stores};
 
 /// How many events the bus keeps for clients that reconnect (contracts 7.2 and 11.2).
 const BUS_BUFFER_SETTING: &str = "daemon.bus_buffer_events";
@@ -83,6 +86,11 @@ pub struct Server {
     pub nodes: NodeLinks,
     /// The job queue's wake-up and the job lock (scheduler/queue.rs).
     pub scheduler: Scheduler,
+    /// The OS keychain, then `<config>/auth/secrets.enc` (secrets.rs, contracts 8.5).
+    pub secrets: SecretStores,
+    /// The Hugging Face Hub that `hf.login` and `hf.license.check` ask: huggingface.co, or the loopback fake Hub a
+    /// test puts here (tests/secrets.rs), so no test reaches the network.
+    pub hf_hub: RwLock<HttpTarget>,
     /// Set to true to stop the daemon (`request_shutdown`): the signal handler and `system.shutdown` do. The
     /// listeners watch it.
     pub shutdown: watch::Sender<bool>,
@@ -145,6 +153,8 @@ pub fn build_server(parts: ServerParts) -> Server {
         identity,
         nodes,
         scheduler: new_scheduler(),
+        secrets: new_secret_stores(),
+        hf_hub: RwLock::new(production_hub()),
         shutdown,
     }
 }

@@ -1,23 +1,47 @@
-//! The `system` commands built so far (contracts 6.4): `system.status` and `system.shutdown`. The others
-//! (`system.doctor`, `system.hardware`, `system.env.*`, updates, crash reports) answer their area's "not available
-//! yet" code from dispatch.rs until their milestones.
+//! The `system` commands built so far (contracts 6.4): `system.status` and `system.shutdown`, and with them (layout
+//! 8.1) `secret.*` and `hf.*`. The others (`system.doctor`, `system.hardware`, `system.env.*`, updates, crash
+//! reports) answer their area's "not available yet" code from dispatch.rs until their milestones.
+//!
+//! `secret.*` goes through secrets.rs, which keeps the stores' order (contracts 8.5). `hf.login` asks the Hub whose
+//! account the token is before it stores it, and `hf.license.check` reads the token back and asks the Hub
+//! (platform flow 1.4). Both Hub calls go through rastai-node's `hf_account.rs` with an egress tag, and each report
+//! the tag sends becomes an ephemeral `egress.active` event on the bus while the call runs. No value reaches a
+//! result, a diagnostic or the log: the journal redacts the `secret` fields (commands/journal.rs).
 
 use rastai_core::commands::output::CommandOutput;
 use rastai_core::states::parse_job_state;
+use rastai_core::time::now_unix_ms;
 use rastai_core::versions::{
     API_PACKAGES, APP_VERSION, NODE_PROTOCOL_VERSION, PLUGIN_API_VERSION, WORKER_PROTOCOL_VERSION,
 };
 use rastai_diag::diagnostic::Diagnostic;
+use rastai_formats::commands::hf::{HfLicenseCheckArgs, HfLicenseCheckResult, HfLoginArgs, HfLoginResult};
 use rastai_formats::commands::result_json;
+use rastai_formats::commands::secret::{
+    SecretDeleteArgs, SecretDeleteResult, SecretListArgs, SecretListResult, SecretSetArgs, SecretSetResult,
+};
 use rastai_formats::commands::system::{
     SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
 };
-use rastai_proto::common::v1::JobState;
+use rastai_node::error::{NodeError, node_error_diagnostic};
+use rastai_node::hf_account::{
+    HF_API_EGRESS_PURPOSE, HubEndpoint, hf_whoami, license_page_link, probe_license_access, read_hub_license,
+};
+use rastai_proto::common::v1::{EventClass, JobState};
+use rastai_proto::events::v1::event_payload::Payload;
+use rastai_proto::events::v1::{BusEvent, EgressActive, EventPayload};
 use rastai_store::index::runs::JobFilter;
+use rastai_transport::http_client::{EgressReport, EgressTag};
+use tokio::sync::mpsc;
 
 use crate::commands::context::{CommandContext, sync_result};
 use crate::commands::handlers::job::read_jobs;
 use crate::commands::handlers::node::node_summaries;
+use crate::error::{ServerError, server_error_diagnostic};
+use crate::events::bus::publish;
+use crate::events::daemon_events::DAEMON_SOURCE;
+use crate::secrets::{HF_TOKEN_ACCOUNT, delete_secret, get_optional_secret, get_secret, list_secrets, set_secret};
+use crate::server_state::Server;
 use crate::shutdown::request_shutdown;
 
 /// The job states of a job whose process runs on (contracts 9.1), which a daemon stop leaves running.
@@ -28,6 +52,12 @@ const RUNNING_JOB_STATES: &[JobState] = &[
     JobState::Stopping,
     JobState::Lost,
 ];
+
+/// The fix a missing or rejected Hugging Face token points at (platform flow 1.4: "RRS-N3007 with fix hf.login").
+const HF_LOGIN_COMMAND_ID: &str = "hf.login";
+const EGRESS_ACTIVE_EVENT: &str = "egress.active";
+/// Reports a Hub call's tag can hold before the bus takes them; the transport drops any past it (its section 4.6).
+const EGRESS_REPORT_BUFFER: usize = 16;
 
 /// The daemon's versions and its nodes, the embedded one first.
 pub(crate) async fn status(
@@ -62,4 +92,258 @@ pub(crate) async fn shutdown(
     }
     let result = SystemShutdownResult { running_job_ids };
     Ok(sync_result(result_json(&result)))
+}
+
+/// Stores a secret under its name: the keychain when it answers, else `secrets.enc` with `RRS-S4001` the first time.
+/// A dry run stores nothing.
+pub(crate) async fn secret_set(
+    context: &CommandContext<'_>,
+    arguments: SecretSetArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let mut output = sync_result(result_json(&SecretSetResult {
+        name: arguments.name.clone(),
+    }));
+    if !context.dry_run {
+        let server = context.server;
+        let written = set_secret(&server.secrets, &server.paths, &arguments.name, &arguments.value)
+            .map_err(|error| server_failure(&error))?;
+        output.warnings.extend(written.warning);
+    }
+    Ok(output)
+}
+
+/// Removes a secret from both stores. A dry run says whether a store holds it and removes nothing.
+pub(crate) async fn secret_delete(
+    context: &CommandContext<'_>,
+    arguments: SecretDeleteArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let server = context.server;
+    if context.dry_run {
+        let held = get_optional_secret(&server.secrets, &server.paths, &arguments.name)
+            .map_err(|error| server_failure(&error))?
+            .is_some();
+        let result = SecretDeleteResult {
+            name: arguments.name,
+            removed: held,
+        };
+        return Ok(sync_result(result_json(&result)));
+    }
+    let deleted =
+        delete_secret(&server.secrets, &server.paths, &arguments.name).map_err(|error| server_failure(&error))?;
+    let mut output = sync_result(result_json(&SecretDeleteResult {
+        name: arguments.name,
+        removed: deleted.removed,
+    }));
+    output.warnings.extend(deleted.warning);
+    Ok(output)
+}
+
+/// Every secret's name and store, never a value.
+pub(crate) async fn secret_list(
+    context: &CommandContext<'_>,
+    _arguments: SecretListArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let server = context.server;
+    let listing = list_secrets(&server.secrets, &server.paths).map_err(|error| server_failure(&error))?;
+    let mut output = sync_result(result_json(&SecretListResult {
+        secrets: listing.secrets,
+    }));
+    output.warnings.extend(listing.warning);
+    Ok(output)
+}
+
+/// Asks the Hub whose account the token is, then stores it as `hf_token`. A token the Hub refuses is never stored.
+/// A dry run asks the Hub and stores nothing.
+pub(crate) async fn hf_login(
+    context: &CommandContext<'_>,
+    arguments: HfLoginArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let server = context.server;
+    let (endpoint, reports) = hub_endpoint(server, &context.journal_id);
+    let token = arguments.token;
+    let whoami = async move { hf_whoami(&endpoint, &token).await.map(|username| (username, token)) };
+    let (answer, ()) = tokio::join!(whoami, forward_egress_reports(server, reports));
+    let (username, token) = answer.map_err(|error| hub_failure(&error))?;
+    let mut output = sync_result(result_json(&HfLoginResult { username }));
+    if !context.dry_run {
+        let written = set_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT, &token)
+            .map_err(|error| server_failure(&error))?;
+        output.warnings.extend(written.warning);
+    }
+    Ok(output)
+}
+
+/// Whether the signed-in account may download a gated model: the metadata says if it is gated and which license it
+/// names, then a HEAD on one file asks the Hub. An ungated model needs no token, so its lookup is optional: a keychain
+/// that isn't answering never fails it. No token for a gated one is `RRS-N3007` with the fix `hf.login` (or
+/// `RRS-S4004` when a keychain that isn't answering may hold it); a 403 is `RRS-N3005`.
+pub(crate) async fn hf_license_check(
+    context: &CommandContext<'_>,
+    arguments: HfLicenseCheckArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let server = context.server;
+    let token = get_optional_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT)
+        .map_err(|error| server_failure(&error))?;
+    let (endpoint, reports) = hub_endpoint(server, &context.journal_id);
+    let repo_id = arguments.repo_id;
+    let check = async move { check_license_with_hub(&endpoint, token.as_deref(), &repo_id).await };
+    let (answer, ()) = tokio::join!(check, forward_egress_reports(server, reports));
+    match answer {
+        Ok(result) => Ok(sync_result(result_json(&result))),
+        Err(LicenseFailure::NoToken) => Err(missing_token_failure(server)),
+        Err(LicenseFailure::Refused(failure)) => Err(failure),
+    }
+}
+
+/// Why a license check stopped: no token for a gated model, or a diagnostic.
+enum LicenseFailure {
+    NoToken,
+    Refused(Vec<Diagnostic>),
+}
+
+impl From<Vec<Diagnostic>> for LicenseFailure {
+    fn from(failure: Vec<Diagnostic>) -> LicenseFailure {
+        LicenseFailure::Refused(failure)
+    }
+}
+
+/// A gated model needs the token. When the lookup that needs it fails (`RRS-S4002`, `RRS-S4004`), that is the
+/// answer; when no store holds it, `RRS-N3007` with the fix `hf.login`.
+fn missing_token_failure(server: &Server) -> Vec<Diagnostic> {
+    match get_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT) {
+        Err(error) => server_failure(&error),
+        Ok(_) => hub_failure(&NodeError::HfTokenRejected),
+    }
+}
+
+async fn check_license_with_hub(
+    endpoint: &HubEndpoint,
+    token: Option<&str>,
+    repo_id: &str,
+) -> Result<HfLicenseCheckResult, LicenseFailure> {
+    let license = read_hub_license(endpoint, token, repo_id)
+        .await
+        .map_err(|error| hub_failure(&error))?;
+    let license_url = if license.gated {
+        license_page_link(&license, repo_id)
+    } else {
+        license.license_link.clone()
+    };
+    let mut result = HfLicenseCheckResult {
+        repo_id: repo_id.to_string(),
+        accepted: true,
+        license: license.license.clone(),
+        license_url,
+    };
+    if !license.gated {
+        return Ok(result);
+    }
+    let Some(token) = token else {
+        return Err(LicenseFailure::NoToken);
+    };
+    result.accepted = probe_license_access(endpoint, token, repo_id)
+        .await
+        .map_err(|error| hub_failure(&error))?;
+    if !result.accepted {
+        let gated = NodeError::ModelGated {
+            repository: repo_id.to_string(),
+        };
+        return Err(hub_failure(&gated).into());
+    }
+    Ok(result)
+}
+
+/// The Hub as `hf.*` reaches it, with an egress tag whose reports `forward_egress_reports` takes, under the purpose of
+/// the daemon's own Hub API requests.
+fn hub_endpoint(server: &Server, subject_id: &str) -> (HubEndpoint, mpsc::Receiver<EgressReport>) {
+    let (reports, receiver) = mpsc::channel(EGRESS_REPORT_BUFFER);
+    let hub = server
+        .hf_hub
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let tag = EgressTag {
+        purpose: HF_API_EGRESS_PURPOSE.to_string(),
+        subject_id: subject_id.to_string(),
+        reports,
+    };
+    let endpoint = HubEndpoint { hub, egress: Some(tag) };
+    (endpoint, receiver)
+}
+
+/// Publishes each report as `egress.active` until the call holding the tag ends and drops it.
+async fn forward_egress_reports(server: &Server, mut reports: mpsc::Receiver<EgressReport>) {
+    while let Some(report) = reports.recv().await {
+        publish(&server.bus, egress_event(report));
+    }
+}
+
+/// The ephemeral event the egress badge reads (contracts 7.3).
+fn egress_event(report: EgressReport) -> BusEvent {
+    let subject_id = report.subject_id.clone();
+    let active = EgressActive {
+        purpose: report.purpose,
+        host: report.host,
+        subject_id: report.subject_id,
+    };
+    BusEvent {
+        bus_sequence: 0,
+        event_type: EGRESS_ACTIVE_EVENT.to_string(),
+        event_class: EventClass::Ephemeral as i32,
+        subject_id,
+        source: DAEMON_SOURCE.to_string(),
+        emitted_unix_ms: now_unix_ms(),
+        payload: Some(EventPayload {
+            payload: Some(Payload::EgressActive(active)),
+        }),
+    }
+}
+
+fn server_failure(error: &ServerError) -> Vec<Diagnostic> {
+    vec![server_error_diagnostic(error)]
+}
+
+/// A Hub failure as the command's diagnostic. A missing or rejected token points at `hf.login`; a license not
+/// accepted yet points at `hf.license.check` again, as its catalog entry says.
+fn hub_failure(error: &NodeError) -> Vec<Diagnostic> {
+    let mut failure = node_error_diagnostic(error);
+    if matches!(error, NodeError::HfTokenRejected) {
+        failure.fix_command_id = HF_LOGIN_COMMAND_ID.to_string();
+    }
+    vec![failure]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_egress_report_becomes_the_event_the_badge_reads() {
+        let report = EgressReport {
+            purpose: HF_API_EGRESS_PURPOSE.to_string(),
+            host: "huggingface.co".to_string(),
+            subject_id: "jrn_1".to_string(),
+        };
+        let event = egress_event(report);
+        assert_eq!(event.event_type, "egress.active");
+        assert_eq!(event.event_class, EventClass::Ephemeral as i32);
+        let Some(Payload::EgressActive(active)) = event.payload.and_then(|payload| payload.payload) else {
+            panic!("not an egress.active payload");
+        };
+        assert_eq!(active.purpose, HF_API_EGRESS_PURPOSE);
+        assert_eq!(active.host, "huggingface.co");
+    }
+
+    #[test]
+    fn a_missing_token_points_at_hf_login() {
+        let failure = hub_failure(&NodeError::HfTokenRejected);
+        assert_eq!(failure[0].code, "RRS-N3007");
+        assert_eq!(failure[0].fix_command_id, "hf.login");
+        let busy = hub_failure(&NodeError::HubUnavailable {
+            request: "whoami".to_string(),
+            reason: "it answered 429".to_string(),
+        });
+        assert_eq!(busy[0].code, "RRS-N3014");
+        assert!(busy[0].fix_command_id.is_empty());
+    }
 }

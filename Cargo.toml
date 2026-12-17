@@ -91,6 +91,9 @@ pyo3 = "=0.29.2"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "=1.0.10"
+# ChaCha20-Poly1305 for <config>/auth/secrets.enc, only in rastai-server's secrets_file.rs (M2-18, owner approval of
+# 2026-10-15 on issue #74). The version rustls's provider already brought into Cargo.lock, so the lock gains no copy.
+ring = "=0.17.14"
 # Pinned to an exact version by the PR that first adds each one (it reads the version from crates.io then):
 # tower, tokenizers, minijinja, keyring, wasm-bindgen, tauri, tauri-build,
 # tauri-plugin-updater, mysql_async (default-features = false, features = ["default-rustls-ring"]; M11).
@@ -180,6 +183,8 @@ ed25519-dalek        = { category = "security", reason = "node and daemon identi
 tokenizers           = { category = "compatibility", reason = "Hugging Face tokenizers", users = ["rastai-gateway"] }
 minijinja            = { category = "compatibility", reason = "chat templates", users = ["rastai-gateway"] }
 keyring              = { category = "security", reason = "OS keychain", users = ["rastai-server"] }
+# rastai-server's secrets_file.rs alone: the AEAD of secrets.enc. rastai-transport reaches ring only through rustls.
+ring                 = { category = "security", reason = "ChaCha20-Poly1305 for secrets.enc", users = ["rastai-server"] }
 mysql_async          = { category = "compatibility", reason = "MySQL client for the long-term archive", users = [
   "rastai-archive",
 ] }
