@@ -9,10 +9,13 @@ encoder node (contracts 5.2). Each node's output is an observation point named b
 hook in the pass's ForwardContext sees every point in graph order and may edit the tensor the graph goes on with. An op
 with extra outputs (attention's head outputs and patterns) passes its sibling points to the hook inside its own forward,
 before the node's point. A node's `observe` covers only its own output; its sibling points are emitted whenever the
-pass has a hook. The decoder-only parts of the layout's interface (final_norm, unembed, prepare) join with the decoder
-graphs (M2-05); placement is applied by apply_placement (M6) from the spec's `placement{}` field, which Python never
-plans (contracts 2.4 rule 10).
+pass has a hook. A dynamic pass with KV caches in its context advances them once it is over (caches/). The
+decoder-only parts of the layout's interface (final_norm, unembed, prepare) join with the decoder graphs (M2-05);
+placement is applied by apply_placement (M6) from the spec's `placement{}` field, which Python never plans (contracts
+2.4 rule 10).
 """
+
+from dataclasses import replace
 
 import torch
 from rastai_formats.generated.model import GraphNode, ModelSpec
@@ -44,9 +47,14 @@ class CompiledModel(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Every graph node's output by node id. With a hook in `context`, each observed output goes through it before
         the graph's later steps read it, so an edit at a point reaches every node after it. A pass without a context
-        runs the default one (SDPA, nothing captured, no hook)."""
+        runs the default one (SDPA, nothing captured, no hook).
+
+        The pass gets its own empty `pass_tables`, so tables never carry over from an earlier pass that used the same
+        context; the copy shares everything else (the caches, the hook, the auxiliary loss list). With caches, a
+        dynamic pass advances them by its token count once every layer has written."""
         if context is None:
             context = ForwardContext()
+        context = replace(context, pass_tables={})
         outputs: dict[str, torch.Tensor] = {}
         for step, op_module in zip(self.graph_steps, self.op_modules, strict=True):
             step_inputs = [read_step_input(source, input_sequence, outputs) for source in step.inputs]
@@ -54,6 +62,9 @@ class CompiledModel(nn.Module):
             if is_observed(step.node) and context.hook is not None:
                 output = context.hook.at_point(step.node.node_id, output)
             outputs[step.node.node_id] = output
+        if context.caches is not None and context.decode_position is None:
+            # The model's input is one token sequence, [batch, length], so its length is the pass's token count.
+            context.caches.advance(input_sequence.shape[1])
         return outputs
 
     def point_names(self) -> list[str]:

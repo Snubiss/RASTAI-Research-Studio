@@ -51,23 +51,36 @@ def sdpa_backend_pin(kernel: str) -> list[SDPBackend] | None:
 
 
 def run_attention(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, kernel: str, mask: torch.Tensor | None = None
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kernel: str,
+    mask: torch.Tensor | None = None,
+    is_causal: bool = False,
 ) -> torch.Tensor:
     """Attention over [batch, heads, length, head_size] tensors with the chosen kernel. The key and value heads may be
     fewer than the query heads (grouped-query attention); the query heads of one group share a key head.
 
     `mask` is an additive float mask broadcast to the score matrix (a causal mask, or ALiBi's bias), so a masked
-    position holds negative infinity. The eager path and the SDPA paths compute the same function; they differ in
-    rounding, which is why the kernel is pinned for exact replay.
+    position holds negative infinity. `is_causal` asks SDPA for its own causal mask instead, which lets it pick a
+    kernel that never reads a mask; it is for the SDPA kernels only, with no `mask`, and the queries and keys must be
+    the same positions. The eager path and the SDPA paths compute the same function; they differ in rounding, which is
+    why the kernel is pinned for exact replay.
     """
     check_kernel_name(kernel)
     if kernel == KERNEL_EAGER:
+        if is_causal:
+            raise ValueError("is_causal is for the SDPA kernels; the eager kernel takes an explicit mask")
         return eager_attention(query, key, value, mask)
     backends = sdpa_backend_pin(kernel)
     if backends is None:
-        return functional.scaled_dot_product_attention(query, key, value, attn_mask=mask, enable_gqa=True)
+        return functional.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask, is_causal=is_causal, enable_gqa=True
+        )
     with sdpa_kernel(backends):
-        return functional.scaled_dot_product_attention(query, key, value, attn_mask=mask, enable_gqa=True)
+        return functional.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask, is_causal=is_causal, enable_gqa=True
+        )
 
 
 def eager_attention(
