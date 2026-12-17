@@ -111,10 +111,7 @@ pub fn get_secret(stores: &SecretStores, paths: &DataPaths, name: &str) -> Resul
     match look_up(stores, paths, name)? {
         Lookup::Found(value) => Ok(Some(value)),
         Lookup::Absent => Ok(None),
-        Lookup::MaybeInKeychain => Err(ServerError::KeychainNotAnswering {
-            name: name.to_string(),
-            reason: KeychainFailure::NotAnswering.reason(),
-        }),
+        Lookup::MaybeInKeychain => Err(ServerError::KeychainNotAnswering { name: name.to_string() }),
     }
 }
 
@@ -309,11 +306,8 @@ fn only_file_checked(failure: KeychainFailure, command_id: &str) -> Option<Diagn
     if failure.is_unavailable() {
         return None;
     }
-    let warning = diagnostic(
-        CODE_ONLY_FILE_CHECKED,
-        &[("reason", failure.reason()), ("command_id", command_id)],
-    );
-    Some(warning)
+    // Contracts 8.5: RRS-S4008 has no `{reason}`; its one cause is the keychain not answering.
+    Some(diagnostic(CODE_ONLY_FILE_CHECKED, &[("command_id", command_id)]))
 }
 
 /// `RRS-S4001` for a write that went to the file instead of the keychain. The daemon's log gets it too.
