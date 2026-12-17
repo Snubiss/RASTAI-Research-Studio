@@ -19,10 +19,13 @@ What the fake can do, per file or per repository:
 - **List a wrong SHA-256** (`listed_sha256`): the client's hash check must refuse the file.
 - **Gate a repository** (`gated`): 401 or 403 unless the request carries the granted bearer token. With `resolve_only`
   the listing answers 200 and only the file requests are gated, as the real Hub does for a gated repository.
-- **Redirect a file** (`redirect`, one of `Redirect::None`, `ToCdn`, `NoLocation`, `LoopsToItself`): `ToCdn` answers 302
-  to a second fake on its own port (built with `FakeHub::start_with_cdn`), which serves the same files under
-  `/fake-cdn/`; the CDN fake records its own requests. `NoLocation` answers 302 with no Location header, and
-  `LoopsToItself` answers 302 to the file's own address, so a client that follows redirects never ends.
+- **Redirect a file** (`redirect`, one of `Redirect::None`, `ToCdn`, `NoLocation`, `LoopsToItself`, `PathToCommit`):
+  `ToCdn` answers 302 to a second fake on its own port (built with `FakeHub::start_with_cdn`), which serves the same
+  files under `/fake-cdn/`; the CDN fake records its own requests. `NoLocation` answers 302 with no Location header,
+  and `LoopsToItself` answers 302 to the file's own address, so a client that follows redirects never ends.
+  `PathToCommit` answers a request at `main` with a 302 whose Location is only a path, the same file at the
+  repository's commit, before the gate is checked (as a renamed repository answers); at the commit the file answers
+  itself, gate and all.
 - **Send a wrong Content-Range** (`wrong_content_range`): a 206 whose range starts one byte late.
 - **Answer every request with one status** (`answer_every_request_with`): a busy Hub (429), a broken one (5xx), or a
   302 with no Location, for whatever is asked.

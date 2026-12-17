@@ -1,18 +1,18 @@
 //! The in-house Hugging Face Hub client (contracts 2.5; layout rust-node-gateway-proto.md 7.9): the downloader core of
-//! M2-17, part 1. `download_model` lists a repository at a revision, then fetches each file into the cache's `blobs/` as
-//! `<name>.incomplete`, resuming from that file's length with a Range request after an interruption. An LFS file is
+//! M2-17, part 1. `download_model` lists a repository at a revision, then fetches each file into the cache's `blobs/`
+//! as `<name>.incomplete`, resuming from that file's length with a Range request after an interruption. An LFS file is
 //! checked against its SHA-256 and renamed to its blob name, and the snapshot link is made. The per-file lock is
 //! huggingface_hub's, so a Rastai job and a notebook downloading the same file take turns instead of writing one
 //! `.incomplete` together.
 //!
-//! The Hub's HTTP comes through rastai-transport's `http_client`, the one HTTP wrapper. A file's answer may redirect to a
-//! CDN host (the Hub does for LFS files); the CDN request has its own egress tag and never carries the token. The token
-//! comes in through `HfTokenSource`; this module never stores it.
+//! The Hub's HTTP comes through rastai-transport's `http_client`, the one HTTP wrapper. A file's answer may redirect to
+//! a CDN host (the Hub does for LFS files); the CDN request has its own egress tag and never carries the token. The
+//! token comes in through `HfTokenSource`; this module never stores it.
 //!
 //! Not in this module yet (M2-17 part 2, after M2-18): the node-native `download` job (`JobKind::Download`), the
-//! production `HF_HUB_OFFLINE` reader that job uses, the `download.progress` the job publishes on WatchLive (the observer
-//! below is built and not yet driven by a job), the RRS-N3010 note on a job, `download.finished`, and `GetSecret` filling
-//! `HfTokenSource` (until then `NoHfToken` answers none).
+//! production `HF_HUB_OFFLINE` reader that job uses, the `download.progress` the job publishes on WatchLive (the
+//! observer below is built and not yet driven by a job), the RRS-N3010 note on a job, `download.finished`, and
+//! `GetSecret` filling `HfTokenSource` (until then `NoHfToken` answers none).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -58,7 +58,7 @@ pub const HF_HUB_OFFLINE_VARIABLE: &str = "HF_HUB_OFFLINE";
 /// The words huggingface_hub accepts as "on" in HF_HUB_OFFLINE.
 const OFFLINE_WORDS: &[&str] = &["1", "on", "yes", "true"];
 /// The most redirects one request follows. The Hub answers a file with one redirect to its CDN, so this is generous.
-const HF_REDIRECT_LIMIT: u32 = 5;
+pub(crate) const HF_REDIRECT_LIMIT: u32 = 5;
 /// Progress is published at the start, at the end, and once per this many bytes between them. One event per HTTP
 /// chunk would be hundreds of thousands for a multi-gigabyte file.
 const HF_PROGRESS_STEP_BYTES: u64 = 1024 * 1024;
@@ -119,8 +119,8 @@ pub fn production_retry_policy() -> RetryPolicy {
     }
 }
 
-/// Everything a download needs that is not the request: where the Hub is, where the cache is, the settings and the retry
-/// and lock waits. The token is not here: it comes from the `HfTokenSource` each download is given.
+/// Everything a download needs that is not the request: where the Hub is, where the cache is, the settings and the
+/// retry and lock waits. The token is not here: it comes from the `HfTokenSource` each download is given.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     /// Where the Hub answers: `production_hub()` in a running node, a loopback fake in tests.
@@ -370,8 +370,8 @@ fn check_location_answer(location: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads a model into the hub cache: lists it, checks the disk, then fetches each file under its lock and links
-/// the snapshot. Each file already in `blobs/` is only linked. An error keeps what was downloaded, so a later job resumes.
+/// Downloads a model into the hub cache: lists it, checks the disk, then fetches each file under its lock and links the
+/// snapshot. Each file already in `blobs/` is only linked. An error keeps what was downloaded, so a later job resumes.
 pub async fn download_model(
     request: &DownloadRequest,
     options: &DownloadOptions,
@@ -523,18 +523,18 @@ fn revision_or_main(revision: &str) -> &str {
 
 /// Who the Hub is for this download: its address, the egress tag its requests report under, and the token. The token
 /// is sent to the Hub only, never to another host a redirect names. The struct has no Debug, so a log can't print it.
-struct HubAccess {
-    hub: HttpTarget,
-    egress: Option<EgressTag>,
-    token: Option<String>,
+pub(crate) struct HubAccess {
+    pub(crate) hub: HttpTarget,
+    pub(crate) egress: Option<EgressTag>,
+    pub(crate) token: Option<String>,
 }
 
 /// One request's destination: where it goes, its path, and the egress tag that reports it.
 #[derive(Clone)]
-struct Route {
-    target: HttpTarget,
-    path: String,
-    egress: Option<EgressTag>,
+pub(crate) struct Route {
+    pub(crate) target: HttpTarget,
+    pub(crate) path: String,
+    pub(crate) egress: Option<EgressTag>,
 }
 
 /// What one file's download needs, in one value so the helpers take two arguments, not nine.
@@ -865,10 +865,10 @@ fn is_redirect(status: u16) -> bool {
     )
 }
 
-/// The route a redirect names. A path alone stays on the same host; an absolute https URL goes to its host, with the CDN
-/// egress tag when that host isn't the Hub. An address Rastai doesn't follow is refused as RRS-N3001, which the retry
-/// loop doesn't try again: the Hub would name the same address next time.
-fn route_for_location(access: &HubAccess, current: &Route, location: &str) -> Result<Route, NodeError> {
+/// The route a redirect names. A path alone stays on the same host; an absolute https URL goes to its host, with the
+/// CDN egress tag when that host isn't the Hub. An address Rastai doesn't follow is refused as RRS-N3001, which the
+/// retry loop doesn't try again: the Hub would name the same address next time.
+pub(crate) fn route_for_location(access: &HubAccess, current: &Route, location: &str) -> Result<Route, NodeError> {
     if location.starts_with('/') {
         return Ok(Route {
             target: current.target.clone(),
@@ -1101,8 +1101,8 @@ pub(crate) fn percent_encode(text: &str, keep_slash: bool) -> String {
     encoded
 }
 
-/// A full disk (the operating system's StorageFull) gets its own code, RRS-S3002; the partial file stays, so a later job
-/// resumes it once space is freed. Any other failure keeps the cache folder's code.
+/// A full disk (the operating system's StorageFull) gets its own code, RRS-S3002; the partial file stays, so a later
+/// job resumes it once space is freed. Any other failure keeps the cache folder's code.
 fn cache_error(path: &Path, error: io::Error) -> NodeError {
     if error.kind() == io::ErrorKind::StorageFull {
         return NodeError::Store(StoreError::DiskFull {
