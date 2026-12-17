@@ -32,7 +32,7 @@ VOCABULARY_SIZE = 32
 MAX_LENGTH = 64
 SLIDING_WINDOW = 4
 DUPLICATE_PATH_CODE = "RRS-E2005"
-UNBOUND_TIED_CODE = "RRS-M0005"
+VALUE_FORM_CODE = "RRS-E2006"
 MODEL_FIXTURES = Path("documents") / "rastai.model" / "valid"
 
 
@@ -215,10 +215,83 @@ def test_a_tied_unembedding_is_bound_to_the_embedding_at_compile(fixtures_folder
         assert model(tokens()).shape == (BATCH_SIZE, LENGTH, VOCABULARY_SIZE)
 
 
-def test_a_tied_unembedding_without_a_matching_embedding_stays_unbound(fixtures_folder) -> None:
+def test_a_tied_unembedding_with_no_embedding_of_its_shape_is_refused_at_compile(fixtures_folder) -> None:
+    """The vocabulary sizes differ, so nothing can be tied: refused when compiled, not on the first pass."""
     document = read_document(fixtures_folder, "tiny_gemma3.rrsmodel")
-    document["graph"]["nodes"][0]["attributes"]["vocab_size"] = VOCABULARY_SIZE + 1
-    model = compile_model(validated(document), "cpu", DTYPE)
-    with torch.inference_mode(), pytest.raises(ModelError) as raised:
-        model(tokens())
-    assert raised.value.code == UNBOUND_TIED_CODE
+    document["graph"]["nodes"][-1]["attributes"]["vocab_size"] = VOCABULARY_SIZE + 8
+    with pytest.raises(ModelError) as raised:
+        compile_model(validated(document), "cpu", DTYPE)
+    assert raised.value.code == VALUE_FORM_CODE
+    assert "no embedding of that shape" in raised.value.message
+
+
+def test_a_tied_unembedding_with_two_embeddings_of_its_shape_is_refused(fixtures_folder) -> None:
+    """Two [32, 16] embeddings summed into the stream: which one the tie means can't be told."""
+    document = read_document(fixtures_folder, "tiny_gemma3.rrsmodel")
+    nodes = document["graph"]["nodes"]
+    nodes.insert(0, {"node_id": "aux_embed", "op": "embedding", "attributes": {"vocab_size": 32, "embedding_size": 16}})
+    nodes.insert(2, {"node_id": "embed_sum", "op": "residual_add", "attributes": {}})
+    for edge in document["graph"]["edges"]:
+        if edge["from_node"] == "embed":
+            edge["from_node"] = "embed_sum"
+    document["graph"]["edges"] += [
+        {"from_node": "aux_embed", "to_node": "embed_sum", "to_input": 0},
+        {"from_node": "embed", "to_node": "embed_sum", "to_input": 1},
+    ]
+    document["inputs"] = [
+        {"name": "tokens", "range": {"start": 0, "end": 8}, "encoder_node": "embed"},
+        {"name": "aux_tokens", "range": {"start": 0, "end": 8}, "encoder_node": "aux_embed"},
+    ]
+    with pytest.raises(ModelError) as raised:
+        compile_model(validated(document), "cpu", DTYPE)
+    assert raised.value.code == VALUE_FORM_CODE
+    assert "2 embeddings of that shape (aux_embed, embed)" in raised.value.message
+
+
+@pytest.mark.parametrize("setting", [{"train_mode": "freeze"}, {"train_mode": "lora"}, {"observe": False}])
+def test_a_train_mode_or_observe_on_a_block_instance_is_refused(fixtures_folder, setting) -> None:
+    """Until the owner decides what they mean on an instance, they are refused, never silently dropped."""
+    document = read_document(fixtures_folder, "block_residual.rrsmodel")
+    document["graph"]["nodes"][1].update(setting)
+    with pytest.raises(ModelError) as raised:
+        compile_model(validated(document), "cpu", DTYPE)
+    assert raised.value.code == VALUE_FORM_CODE
+    assert "isn't supported yet" in raised.value.message and "decoder_layer" in raised.value.message
+
+
+def test_a_block_instance_with_the_default_settings_compiles(fixtures_folder) -> None:
+    document = read_document(fixtures_folder, "block_residual.rrsmodel")
+    document["graph"]["nodes"][1].update({"train_mode": "train", "observe": True})
+    compile_model(validated(document), "cpu", DTYPE)
+
+
+def dotted_neighbour(document: dict, node_id: str) -> dict:
+    """`document` with a top-level rms_norm named `node_id` between the block instance and the final norm."""
+    document["graph"]["nodes"].insert(2, {"node_id": node_id, "op": "rms_norm", "attributes": {"size": 16}})
+    document["graph"]["edges"] = [
+        {"from_node": "embed", "to_node": "layers"},
+        {"from_node": "layers", "to_node": node_id},
+        {"from_node": node_id, "to_node": "final_norm"},
+        {"from_node": "final_norm", "to_node": "head"},
+    ]
+    return document
+
+
+def test_a_parameter_name_two_nodes_share_is_refused(fixtures_folder) -> None:
+    """The stamped attention's query norm and a top-level node `layers.0.attn.query_norm` both give
+    `layers.0.attn.query_norm.weight`, though every path is unique."""
+    document = read_document(fixtures_folder, "block_residual.rrsmodel")
+    document["blocks"]["decoder_layer"]["nodes"][1]["attributes"]["qk_norm"] = True
+    with pytest.raises(ModelError) as raised:
+        compile_model(validated(dotted_neighbour(document, "layers.0.attn.query_norm")), "cpu", DTYPE)
+    assert raised.value.code == DUPLICATE_PATH_CODE
+    assert "layers.0.attn.query_norm.weight" in raised.value.message
+
+
+def test_an_observation_point_name_two_nodes_share_is_refused(fixtures_folder) -> None:
+    """A node `layers.0.attn.head_outputs` has the name of the stamped attention's head outputs point."""
+    document = read_document(fixtures_folder, "block_residual.rrsmodel")
+    with pytest.raises(ModelError) as raised:
+        compile_model(validated(dotted_neighbour(document, "layers.0.attn.head_outputs")), "cpu", DTYPE)
+    assert raised.value.code == DUPLICATE_PATH_CODE
+    assert "observation point name layers.0.attn.head_outputs" in raised.value.message

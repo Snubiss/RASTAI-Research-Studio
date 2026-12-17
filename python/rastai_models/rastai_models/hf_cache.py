@@ -6,8 +6,12 @@ the order `hf_cache_dir` in rastai-core uses. A repository `<org>/<name>` lives 
 `refs/<revision>` holding the commit a branch or tag names and `snapshots/<commit>/` holding the files (rastai-node's
 hf_cache.rs writes the same layout). A revision that is a commit has no ref file and names its snapshot directly.
 
-The repository id, the revision and a ref file's text all become parts of a path, so each must be plain names: no
-`..`, no root, no empty part. Anything else, like a model that isn't there, is RRS-M2001.
+The repository id, the revision and a ref file's text all become parts of a path, so each must be a safe relative
+name, by the rule rastai-node's `is_safe_relative_name` applies to the same names: no root, no `..`, no leading `.`,
+no backslash, at least one part; an empty part or a `.` after the first part is skipped, as Rust's
+`Path::components` skips it. Two refusals are this side's own: a NUL, which no path can hold, and a `:`, which on
+Windows names a drive or a stream (Rust refuses only the drive form, and only on Windows). Anything else, like a model
+that isn't there, is RRS-M2001.
 """
 
 import os
@@ -31,7 +35,10 @@ DEFAULT_REVISION = "main"
 NAME_SEPARATOR = "/"
 # A repository id is `<name>` or `<org>/<name>`.
 MAX_REPOSITORY_PARTS = 2
-NOT_PLAIN_NAMES = ("", ".", "..")
+PARENT_PART = ".."
+CURRENT_PART = "."
+# Never safe in a name: a backslash is a separator on Windows, a NUL ends a path, a `:` names a drive or a stream.
+REFUSED_CHARACTERS = ("\\", "\x00", ":")
 
 
 def hf_cache_folder() -> Path:
@@ -85,10 +92,15 @@ def is_repository_id(repo_id: str) -> bool:
 
 
 def is_plain_relative_name(name: str) -> bool:
-    """Relative, with no `..`, `.` or empty part, no backslash and no NUL: safe to join under a folder."""
-    if "\\" in name or "\x00" in name or name.startswith(NAME_SEPARATOR):
+    """Safe to join under a folder, by rastai-node's is_safe_relative_name rule (see the module docstring)."""
+    if any(character in name for character in REFUSED_CHARACTERS):
         return False
-    return all(part not in NOT_PLAIN_NAMES for part in name.split(NAME_SEPARATOR))
+    parts = name.split(NAME_SEPARATOR)
+    # A leading "" is a root and a leading "." is Rust's CurDir component; both are refused there.
+    if parts[0] in ("", CURRENT_PART):
+        return False
+    kept_parts = [part for part in parts if part not in ("", CURRENT_PART)]
+    return PARENT_PART not in kept_parts and len(kept_parts) > 0
 
 
 def not_in_cache(shown_name: str, reason: str) -> ModelError:

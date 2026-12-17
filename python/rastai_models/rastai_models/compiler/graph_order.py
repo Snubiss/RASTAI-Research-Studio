@@ -11,13 +11,16 @@ and `<instance id>.<copy>.<body node id>` for copy 0 to repeat - 1 when `repeat`
 instance with `repeat` gives the standard points `blocks.<i>.attention_out` (contracts 5.3). Inside a copy, an input
 of a body node that no body edge feeds takes the copy's input: the instance's own input for copy 0, the previous
 copy's output after it. The instance stands for its last copy's output node, so an edge or an output head that names
-the instance reads that node. A stamped node keeps its own `train_mode` and `observe`. The instance's own two fields
-reach none of them: validation writes each field's default into every node it leaves it out of, so "the body node
-didn't say" can't be told from "the body node said train" here.
+the instance reads that node. A stamped node keeps its own `train_mode` and `observe`. What the two fields mean on the
+instance itself (does freezing an instance freeze its body?) is the owner's open question, and validation writes each
+field's default into every body node, so "the body node didn't say" can't be told from "it said train". Until the
+owner decides, an instance whose `train_mode` isn't `train` or whose `observe` is false is refused with RRS-E2006
+rather than compiled into something that silently ignores the setting.
 
-Paths must name one node each: the KV caches are keyed by attention node path and weight files by parameter path. A
-node id may hold a dot, so a top-level node can collide with a stamped path (`blocks.0.attention` beside an instance
-`blocks`); validation doesn't see the paths, so that is refused here with RRS-E2005, the code of an id used twice.
+Paths must name one node each: the KV caches are keyed by attention node path. A node id may hold a dot, so a
+top-level node can collide with a stamped path (`blocks.0.attention` beside an instance `blocks`); validation doesn't
+see the paths, so that is refused here with RRS-E2005, the code of an id used twice. Parameter and observation point
+names, which add a dotted suffix to the path, are checked the same way once the modules exist (compile.py).
 
 Ties in the order go to the node listed first, counting a stamped node at its instance's place and then in body order,
 so one spec always gives one order.
@@ -27,7 +30,7 @@ import heapq
 from dataclasses import dataclass, replace
 
 from rastai_formats.generated.model import GraphNode, InputSpan, ModelGraph, ModelSpec
-from rastai_plugin.catalog.generated import RRS_E2005
+from rastai_plugin.catalog.generated import RRS_E2005, RRS_E2006
 
 from rastai_models.errors import ModelError
 
@@ -43,6 +46,10 @@ TWO_INPUTS_OP = "residual_add"
 TWO_INPUTS = 2
 ONE_INPUT = 1
 PATH_SEPARATOR = "."
+# The values a block instance may hold until the owner decides what its train_mode and observe mean (contracts 5.2:
+# `train` and true are the defaults validation writes).
+INSTANCE_TRAIN_MODE = "train"
+INSTANCE_OBSERVE = True
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,7 @@ def expand_blocks(spec: ModelSpec) -> ExpandedGraph:
     nodes: list[GraphNode] = []
     for node in spec.graph.nodes:
         if node.op == BLOCK_OP:
+            check_instance_settings(node)
             body = spec.blocks[node.block_ref]
             stamp_instance(node, body, instance_inputs[node.node_id], nodes, inputs_by_path)
         else:
@@ -132,6 +140,23 @@ def feed_top_level(
         inputs_by_path[node_id][to_input] = source
     else:
         instance_inputs[node_id] = source
+
+
+def check_instance_settings(instance: GraphNode) -> None:
+    """Refuses a `train_mode` or `observe` set on a block instance (RRS-E2006): neither is applied to the stamped
+    nodes yet, and a setting that is silently ignored would train a layer the user froze."""
+    if instance.train_mode not in (None, INSTANCE_TRAIN_MODE):
+        message = (
+            f"train_mode {instance.train_mode} on the block instance {instance.node_id} isn't train: a block "
+            f"instance's train_mode isn't supported yet. Set train_mode on the nodes of block {instance.block_ref}."
+        )
+        raise ModelError(RRS_E2006, message)
+    if instance.observe not in (None, INSTANCE_OBSERVE):
+        message = (
+            f"observe false on the block instance {instance.node_id} isn't true: a block instance's observe isn't "
+            f"supported yet. Set observe on the nodes of block {instance.block_ref}."
+        )
+        raise ModelError(RRS_E2006, message)
 
 
 def stamp_instance(

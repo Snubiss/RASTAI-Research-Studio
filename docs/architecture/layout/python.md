@@ -301,6 +301,9 @@ class ForwardContext:
     pass_tables: dict[tuple, object] = field(default_factory=dict) # RoPE cos/sin and masks shared by the layers of one pass
 
 def compile_model(spec: ModelSpec, device: str, dtype: torch.dtype) -> CompiledModel: ...
+    # refuses, until the owner decides what they mean, a block instance's train_mode other than train or observe false
+    # (RRS-E2006: set them on the body's nodes); a tied unembedding without exactly one embedding of its shape
+    # (RRS-E2006); a node path, <path>.<parameter> or observation point name two nodes share (RRS-E2005)
 def load_model(model_folder: Path, device: str, dtype: torch.dtype, spec: ModelSpec | None = None) -> CompiledModel: ...
     # spec None: the family of the folder's config.json builds it (M2-06; until then RRS-M1001). Compiles on the meta
     # device, bind_weights assigns each tensor once on `device`, then prepare(device); returns the model in eval mode
@@ -311,7 +314,8 @@ def bind_weights(model: CompiledModel, weight_files: list[SafetensorsFile], fami
     # strict: missing, unused or mis-shaped tensors stop the bind before any value is placed (RRS-M2002, RRS-M2003,
     # RRS-M2004); a model compiled on the meta device gets its loaded tensors assigned on `device` (load_state_dict
     # assign=True); with a family each tensor is renamed (parameter_name) and converted (convert_tensor), its shape
-    # checked after conversion. The spec's weights[] prefixes and name mappings join with the families (M2-06)
+    # checked after conversion. Only floating point converts to floating point (RRS-M2004, checked on what a family's
+    # convert_tensor returns). The spec's weights[] prefixes and name mappings join with the families (M2-06)
 def smoke_forward(model: CompiledModel, spec: ModelSpec) -> SmokeResult: ...
     # shapes against the inferred shapes (RRS-M0002), finite outputs (RRS-M3001)
 
@@ -321,7 +325,8 @@ class CompiledModel(nn.Module):
     def forward(self, *inputs: Tensor, context: ForwardContext | None = None) -> Tensor: ...
     def final_norm(self, hidden: Tensor) -> Tensor: ...
     def unembed(self, normalized_hidden: Tensor) -> Tensor: ...
-    def prepare(self, device: torch.device) -> None: ...      # build per-device tables before any graph capture
+    def prepare(self, device: torch.device) -> None: ...      # build per-device tables before any graph capture;
+                                                              # ValueError for a tensor on meta or another device
     def set_gradient_checkpointing(self, enabled: bool) -> None: ...
     def point_names(self) -> list[str]: ...
 ```
@@ -421,9 +426,11 @@ class SafetensorsFile:
 def write_safetensors(path: Path, tensors: dict[str, Tensor], metadata: dict[str, str] | None = None) -> None: ...
 def open_weight_files(model_folder: Path) -> list[SafetensorsFile]: ...   # close them with close_weight_files
     # model.safetensors, or the shards model.safetensors.index.json names; a bad index is RRS-M2006, one that disagrees
-    # with its shards RRS-M2007; a folder with only pickle weights RRS-M2005, with none RRS-M2001
+    # with its shards (or a shard that won't open) RRS-M2007; a folder with only pickle weights RRS-M2005, with none
+    # RRS-M2001. The index is at most 64 MiB and 512 shards; a shard name is a plain file name the same on every system
 def write_weight_files(model_folder: Path, tensors: dict[str, Tensor], max_shard_bytes: int) -> list[str]: ...
-    # one model.safetensors, or numbered shards and then the index, written last and atomically
+    # one model.safetensors, or numbered shards and then the index, written last and atomically; ValueError for a
+    # folder that already holds weight files, so the reader reads exactly what was written
 def find_snapshot(repo_id: str, revision: str = "main", hub_cache: Path | None = None) -> Path: ...
     # hf_cache.py, SDK only: models--<org>--<name>/refs/<revision> → snapshots/<commit>; absent or unsafe → RRS-M2001
 def write_gguf(path: Path, model: CompiledModel, family: Family, config: dict, tokenizer_json: dict, metadata: dict[str, str], tensor_dtype: str) -> None: ...

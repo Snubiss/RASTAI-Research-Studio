@@ -145,6 +145,25 @@ def test_a_load_that_fails_raises_its_own_error_and_the_file_still_closes() -> N
     assert mapping.closed
 
 
+def refused_release(self, start: int, end: int) -> None:
+    raise OSError(22, "Invalid argument")
+
+
+def test_a_refused_page_release_doesnt_stop_a_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    # madvise is only advice: a kernel that refuses it leaves the pages mapped until close, and the load still works.
+    monkeypatch.setattr(SafetensorsFile, "release_pages", refused_release)
+    with SafetensorsFile(CORPUS_FOLDER / "valid_two_tensors.safetensors") as reader:
+        assert torch.equal(reader.load("a"), torch.zeros((2, 3)))
+
+
+def test_a_refused_page_release_doesnt_hide_the_error_of_a_failed_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SafetensorsFile, "release_pages", refused_release)
+    with pytest.raises(RuntimeError) as error:
+        with SafetensorsFile(CORPUS_FOLDER / "valid_two_tensors.safetensors") as reader:
+            reader.load("a", device="no-such-device")
+    assert "no-such-device" in str(error.value)
+
+
 def test_a_file_that_shrinks_after_its_header_was_checked_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -6,7 +6,7 @@ would lead out of the cache, is RRS-M2001.
 from pathlib import Path
 
 import pytest
-from rastai_models.hf_cache import repo_folder_name
+from rastai_models.hf_cache import is_plain_relative_name, repo_folder_name
 
 from rastai_models import ModelError, find_snapshot, hf_cache_folder
 
@@ -73,6 +73,44 @@ def test_a_ref_that_isnt_a_commit_is_refused(tmp_path, ref_text) -> None:
 def test_a_name_that_would_leave_the_cache_is_refused(tmp_path, repo_id, revision) -> None:
     fake_cache(tmp_path)
     assert not_found_code(repo_id, revision, tmp_path) == NOT_FOUND_CODE
+
+
+# rastai-node's is_safe_relative_name test cases (crates/rastai-node/src/hf_cache.rs), then the ones Rust's
+# Path::components decides: an empty part or a "." after the first part is skipped, a leading "." is refused.
+@pytest.mark.parametrize(
+    "name, safe",
+    [
+        ("config.json", True),
+        ("refs/pr/1", True),
+        ("../secret", False),
+        ("a/../../b", False),
+        ("/etc/passwd", False),
+        ("./config.json", False),
+        ("", False),
+        ("a\\b", False),
+        ("a//b", True),
+        ("a/./b", True),
+        ("a/", True),
+        ("a/..", False),
+        (".", False),
+        ("..", False),
+        ("/", False),
+    ],
+)
+def test_a_relative_name_is_safe_by_the_rust_rule(name, safe) -> None:
+    assert is_plain_relative_name(name) == safe
+
+
+# This side's own refusals, which the Rust rule lets through on Linux.
+@pytest.mark.parametrize("name", ["c:main", "main:stream", "a\x00b"])
+def test_a_colon_or_a_nul_is_refused(name) -> None:
+    assert not is_plain_relative_name(name)
+
+
+def test_a_revision_with_a_colon_is_refused(tmp_path) -> None:
+    repository = fake_cache(tmp_path)
+    (repository / "refs" / "v1:x").write_text(COMMIT, encoding="utf-8")
+    assert not_found_code(REPO_ID, "v1:x", tmp_path) == NOT_FOUND_CODE
 
 
 def test_repository_folders_follow_huggingface_hub() -> None:

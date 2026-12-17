@@ -20,7 +20,8 @@ import pytest
 import torch
 from rastai_formats.generated.model import ModelSpec, model_spec_from_json
 from rastai_models.compiler.compile import META_DEVICE
-from rastai_models.io.weight_files import INDEX_FILE_NAME, SINGLE_FILE_NAME
+from rastai_models.compiler.weights import check_dtype_kind
+from rastai_models.io.weight_files import INDEX_FILE_NAME, SINGLE_FILE_NAME, is_plain_shard_name
 
 import rastai_formats
 from rastai_models import (
@@ -61,9 +62,11 @@ TRANSPOSED_NAME = "embed.weight"
 MEMORY_HIDDEN_SIZE = 1024
 MEMORY_LAYER_COUNT = 8
 MEMORY_SHARD_BYTES = 48 * 1024 * 1024
-# Loading on the meta device peaks near the weights once (plus one tensor's mapped pages); a model built with zeroed
-# parameters and then filled holds them twice. The bound sits between the two, far from both: measured 1.27x against
-# 2.0x of the weights.
+# The measured peak proves the page release: a load that kept each shard's mapped pages resident after copying out of
+# them would hold the weights twice (the copies plus the file pages), and one that releases them holds the copies plus
+# one tensor's pages. The bound sits between the two, far from both (measured 1.27x against 2.0x of the weights). It
+# isn't the proof of the meta build: the structural test test_every_parameter_is_on_the_meta_device_until_it_is_assigned
+# is. Neither replaces the other.
 PEAK_LIMIT_IN_WEIGHTS = 1.5
 # The child's own allocations besides the weights (the token batch, the allocator's slack).
 PEAK_SLACK_BYTES = 24 * 1024 * 1024
@@ -93,6 +96,10 @@ INTERESTING_BYTES = [
     b"model-00002-of-00003.safetensors",
     b'"weight_map"',
     b"[" * 3000,
+    b"NUL",
+    b"\t",
+    b" ",
+    "\u202e".encode(),
 ]
 
 
@@ -202,6 +209,22 @@ def test_one_file_loads_as_well(tmp_path, fixtures_folder) -> None:
         assert torch.equal(model(tokens()), source_model(spec)(tokens()))
 
 
+@pytest.mark.parametrize("existing_name", [SINGLE_FILE_NAME, INDEX_FILE_NAME, "model-00001-of-00002.safetensors"])
+def test_weights_are_never_written_into_a_folder_that_holds_some(tmp_path, existing_name) -> None:
+    """Writing beside earlier weights would leave a folder the reader reads differently from what was written: a
+    stale single file next to a new index, or a shard of an earlier write that no index lists."""
+    (tmp_path / existing_name).write_bytes(b"earlier")
+    with pytest.raises(ValueError, match=existing_name):
+        write_weight_files(tmp_path, {"weight": torch.zeros(2)}, 1 << 30)
+    assert (tmp_path / existing_name).read_bytes() == b"earlier"
+
+
+def test_weights_are_written_beside_other_files(tmp_path) -> None:
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "model.rrsmodel").write_text("{}", encoding="utf-8")
+    assert write_weight_files(tmp_path, {"weight": torch.zeros(2)}, 1 << 30) == [SINGLE_FILE_NAME]
+
+
 def test_a_loaded_model_has_no_meta_tensor_and_a_bound_tied_weight(sharded_folder, fixtures_folder) -> None:
     """The meta-built modules' buffers (RoPE frequencies, the embedding scale) are rebuilt by prepare, and the tied
     unembedding holds the assigned embedding, not the meta Parameter it was compiled with."""
@@ -219,6 +242,87 @@ def test_a_file_dtype_is_converted_to_the_model_dtype(tmp_path, fixtures_folder)
     for name, parameter in model.graph_parameters().items():
         assert parameter.dtype == DTYPE
         assert torch.equal(parameter, tensors[name].to(DTYPE)), name
+
+
+@pytest.mark.parametrize("stored_dtype", [torch.int64, torch.int8, torch.bool])
+@pytest.mark.parametrize("device", [META_DEVICE, "cpu"])
+def test_an_integer_or_bool_tensor_for_a_float_parameter_is_refused(tmp_path, fixtures_folder, stored_dtype, device):
+    """Only floating point converts to floating point: an integer or bool tensor would load as a cast, not as the
+    weight it claims to be. Both build paths read the dtype from the header, before any value."""
+    spec = decoder_spec(fixtures_folder)
+    replacement = torch.ones(HIDDEN_SIZE, dtype=stored_dtype)
+    rewrite_without(tmp_path, spec, "final_norm.weight", {"final_norm.weight": replacement})
+    weight_files = open_weight_files(tmp_path)
+    model = compile_model(spec, device, DTYPE)
+    try:
+        with pytest.raises(ModelError) as raised:
+            bind_weights(model, weight_files, device="cpu" if device == META_DEVICE else None)
+    finally:
+        close_weight_files(weight_files)
+    assert raised.value.code == SHAPE_CODE
+    assert str(stored_dtype).removeprefix("torch.") in raised.value.message
+    assert str(DTYPE).removeprefix("torch.") in raised.value.message
+
+
+def test_a_float_tensor_for_an_integer_parameter_is_refused() -> None:
+    """The reverse direction. No op has an integer parameter yet, so the check is called directly."""
+    counts = torch.nn.Parameter(torch.zeros(2, dtype=torch.int64), requires_grad=False)
+    with pytest.raises(ModelError) as raised:
+        check_dtype_kind("counts", torch.float16, counts)
+    assert raised.value.code == SHAPE_CODE
+    assert "float16" in raised.value.message and "int64" in raised.value.message
+    check_dtype_kind("counts", torch.int32, counts)
+
+
+class IntegerStoringFamily(TransposingFamily):
+    """Ships the final norm as integers (as a quantized checkpoint ships codes) and converts them to floating point."""
+
+    def convert_tensor(self, hf_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        converted = super().convert_tensor(hf_name, tensor)
+        if hf_name.endswith("final_norm.weight"):
+            return converted.to(DTYPE)
+        return converted
+
+
+class IntegerKeepingFamily(TransposingFamily):
+    """Like IntegerStoringFamily, but forgets to convert the integers."""
+
+
+def integer_family_files(folder: Path, spec: ModelSpec) -> list[SafetensorsFile]:
+    tensors = {}
+    for name, tensor in model_tensors(source_model(spec)).items():
+        stored = tensor.t().contiguous() if name.endswith(TRANSPOSED_NAME) else tensor
+        if name == "final_norm.weight":
+            stored = torch.full_like(tensor, 2, dtype=torch.int32)
+        tensors["model." + name] = stored
+    write_weight_files(folder, tensors, TINY_SHARD_BYTES)
+    return open_weight_files(folder)
+
+
+def test_a_family_may_convert_an_integer_tensor_to_floating_point(tmp_path, fixtures_folder) -> None:
+    """The kind is checked on what convert_tensor returns, so a family that turns stored integers into weights
+    passes."""
+    spec = decoder_spec(fixtures_folder)
+    weight_files = integer_family_files(tmp_path, spec)
+    model = compile_model(spec, META_DEVICE, DTYPE)
+    try:
+        bind_weights(model, weight_files, IntegerStoringFamily(), device="cpu")
+    finally:
+        close_weight_files(weight_files)
+    assert torch.equal(model.graph_parameters()["final_norm.weight"], torch.full((HIDDEN_SIZE,), 2.0))
+
+
+def test_a_family_that_leaves_an_integer_tensor_is_refused(tmp_path, fixtures_folder) -> None:
+    spec = decoder_spec(fixtures_folder)
+    weight_files = integer_family_files(tmp_path, spec)
+    model = compile_model(spec, META_DEVICE, DTYPE)
+    try:
+        with pytest.raises(ModelError) as raised:
+            bind_weights(model, weight_files, IntegerKeepingFamily(), device="cpu")
+    finally:
+        close_weight_files(weight_files)
+    assert raised.value.code == SHAPE_CODE
+    assert "int32" in raised.value.message and "float32" in raised.value.message
 
 
 # ---- strict: every parameter needs a tensor and every tensor a parameter ----
@@ -323,6 +427,18 @@ def test_an_index_listing_a_tensor_its_shard_lacks_is_refused(sharded_folder, fi
         "config.json",
         ".safetensors",
         "C:x.safetensors",
+        "CON.safetensors",
+        "nul.safetensors",
+        "com1.x.safetensors",
+        "LPT9 .safetensors",
+        " model.safetensors",
+        "model .safetensors",
+        ".model.safetensors",
+        "model..safetensors",
+        "model\t1.safetensors",
+        "model\x7f.safetensors",
+        "\u202emodel.safetensors",
+        "mo\u200bdel.safetensors",
     ],
 )
 def test_a_shard_name_that_isnt_a_plain_file_name_is_refused(sharded_folder, fixtures_folder, shard_name) -> None:
@@ -331,6 +447,22 @@ def test_a_shard_name_that_isnt_a_plain_file_name_is_refused(sharded_folder, fix
     index["weight_map"][first_name] = shard_name
     write_index(sharded_folder, index)
     assert load_code(sharded_folder, decoder_spec(fixtures_folder)) == INDEX_UNREADABLE_CODE
+
+
+@pytest.mark.parametrize(
+    "shard_name",
+    [
+        "model-00001-of-00003.safetensors",
+        "consolidated.safetensors",
+        "console.safetensors",
+        "com10.safetensors",
+        "modèle-1.safetensors",
+        "model 1.safetensors",
+    ],
+)
+def test_a_plain_shard_name_is_accepted(shard_name) -> None:
+    """Names near the refused ones: a device name only as a prefix, a non-ASCII letter, an inner space."""
+    assert is_plain_shard_name(shard_name)
 
 
 @pytest.mark.parametrize(
@@ -355,6 +487,49 @@ def test_an_unreadable_index_is_refused(sharded_folder, fixtures_folder, index_t
 def test_an_index_over_its_cap_is_refused(sharded_folder, fixtures_folder, monkeypatch) -> None:
     monkeypatch.setattr("rastai_models.io.weight_files.MAX_INDEX_BYTES", 16)
     assert load_code(sharded_folder, decoder_spec(fixtures_folder)) == INDEX_UNREADABLE_CODE
+
+
+def test_an_index_exactly_at_its_cap_is_read(sharded_folder, monkeypatch) -> None:
+    index_size = (sharded_folder / INDEX_FILE_NAME).stat().st_size
+    monkeypatch.setattr("rastai_models.io.weight_files.MAX_INDEX_BYTES", index_size)
+    close_weight_files(open_weight_files(sharded_folder))
+    monkeypatch.setattr("rastai_models.io.weight_files.MAX_INDEX_BYTES", index_size - 1)
+    with pytest.raises(ModelError) as raised:
+        open_weight_files(sharded_folder)
+    assert raised.value.code == INDEX_UNREADABLE_CODE
+
+
+def test_an_index_naming_more_shards_than_the_cap_is_refused(sharded_folder, monkeypatch) -> None:
+    shard_count = len(set(read_index(sharded_folder)["weight_map"].values()))
+    monkeypatch.setattr("rastai_models.io.weight_files.MAX_SHARD_COUNT", shard_count)
+    close_weight_files(open_weight_files(sharded_folder))
+    monkeypatch.setattr("rastai_models.io.weight_files.MAX_SHARD_COUNT", shard_count - 1)
+    with pytest.raises(ModelError) as raised:
+        open_weight_files(sharded_folder)
+    assert raised.value.code == INDEX_UNREADABLE_CODE
+    assert f"names {shard_count} shards" in raised.value.message
+
+
+def test_a_shard_the_system_wont_open_is_refused_and_the_others_closed(sharded_folder, monkeypatch) -> None:
+    """A permission error (or too many open files) on one shard is RRS-M2007 naming the shard and the system's
+    reason, and the shards opened before it are closed."""
+    shard_names = sorted(set(read_index(sharded_folder)["weight_map"].values()))
+    refused_name = shard_names[1]
+    opened: list[SafetensorsFile] = []
+    original_init = SafetensorsFile.__init__
+
+    def refusing_init(self, path) -> None:
+        if Path(path).name == refused_name:
+            raise PermissionError(13, "Permission denied", str(path))
+        original_init(self, path)
+        opened.append(self)
+
+    monkeypatch.setattr(SafetensorsFile, "__init__", refusing_init)
+    with pytest.raises(ModelError) as raised:
+        open_weight_files(sharded_folder)
+    assert raised.value.code == INDEX_MISMATCH_CODE
+    assert refused_name in raised.value.message and "Permission denied" in raised.value.message
+    assert opened and all(weight_file._mapping is None for weight_file in opened)
 
 
 def test_no_shard_stays_open_after_a_refusal(sharded_folder, monkeypatch) -> None:
@@ -431,7 +606,8 @@ print(json.dumps({"before": before, "peak": status_bytes("VmHWM")}))
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads the resident size from /proc")
 def test_peak_memory_during_a_load_stays_near_the_weights(tmp_path, fixtures_folder) -> None:
     """A fresh process loads about 130 MB of weights from shards; its peak resident size grows by about that much,
-    not twice it. The weights are many equal tensors, so one tensor's mapped pages are small beside the whole."""
+    not twice it, because each tensor's mapped pages are released once copied. The weights are many equal tensors, so
+    one tensor's mapped pages are small beside the whole."""
     document = decoder_document(fixtures_folder, MEMORY_HIDDEN_SIZE, MEMORY_LAYER_COUNT)
     spec = validated(document)
     spec_path = tmp_path / "model.rrsmodel"
@@ -463,6 +639,17 @@ def test_prepare_refuses_a_model_whose_weights_were_never_bound(fixtures_folder)
     model = compile_model(decoder_spec(fixtures_folder), META_DEVICE, DTYPE)
     with pytest.raises(ValueError, match="meta device"):
         model.prepare("cpu")
+
+
+def test_prepare_refuses_a_model_bound_to_another_device(fixtures_folder, monkeypatch) -> None:
+    """A model whose weights sit on the CPU, prepared for CUDA. The ops' own prepare is skipped, so the test needs no
+    GPU: only the check that every tensor is on the given device runs."""
+    model = compile_model(decoder_spec(fixtures_folder), "cpu", DTYPE)
+    for op_module in model.op_modules:
+        monkeypatch.setattr(op_module, "prepare", lambda device: None)
+    with pytest.raises(ValueError, match="aren't on cuda"):
+        model.prepare("cuda")
+    model.prepare("cpu")
 
 
 def test_bind_weights_needs_a_device_for_a_meta_model_and_none_for_a_real_one(sharded_folder, fixtures_folder):

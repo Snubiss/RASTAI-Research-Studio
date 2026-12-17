@@ -72,6 +72,10 @@ class SafetensorsFile:
         shape before it copies any value)."""
         return list(self._tensors[name]["shape"])
 
+    def dtype(self, name: str) -> torch.dtype:
+        """A tensor's torch dtype as the accepted header gives it, without reading its bytes."""
+        return SAFETENSORS_TORCH_DTYPES[self._tensors[name]["dtype"]]
+
     def load(self, name: str, device: str | torch.device = "cpu", dtype: torch.dtype | None = None) -> torch.Tensor:
         """Copies one tensor out of the file onto `device`, converting it to `dtype` when one is given."""
         tensor = self._tensors[name]
@@ -93,7 +97,12 @@ class SafetensorsFile:
             # BufferError and that hides the real error.
             mapped_tensor = None
             view.release()
-            self.release_pages(self._data_start + tensor["start"], self._data_start + tensor["end"])
+            try:
+                self.release_pages(self._data_start + tensor["start"], self._data_start + tensor["end"])
+            except OSError:
+                # Only advice to the kernel: a refused release keeps the pages until close, and inside this finally
+                # it must not replace the error the load itself raised.
+                pass
 
     def release_pages(self, start: int, end: int) -> None:
         """Tells the kernel the mapped pages of bytes [start, end) aren't needed any more. A load copies the tensor
