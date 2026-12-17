@@ -1,19 +1,30 @@
 //! The `hf` area's types (contracts 6.4, 6.5): the Hugging Face sign-in and the license check of a gated model.
 //!
-//! The token is an argument, and its field is `secret`: the command journal writes it as `"<redacted>"` (contracts 5.1).
+//! The token is an argument, and its field is `secret`: the command journal writes it as `"<redacted>"` (contracts 5.1),
+//! and the hand-written Debug of `HfLoginArgs` prints it the same way.
 
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{command_type, secret};
+use crate::commands::{REDACTED_VALUE, command_type, secret};
 use crate::describe::types::{FieldKind, REQUIRED, TypeDescription, field};
 
 const LOGIN_COMMAND_ID: &str = "hf.login";
 const LICENSE_CHECK_COMMAND_ID: &str = "hf.license.check";
 
-/// Store a Hugging Face token in the keychain (account `hf_token`) and verify it with the Hub.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Store a Hugging Face token in the keychain (account `hf_token`) and verify it with the Hub. Debug is hand-written:
+/// it never prints the token.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HfLoginArgs {
     pub token: String,
+}
+
+impl std::fmt::Debug for HfLoginArgs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HfLoginArgs")
+            .field("token", &REDACTED_VALUE)
+            .finish()
+    }
 }
 
 /// The account the token belongs to, once the Hub accepted it.
@@ -112,4 +123,19 @@ pub fn describe_hf_license_check_result() -> TypeDescription {
         "Whether the license of a gated model is accepted.",
         fields,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_prints_the_token() {
+        let arguments = HfLoginArgs {
+            token: "hf_secretvalue123".to_string(),
+        };
+        let printed = format!("{arguments:?} {arguments:#?}");
+        assert!(!printed.contains("hf_secretvalue123"), "{printed}");
+        assert!(printed.contains(REDACTED_VALUE), "{printed}");
+    }
 }

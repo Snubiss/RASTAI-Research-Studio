@@ -9,7 +9,7 @@ Neither validates: rastai-formats validates documents (through the wheel) before
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -20,7 +20,7 @@ class SecretSetArgs:
     # The keychain account name, such as hf_token.
     name: str
     # The secret's value. The journal never holds it.
-    value: str
+    value: str = field(repr=False)
 
 
 def secret_set_args_from_json(data: dict[str, Any]) -> SecretSetArgs:

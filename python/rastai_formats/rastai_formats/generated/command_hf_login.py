@@ -9,7 +9,7 @@ Neither validates: rastai-formats validates documents (through the wheel) before
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -18,7 +18,7 @@ class HfLoginArgs:
     "Store and verify a Hugging Face token."
 
     # The Hugging Face token. The journal never holds it.
-    token: str
+    token: str = field(repr=False)
 
 
 def hf_login_args_from_json(data: dict[str, Any]) -> HfLoginArgs:

@@ -43,7 +43,6 @@ Neither validates: rastai-formats validates documents (through the wheel) before
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 ";
 
 // A `\` at the end of a line drops the line break, so the string starts with the docstring's opening quotes.
@@ -126,6 +125,7 @@ pub fn render_python_module(module: &TypeModule, all_types: &[TypeDescription]) 
     let mut text = notice_lines();
     text.push_str(&module_docstring_head(module));
     text.push_str(MODULE_DOCSTRING_TAIL);
+    text.push_str(&dataclasses_import_line(module));
     text.push_str(&typing_import_line(module));
     text.push_str(&other_module_imports(module, all_types)?);
     for description in &module.types {
@@ -153,6 +153,20 @@ fn module_docstring_head(module: &TypeModule) -> String {
         "\"\"\"The types of {} as frozen dataclasses (contracts 5.4).\n",
         module.schema_id
     )
+}
+
+/// `from dataclasses import dataclass`, with `field` when a field is `secret` (its repr is turned off).
+fn dataclasses_import_line(module: &TypeModule) -> String {
+    let holds_a_secret = module
+        .types
+        .iter()
+        .flat_map(|description| description.fields.iter())
+        .any(|field| field.secret);
+    if holds_a_secret {
+        "from dataclasses import dataclass, field\n".to_string()
+    } else {
+        "from dataclasses import dataclass\n".to_string()
+    }
 }
 
 /// `from typing import Any`, with `Literal` when a field is an enum.
@@ -328,14 +342,25 @@ fn render_dataclass(description: &TypeDescription, fields: &[PythonField]) -> St
         if !comment.is_empty() {
             text.push_str(&format!("{INDENT}# {comment}\n"));
         }
-        let annotation = python_type(&field.description.kind);
-        if field.description.required {
-            text.push_str(&format!("{INDENT}{}: {annotation}\n", field.attribute));
-        } else {
-            text.push_str(&format!("{INDENT}{}: {annotation} | None = None\n", field.attribute));
-        }
+        text.push_str(&format!(
+            "{INDENT}{}{}\n",
+            field.attribute,
+            field_declaration(field.description)
+        ));
     }
     text
+}
+
+/// What follows a field's attribute name: its annotation and default. A `secret` field's repr is off, so a printed
+/// value, a log line or a traceback never shows the credential (contracts 5.1).
+fn field_declaration(description: &FieldDescription) -> String {
+    let annotation = python_type(&description.kind);
+    match (description.required, description.secret) {
+        (true, false) => format!(": {annotation}"),
+        (false, false) => format!(": {annotation} | None = None"),
+        (true, true) => format!(": {annotation} = field(repr=False)"),
+        (false, true) => format!(": {annotation} | None = field(default=None, repr=False)"),
+    }
 }
 
 /// The comment above a field: its doc, the protobuf message of a Proto field, and its JSON key when the attribute
@@ -531,6 +556,37 @@ class Tree:
         assert!(text.contains(
             "\nfrom rastai_formats.generated.shared import SharedHeader, shared_header_from_json, shared_header_to_json\n"
         ));
+    }
+
+    #[test]
+    fn a_secret_field_has_its_repr_turned_off() {
+        let login = TypeDescription {
+            name: "Login".to_string(),
+            schema_id: "rastai.login/1".to_string(),
+            doc: String::new(),
+            fields: vec![
+                FieldDescription {
+                    secret: true,
+                    ..field("token", FieldKind::String, REQUIRED, "")
+                },
+                FieldDescription {
+                    secret: true,
+                    ..field("spare", FieldKind::String, OPTIONAL, "")
+                },
+                field("user", FieldKind::String, OPTIONAL, ""),
+            ],
+        };
+        let all_types = vec![login];
+        let modules = group_types_into_modules(&all_types).unwrap();
+        let text = render_python_module(&modules[0], &all_types).unwrap();
+        assert!(text.contains("\nfrom dataclasses import dataclass, field\n"), "{text}");
+        assert!(text.contains("\n    token: str = field(repr=False)\n"), "{text}");
+        assert!(
+            text.contains("\n    spare: str | None = field(default=None, repr=False)\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n    user: str | None = None\n"), "{text}");
+        assert!(!tree_module_text().contains("import dataclass, field"));
     }
 
     #[test]

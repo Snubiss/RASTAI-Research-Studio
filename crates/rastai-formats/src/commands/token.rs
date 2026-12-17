@@ -2,11 +2,12 @@
 //!
 //! A login code and a new token's text are credentials shown once, so their result fields are `secret`: the command
 //! journal writes them as `"<redacted>"` in `result_json` (contracts 5.1), and only the caller ever sees them. An
-//! idempotent replay of `token.create` returns that redacted result, so it never makes a second token.
+//! idempotent replay of `token.create` returns that redacted result, so it never makes a second token. Their Debug is
+//! hand-written for the same reason: `{:?}` prints the code and the token as `"<redacted>"`.
 
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{command_type, positional, secret};
+use crate::commands::{REDACTED_VALUE, command_type, positional, secret};
 use crate::describe::types::{FieldKind, OPTIONAL, REQUIRED, TypeDescription, enum_of, field, list_of};
 
 const LOGIN_CODE_CREATE_COMMAND_ID: &str = "token.login_code.create";
@@ -21,13 +22,25 @@ const TOKEN_PRESETS: &[&str] = &["chat-only", "mcp-default"];
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenLoginCodeCreateArgs {}
 
-/// A single-use code for the UI start URL's `#login=<code>` fragment (contracts 6.5).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A single-use code for the UI start URL's `#login=<code>` fragment (contracts 6.5). Debug is hand-written: it never
+/// prints the code.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenLoginCodeCreateResult {
     pub code: String,
     pub expires_unix_ms: u64,
     /// The daemon's HTTP port, so `rastai open` and `rastai tunnel` can build the URL.
     pub http_port: u32,
+}
+
+impl std::fmt::Debug for TokenLoginCodeCreateResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenLoginCodeCreateResult")
+            .field("code", &REDACTED_VALUE)
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .field("http_port", &self.http_port)
+            .finish()
+    }
 }
 
 /// A new scoped token: a name, and its scopes as a preset or a list.
@@ -42,13 +55,26 @@ pub struct TokenCreateArgs {
     pub scopes: Vec<String>,
 }
 
-/// The new token. `token` is its text, shown this once; the daemon keeps only its hash.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The new token. `token` is its text, shown this once; the daemon keeps only its hash. Debug is hand-written: it
+/// never prints the text.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCreateResult {
     pub token_id: String,
     pub name: String,
     pub scopes: Vec<String>,
     pub token: String,
+}
+
+impl std::fmt::Debug for TokenCreateResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCreateResult")
+            .field("token_id", &self.token_id)
+            .field("name", &self.name)
+            .field("scopes", &self.scopes)
+            .field("token", &REDACTED_VALUE)
+            .finish()
+    }
 }
 
 /// One token as `token.list` shows it, never with its text.
@@ -241,4 +267,28 @@ pub fn describe_token_revoke_result() -> TypeDescription {
         "The revoked token. It stops working at once.",
         fields,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_prints_a_login_code_or_a_token() {
+        let code = TokenLoginCodeCreateResult {
+            code: "first-secret-code".to_string(),
+            expires_unix_ms: 1,
+            http_port: 47820,
+        };
+        let token = TokenCreateResult {
+            token_id: "tok_a".to_string(),
+            name: "ci".to_string(),
+            scopes: vec!["read".to_string()],
+            token: "second-secret-token".to_string(),
+        };
+        let printed = format!("{code:?} {code:#?} {token:?} {token:#?}");
+        assert!(!printed.contains("first-secret-code"), "{printed}");
+        assert!(!printed.contains("second-secret-token"), "{printed}");
+        assert!(printed.contains("tok_a") && printed.contains("47820"), "{printed}");
+    }
 }

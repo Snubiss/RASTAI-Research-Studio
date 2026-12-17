@@ -9,7 +9,7 @@ Neither validates: rastai-formats validates documents (through the wheel) before
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -34,7 +34,7 @@ class TokenLoginCodeCreateResult:
     "A single-use login code for the UI start URL."
 
     # The single-use login code, for the #login=<code> fragment.
-    code: str
+    code: str = field(repr=False)
     # When the code stops working, 60 seconds after it was made.
     expires_unix_ms: int
     # The daemon's HTTP port.
