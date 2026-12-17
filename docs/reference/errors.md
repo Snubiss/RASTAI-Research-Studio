@@ -1302,7 +1302,7 @@ Source: `catalog/errors/RRS-S.json`.
 ### RRS-S4004: A needed secret isn't in Rastai's file, and the OS keychain isn't answering
 
 - **Severity:** error
-- **Message:** The secret {name} isn't in Rastai's encrypted file, and the OS keychain isn't answering ({reason}): it may be kept in the keychain, or it was never saved.
+- **Message:** The secret {name} isn't in Rastai's encrypted file, and the OS keychain isn't answering: it may be kept in the keychain, or it was never saved.
 - **In plain words:** Rastai couldn't find a secret it needs. It may never have been saved, or it is in your system's password store, which isn't answering.
 - **Fix:** If you never saved it, save it with `rastai secret set` (or `rastai hf login` for the Hugging Face token). If you saved it in your system keychain, try again once the keychain answers.
 
@@ -1322,7 +1322,7 @@ Source: `catalog/errors/RRS-S.json`.
 - **Severity:** error
 - **Message:** The secret store file {path} can't be read: {reason}.
 - **In plain words:** Rastai's file of saved secrets, or its key file, is unreadable or damaged, so Rastai won't use or overwrite it.
-- **Fix:** Check that you own {path} and can read it. If it is damaged, move secrets.enc aside, then save your secrets again.
+- **Fix:** Check that you own {path} and can read it. If it is damaged, move {path} aside, and secrets.enc with it when {path} is secrets.key, then save your secrets again.
 
 <a id="rrs-s4007"></a>
 
@@ -1338,7 +1338,7 @@ Source: `catalog/errors/RRS-S.json`.
 ### RRS-S4008: Only Rastai's encrypted file was checked; the OS keychain isn't answering
 
 - **Severity:** warning
-- **Message:** The OS keychain isn't answering ({reason}), so {command_id} used only Rastai's encrypted file; a copy the keychain may hold was left as it is.
+- **Message:** The OS keychain isn't answering, so {command_id} used only Rastai's encrypted file; a copy the keychain may hold was left as it is.
 - **In plain words:** Your system's password store didn't answer, so Rastai only looked in its own file.
 - **Fix:** Run the command again once the keychain answers.
 

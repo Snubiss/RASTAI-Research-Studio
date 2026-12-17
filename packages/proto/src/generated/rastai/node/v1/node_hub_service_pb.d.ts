@@ -74,7 +74,7 @@ export declare type GetSecretRequest = Message<"rastai.node.v1.GetSecretRequest"
   purpose: string;
 
   /**
-   * The job asking; the daemon checks the purpose against that job's JobSpec.
+   * The job asking; the daemon checks the purpose against that job's kind and node.
    *
    * @generated from field: string job_id = 2;
    */
@@ -104,7 +104,8 @@ export declare type GetSecretResponse = Message<"rastai.node.v1.GetSecretRespons
   expiresUnixMs: bigint;
 
   /**
-   * Why the daemon refused the purpose or the job (the catalog code says which); unset on success.
+   * Why the daemon refused the purpose or the job (RRS-S4007), or why the secret store couldn't be read (RRS-S4005,
+   * RRS-S4006, with an empty value the node goes on without); unset on success and when no secret is saved.
    *
    * @generated from field: rastai.common.v1.Diagnostic diagnostic = 3;
    */
@@ -144,7 +145,9 @@ export declare const NodeHubService: GenService<{
   },
   /**
    * A short-lived secret for one purpose, for a job the daemon started. The daemon answers only for a purpose the
-   * job's JobSpec allows; cloud and archive credentials never leave the daemon (contracts 8.5).
+   * job's kind allows, to a live job on the calling node (contracts 4.9); cloud and archive credentials never leave
+   * the daemon (contracts 8.5). An allowed purpose whose secret isn't saved answers an empty value and no diagnostic,
+   * and the node goes on without it.
    *
    * @generated from rpc rastai.node.v1.NodeHubService.GetSecret
    */

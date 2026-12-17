@@ -195,6 +195,19 @@ mod tests {
         let needed = find_entry("RRS-S4004").unwrap();
         assert!(needed.message.contains("never saved"), "{}", needed.message);
         assert!(needed.fix_text.contains("rastai secret set"), "{}", needed.fix_text);
+        // The keychain not answering is these two codes' only cause, so a {reason} would only repeat the title.
+        for code in ["RRS-S4004", "RRS-S4008"] {
+            let entry = find_entry(code).unwrap();
+            assert!(!entry.message.contains("{reason}"), "{code}: {}", entry.message);
+        }
+        // A damaged key is fixed by moving the key aside, with the file it locks.
+        let unreadable = find_entry("RRS-S4006").unwrap();
+        assert!(
+            unreadable.fix_text.contains("move {path} aside"),
+            "{}",
+            unreadable.fix_text
+        );
+        assert!(unreadable.fix_text.contains("secrets.key"), "{}", unreadable.fix_text);
     }
 
     /// RRS-N3013 keeps its M2-17 text, a refused redirect on a file download; a redirect on a Hub API request is

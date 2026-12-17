@@ -72,7 +72,9 @@ class NodeHubServiceServicer:
 
     def GetSecret(self, request, context):
         """A short-lived secret for one purpose, for a job the daemon started. The daemon answers only for a purpose the
-        job's JobSpec allows; cloud and archive credentials never leave the daemon (contracts 8.5).
+        job's kind allows, to a live job on the calling node (contracts 4.9); cloud and archive credentials never leave
+        the daemon (contracts 8.5). An allowed purpose whose secret isn't saved answers an empty value and no diagnostic,
+        and the node goes on without it.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
