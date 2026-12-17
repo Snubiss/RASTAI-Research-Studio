@@ -220,29 +220,29 @@ sequenceDiagram
     SRV->>KC: store hf_token
     WEB->>SRV: Execute hf.license.check again
   end
-  SRV->>HF: HEAD config.json with the token
+  SRV->>HF: HEAD one listed file (an LFS file first) with the token
   alt 403, license not accepted
     HF-->>SRV: 403
-    SRV-->>WEB: RRS-N3005 with the model page link
+    SRV-->>WEB: accepted false, the model page link, and RRS-N3005 on the result
     WEB->>WEB: user accepts on huggingface.co, presses Check again
-  else 200
-    HF-->>SRV: 200
+  else 200, or a redirect off the Hub to its CDN
+    HF-->>SRV: 200 or 302 to the CDN
     SRV-->>WEB: accepted, download can start
   end
 ```
 
 - The HF client lives in `rastai-node`; the daemon calls it in-process for metadata and checks, because the daemon holds the secrets.
 - "Sign-in" in the prototype is a pasted read token. An HF OAuth app is Phase 2.
-- Rastai can't accept a license for the user. Acceptance happens on huggingface.co; Rastai only checks it with a HEAD request on one file. A repo whose owner approves requests by hand also returns 403 until approved; the message says so.
+- Rastai can't accept a license for the user. Acceptance happens on huggingface.co; Rastai only checks it with a HEAD request on one file the repository's metadata lists, an LFS file when there is one (else the first file listed, else `config.json`), so a repository without `config.json` (GGUF only, say) is checked too. A repo whose owner approves requests by hand also returns 403 until approved; the message says so.
 - `hf.login`'s token is a secret argument: it is replaced with `<redacted>` in the command journal and never reaches logs or events.
 - Two secret stores, read through (contracts 8.5): the OS keychain, then the encrypted file `<config>/auth/secrets.enc` (ring's ChaCha20-Poly1305, its key the 0600 file `secrets.key`). **The OS keychain is not wired in yet** (owner decision of 2026-12-17; follow-up #322): the production keychain answers "unavailable", so `hf.login` writes `hf_token` to `secrets.enc`, its result carrying `RRS-S4001` once, and every read finds it there. The read-through rules are still the contract, built and tested against a fake keychain: reading `hf_token` tries the keychain first, then the file, so a token saved while the keychain wasn't answering is still found; new writes go to the keychain when it answers. There is no kernel-keyring step. No token in either store is `RRS-N3007` for `hf.license.check` and a gated download; a public model's download goes on without one. A keychain that refuses the read is `RRS-S4002`; a keychain that isn't answering while the file lacks the token is `RRS-S4004` only where the token is needed.
-- The Hub's answers to whoami and to the repository metadata: 401 is `RRS-N3007`; 429, 5xx or a network error is `RRS-N3014` (busy or unreachable, nothing changed; try again), never `RRS-N3007`; any 3xx is `RRS-N3015` (a redirect on a Hub API request, not retried). On the license probe (HEAD on one file) a 429, 5xx or network error is `RRS-N3014` too, and a redirect counts as access granted, because the Hub redirects an LFS file to its CDN only after its access check; a 403 is `RRS-N3005` with the model page link (`cardData.license_link`, else `https://huggingface.co/<repo_id>`).
+- The Hub's answers to whoami and to the repository metadata: 401 is `RRS-N3007`; 429, 5xx or a network error is `RRS-N3014` (busy or unreachable, nothing changed; try again), never `RRS-N3007`; any 3xx is `RRS-N3015` (a redirect on a Hub API request, not retried). On the license probe (HEAD on one file) a 429, 5xx or network error is `RRS-N3014` too. A redirect whose `Location` leaves the Hub's host counts as access granted, because the Hub redirects an LFS file to its CDN only after its access check; a redirect that stays on the Hub (no `Location`, a path, or the Hub's own address, as for a renamed repository) says nothing about access and is `RRS-N3015`. No redirect is followed. A 403 is an answer, not a failure: the result says `accepted: false` with `license_url`, the model page link (`cardData.license_link`, else `https://huggingface.co/<repo_id>`), and carries `RRS-N3005` (its fix: `hf.license.check` again) the way a write's result carries `RRS-S4001`. `rastai hf license check` then prints the result and the diagnostic and exits 0, as every command that ran and answered does; a caller reads `accepted`. Every Hub answer is read up to 4 MiB; one past it is `RRS-N3014`. A pasted token loses the spaces and newline around it, and one that still isn't a token (empty, a space or control character inside, over 1024 bytes) is `RRS-C0002` before any request.
 - The daemon's Hub API requests (whoami, repository metadata, the license probe) are tagged with the egress purpose `hf_api` (contracts 7.3), so the egress badge shows while each one runs, as it does for downloads (`hf_download`).
 - The license tag is stored in `models.license` and carries into run records and exports (§10).
 
 **Persisted:** `hf_token` in `secrets.enc` while the keychain is not wired in (M2-18), later in the OS keychain when it answers (durable). Journal rows with the token redacted. Plans and checks write nothing.
 
-**Tests:** unit tests against `fixtures/hf-server/` (never the real Hub): no token → `RRS-N3007`, 403 → `RRS-N3005`, 200 or a redirect on the probe → accepted, 429 or 5xx → `RRS-N3014`, a redirect on whoami or metadata → `RRS-N3015`, each request reported under `hf_api`; a journal test proving the `hf.login` row holds `<redacted>`; read-through tests against a fake keychain (a secret only in the file is found; one in both comes from the keychain; a keychain write removes the file's copy; with the keychain not answering an optional lookup goes on, a needed one is `RRS-S4004` and a delete removes the file's copy with `RRS-S4008`; `secret.list` names each store, sorted by name; with the production keychain, everything lands in the file with `RRS-S4001`); the file tests (`secrets.enc` and `secrets.key` written 0600 through their `.tmp` file, either refused when open to group or others with `RRS-S4005`, a damaged or wrongly keyed file `RRS-S4006`).
+**Tests:** unit tests against `fixtures/hf-server/` (never the real Hub): no token → `RRS-N3007`, 403 → `accepted: false` with the link and `RRS-N3005`, 200 or a redirect to the CDN on the probe → accepted, a redirect that stays on the Hub → `RRS-N3015`, 429 or 5xx → `RRS-N3014`, a redirect on whoami or metadata → `RRS-N3015`, each request reported under `hf_api`; a journal test proving the `hf.login` row holds `<redacted>`; read-through tests against a fake keychain (a secret only in the file is found; one in both comes from the keychain; a keychain write removes the file's copy; with the keychain not answering an optional lookup goes on, a needed one is `RRS-S4004` and a delete removes the file's copy with `RRS-S4008`; `secret.list` names each store, sorted by name; with the production keychain, everything lands in the file with `RRS-S4001`); the file tests (`secrets.enc` and `secrets.key` written 0600 through their `.tmp` file, either refused when open to group or others with `RRS-S4005`, a damaged or wrongly keyed file `RRS-S4006`).
 
 ### 1.5 Model and SAE download job
 

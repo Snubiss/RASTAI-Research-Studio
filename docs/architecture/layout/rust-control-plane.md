@@ -230,7 +230,8 @@ cognitive_complexity = "warn"
   - `tokenizers`, `minijinja` → `rastai-gateway`
   - `rusqlite` → `rastai-store`
   - `pyo3` → `rastai-formats-python`; `wasm-bindgen` → `rastai-formats-wasm`
-  - `keyring` → `rastai-server`
+  - `keyring` → `rastai-server` (`keychain.rs`, once #322 wires it in)
+  - `ring` → `rastai-server` (`secrets_file.rs`), with `rustls` and `rustls-webpki` as its allowed third-party parents
   - `blake3` → `rastai-formats`
   - `ed25519-dalek` → `rastai-node`
   - `mysql_async` → `rastai-archive`
@@ -2257,13 +2258,14 @@ crates/rastai-server/
                               trailing newline (RRS-C1010 refuses a malformed, unreadable or uncreatable token); daemon.key
                               through rastai_node::identity (load_or_create_identity, sign_challenge, verify_challenge), the
                               one Ed25519 wrapper
-    secrets.rs                get, set, delete, list names and stores; the OS keychain first, then secrets_file.rs, read
-                              through (contracts 8.5), behind a small keychain interface a fake implements in tests; the
-                              production keychain answers "unavailable" until follow-up #322 makes this file the only
-                              keyring import
+    keychain.rs               the Keychain trait (read, write, remove one name) and OsKeychain, which answers
+                              "unavailable" (not_wired_in) until follow-up #322 makes this file the only keyring import
+    secrets.rs                get, set, delete, list names and stores; the OS keychain (keychain.rs) first, then
+                              secrets_file.rs, read through (contracts 8.5); a fake keychain stands in for it in tests
     secrets_file.rs           the only ring import: <config>/auth/secrets.enc sealed with ChaCha20-Poly1305, its key the
                               0600 file secrets.key; both written 0600 through a .tmp file, either refused when its mode
-                              isn't 0600 (RRS-S4005), unreadable, damaged or failing to decrypt is RRS-S4006
+                              isn't 0600 (RRS-S4005), unreadable, not a regular file, damaged or failing to decrypt is
+                              RRS-S4006; a write that fails is RRS-S3005 (RRS-S3002 for a full disk)
     policy.rs                 check_data_policy(): the one data-policy check (RRS-C1009, plan §10 row 37), called by chat.*,
                               dataset.import, StartJob on a remote node, NodeHubService.GatewayGenerate, /v1 (routing.rs)
                               and the archiver for every project it would send
@@ -2648,15 +2650,22 @@ pub enum PolicyTarget {
 pub fn check_data_policy(policy: DataPolicy, target: &PolicyTarget) -> Result<(), Diagnostic>   // RRS-C1009, fix settings.set privacy.data_policy
 pub fn policy_target_for_route(route: &RouteTarget) -> PolicyTarget          // the gateway's resolved route, for chat.* and /v1
 
-// secrets.rs
-pub fn get_secret(account: &str) -> Result<Option<String>, ServerError>         // account names from contracts §8.5,
-                                                                                // archive.mysql and archive.objects included
-pub fn set_secret(account: &str, value: &str) -> Result<(), ServerError>
-pub fn delete_secret(account: &str) -> Result<(), ServerError>
-pub fn list_secret_names() -> Result<Vec<String>, ServerError>
+// secrets.rs (as built in M2-18; contracts 15.1 "M2-18 names")
+pub fn new_secret_stores() -> SecretStores                                       // OsKeychain and the file's lock
+pub fn get_secret(stores: &SecretStores, paths: &DataPaths, name: &str)         // a caller that needs the value:
+    -> Result<Option<String>, ServerError>                                       // RRS-S4004 when the keychain may hold it
+pub fn get_optional_secret(stores: &SecretStores, paths: &DataPaths, name: &str)
+    -> Result<OptionalSecret, ServerError>                                       // a bad file rides as `warning`
+pub fn set_secret(stores: &SecretStores, paths: &DataPaths, name: &str, value: &str)
+    -> Result<SecretWritten, ServerError>                                        // `store`, RRS-S4001 when it is the file
+pub fn delete_secret(stores: &SecretStores, paths: &DataPaths, name: &str)
+    -> Result<SecretDeleted, ServerError>                                        // `removed`, RRS-S4008 when not answering
+pub fn preview_delete_secret(stores: &SecretStores, paths: &DataPaths, name: &str)
+    -> Result<SecretDeleted, ServerError>                                        // a dry run's answer
+pub fn list_secrets(stores: &SecretStores, paths: &DataPaths) -> Result<SecretListing, ServerError>
 ```
 
-**The secret stores** (contracts 8.5; owner decisions of 2026-10-15 and 2026-12-17 on issue #74; this closes contracts open question 7). There are two, the OS keychain in `secrets.rs` and the encrypted file through `ring` in `secrets_file.rs`; the kernel keyring is not one of them. **The OS keychain is not wired in yet:** `keyring`'s Linux store fails `just deny`, so `secrets.rs` reaches the keychain through a small interface whose production implementation answers "unavailable" and whose test implementation is a fake; follow-up #322 wires `keyring` in behind it. Until then every secret is in `secrets.enc` and each write that lands in the file carries `RRS-S4001` once on its result. Lookups read through (the keychain, then the file), a write that lands in the keychain removes the name from the file, and `secret.list` names each secret's store; contracts 8.5 has the rules, the codes and the fixed `{reason}` words. The code PR settles the functions' final signatures and registers them in contracts 15.1; the list above is the draft.
+**The secret stores** (contracts 8.5; owner decisions of 2026-10-15 and 2026-12-17 on issue #74; this closes contracts open question 7). There are two, the OS keychain through `keychain.rs` and the encrypted file through `ring` in `secrets_file.rs`, which `secrets.rs` reads through; the kernel keyring is not one of them. **The OS keychain is not wired in yet:** `keyring`'s Linux store fails `just deny`, so `secrets.rs` reaches the keychain through a small interface whose production implementation answers "unavailable" and whose test implementation is a fake; follow-up #322 wires `keyring` in behind it. Until then every secret is in `secrets.enc` and each write that lands in the file carries `RRS-S4001` once on its result. Lookups read through (the keychain, then the file), a write that lands in the keychain removes the name from the file, and `secret.list` names each secret's store; contracts 8.5 has the rules, the codes and the fixed `{reason}` words. The signatures above are the ones M2-18 built, registered in contracts 15.1.
 
 - **Cipher:** ring's `CHACHA20_POLY1305` AEAD, called directly from `secrets_file.rs` and nowhere else. It is constant-time in software, so it is safe on a CPU without AES instructions, where AES-GCM is not. A 12-byte nonce from the operating system's random source on every write; the file is the nonce, then the sealed JSON `{"format_version": 1, "secrets": {...}}` and its 16-byte tag.
 - **Key source:** the file `<config>/auth/secrets.key`, 32 bytes from the operating system's random source written as 64 lowercase hex characters, written and synced before the first `secrets.enc`, so a crash between the two never leaves a file without its key. The bytes are the key itself; nothing is derived from a password, because the daemon has to read the file without the user (threat model assumption 1). A missing key beside an existing `secrets.enc` is `RRS-S4006`, never a new key.
@@ -2789,7 +2798,7 @@ pub fn blob_response_headers(stored_media_type: &str, content_hash: &str) -> Vec
 | External | http-body | the frame type of `Subscribe`'s streamed body (`ChannelBody`, axum's `HttpBody`) | `http/connect.rs` |
 | External | prost | Connect message encoding | `http/connect.rs` |
 | External | serde_json | Connect JSON, handler results | `http/connect_json.rs` |
-| External | keyring | OS keychain (§27, owner decision 1) | `secrets.rs` |
+| External | keyring | OS keychain (§27, owner decision 1; wired in by #322) | `keychain.rs` |
 | External | ring | ChaCha20-Poly1305 for `secrets.enc` (§27; owner approval of 2026-10-15 on issue #74) | `secrets_file.rs` |
 
 `ed25519-dalek` is not a dependency of this crate (contracts §2.5): the daemon key is loaded, and challenges signed and verified, by `rastai_node::identity`. `mysql_async` isn't either: only `rastai-archive` talks to MySQL, and this crate hands it credentials as plain values.
