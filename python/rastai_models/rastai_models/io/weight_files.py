@@ -4,11 +4,15 @@
 The index comes from a download, so it is untrusted input, and this module is its parser: Python's json reads the
 text, and everything after that is checked here before any path is opened. The index must be a JSON object, at most
 MAX_INDEX_BYTES, whose `weight_map` maps each tensor name to a shard: a plain file name ending in `.safetensors`, never
-a path, so no index can reach a file outside its folder. A repeated key is refused, because json would keep only the
-last one and a tensor could quietly move to another shard. All of that is RRS-M2006. Then the index must agree with
-the shards, each opened through SafetensorsFile, whose header the wheel checks: every shard it names exists, every
-tensor it lists is in its shard, and every tensor of a shard is listed for that shard, so a tensor in two shards is
-refused too (RRS-M2007). tests/test_loading.py holds the seeded mutation test of this parser (ADR-0037, contracts 12.5).
+a path, so no index can reach a file outside its folder (is_plain_shard_name also refuses names that differ across
+platforms or read as something else), naming at most MAX_SHARD_COUNT shards. A repeated key is refused, because json
+would keep only the last one and a tensor could quietly move to another shard. All of that is RRS-M2006. Then the
+index must agree with the shards, each opened through SafetensorsFile, whose header the wheel checks: every shard it
+names exists and opens, every tensor it lists is in its shard, and every tensor of a shard is listed for that shard,
+so a tensor in two shards is refused too (RRS-M2007). A shard whose header the wheel refuses keeps its RRS-E60xx code.
+A shard may be a symbolic link, as every file of a Hugging Face snapshot is (into `../../blobs/`); where a link may
+point is the owner's open question (docs/security/threat-model.md). tests/test_loading.py holds the seeded mutation
+test of this parser (ADR-0037, contracts 12.5).
 
 A folder with neither file is RRS-M2005 when it holds pickle weights (`.bin`, `.pt`, ...), which are never loaded
 (ADR-0024), and RRS-M2001 otherwise.
@@ -19,6 +23,7 @@ index, which is written last and atomically, so a reader never finds an index wh
 
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 import torch
@@ -46,6 +51,24 @@ NOT_PLAIN_NAMES = ("", ".", "..")
 INDEX_INDENT = 2
 # The longest file name Linux, macOS and Windows file systems take; a longer one can't be a shard on disk.
 MAX_SHARD_NAME_BYTES = 255
+# The most shards an index may name. Every shard stays open (memory-mapped) while the model binds, so each costs a
+# file handle: 512 is under Linux's default soft limit of 1024 with room for the process's own, and above the largest
+# public checkpoints (Llama 3.1 405B has 191 shards, DeepSeek-V3 163). macOS's default soft limit is 256, so there a
+# checkpoint with more shards than that fails to open a shard, which is RRS-M2007 with the operating system's reason.
+MAX_SHARD_COUNT = 512
+# Unicode categories a shard name may not hold: control characters (Cc), format characters (Cf: the bidi overrides
+# that make a name read backwards, zero-width characters) and lone surrogates (Cs), which no file system stores.
+REFUSED_CHARACTER_CATEGORIES = ("Cc", "Cf", "Cs")
+# Names Windows keeps for devices, whatever their extension and case: `nul.safetensors` opens the null device.
+WINDOWS_DEVICE_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{number}" for number in range(1, 10)}
+    | {f"LPT{number}" for number in range(1, 10)}
+)
+# Windows drops trailing spaces and dots from a name, and leading ones hide or disguise it.
+TRIMMED_EDGE_CHARACTERS = (" ", ".")
+# The prefix of the shard names write_weight_files writes, used to refuse a folder that already holds some.
+SHARD_NAME_PREFIX = "model-"
 
 
 def open_weight_files(model_folder: str | Path) -> list[SafetensorsFile]:
@@ -82,13 +105,13 @@ def open_sharded_weights(folder: Path, index_file: Path) -> list[SafetensorsFile
     """Every shard the index names, opened, once the index and the shards agree. Nothing stays open on a refusal."""
     weight_map = read_weight_index(index_file)
     shard_names = sorted(set(weight_map.values()))
+    if len(shard_names) > MAX_SHARD_COUNT:
+        reason = f"it names {len(shard_names)} shards, more than the {MAX_SHARD_COUNT} the reader opens at once"
+        raise index_unreadable(index_file, reason)
     shards: dict[str, SafetensorsFile] = {}
     try:
         for shard_name in shard_names:
-            shard_path = folder / shard_name
-            if not shard_path.is_file():
-                raise index_mismatch(index_file, f"the shard {shard_name} it names is missing")
-            shards[shard_name] = SafetensorsFile(shard_path)
+            shards[shard_name] = open_shard(folder, index_file, shard_name)
         check_index_matches_shards(index_file, weight_map, shards)
     except BaseException:
         close_weight_files(list(shards.values()))
@@ -96,13 +119,30 @@ def open_sharded_weights(folder: Path, index_file: Path) -> list[SafetensorsFile
     return [shards[shard_name] for shard_name in shard_names]
 
 
+def open_shard(folder: Path, index_file: Path, shard_name: str) -> SafetensorsFile:
+    """One shard, opened through the reader. A missing shard, or one the operating system won't open (permission, too
+    many open files), is RRS-M2007; a shard whose header the wheel refuses keeps the wheel's RRS-E60xx code."""
+    shard_path = folder / shard_name
+    if not shard_path.is_file():
+        raise index_mismatch(index_file, f"the shard {shard_name} it names is missing")
+    try:
+        return SafetensorsFile(shard_path)
+    except OSError as error:
+        raise index_mismatch(
+            index_file, f"the shard {shard_name} can't be opened ({error.strerror or error})"
+        ) from None
+
+
 def read_weight_index(index_file: Path) -> dict[str, str]:
     """The index's tensor name → shard name map, after every rule of the module docstring (RRS-M2006)."""
-    size = index_file.stat().st_size
-    if size > MAX_INDEX_BYTES:
-        raise index_unreadable(index_file, f"it is {size} bytes, more than the {MAX_INDEX_BYTES} an index may be")
+    # The size is decided from what is read, not from a stat before it, so a file that grows in between can't slip
+    # past the cap: at most one byte more than the cap is ever read.
+    with open(index_file, "rb") as file:
+        index_bytes = file.read(MAX_INDEX_BYTES + 1)
+    if len(index_bytes) > MAX_INDEX_BYTES:
+        raise index_unreadable(index_file, f"it is larger than the {MAX_INDEX_BYTES} bytes an index may be")
     try:
-        text = index_file.read_bytes().decode("utf-8")
+        text = index_bytes.decode("utf-8")
         index = json.loads(text, object_pairs_hook=refuse_repeated_keys)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise index_unreadable(index_file, f"it isn't JSON ({error})") from None
@@ -136,15 +176,31 @@ def check_weight_map_entry(index_file: Path, tensor_name: object, shard_name: ob
 
 
 def is_plain_shard_name(shard_name: str) -> bool:
-    """A file name directly in the folder, ending in SHARD_SUFFIX: no separator, no `..`, no drive, no NUL, and no
-    longer than a file system allows (the operating system would refuse it with an error of its own)."""
-    if shard_name in NOT_PLAIN_NAMES or "\x00" in shard_name or ":" in shard_name:
+    """A file name directly in the folder, ending in SHARD_SUFFIX, that names the same file on every platform and reads
+    as what it is: no separator, no `..`, no drive, no control, bidi or invisible character, no Windows device name,
+    no leading or trailing space or dot, and no longer than a file system allows (the operating system would refuse it
+    with an error of its own)."""
+    if shard_name in NOT_PLAIN_NAMES or ":" in shard_name:
         return False
     if len(shard_name.encode("utf-8", errors="replace")) > MAX_SHARD_NAME_BYTES:
         return False
     if any(separator in shard_name for separator in PATH_SEPARATORS):
         return False
-    return shard_name.endswith(SHARD_SUFFIX) and len(shard_name) > len(SHARD_SUFFIX)
+    if any(unicodedata.category(character) in REFUSED_CHARACTER_CATEGORIES for character in shard_name):
+        return False
+    if not shard_name.endswith(SHARD_SUFFIX) or len(shard_name) == len(SHARD_SUFFIX):
+        return False
+    stem = shard_name[: -len(SHARD_SUFFIX)]
+    if stem.startswith(TRIMMED_EDGE_CHARACTERS) or stem.endswith(TRIMMED_EDGE_CHARACTERS):
+        return False
+    return not is_windows_device_name(shard_name)
+
+
+def is_windows_device_name(file_name: str) -> bool:
+    """Whether Windows reads `file_name` as a device: its part before the first dot, without trailing spaces, is a
+    reserved name in any case."""
+    device_part = file_name.split(".")[0].rstrip(" ")
+    return device_part.upper() in WINDOWS_DEVICE_NAMES
 
 
 def check_index_matches_shards(
@@ -175,9 +231,9 @@ def write_weight_files(model_folder: str | Path, tensors: dict[str, torch.Tensor
     """Writes `tensors` into `model_folder` in the layout open_weight_files reads, and returns the names written.
     Tensors go into shards in name order, each shard closed before it would pass `max_shard_bytes` (a tensor larger
     than that gets a shard of its own). One shard is written as `model.safetensors`; more are numbered, with the
-    index written after them. Write into a new folder: open_weight_files reads a `model.safetensors` before an index,
-    so one left from an earlier write would hide the shards."""
+    index written after them. A folder that already holds weight files is refused (refuse_folder_with_weights)."""
     folder = Path(model_folder)
+    refuse_folder_with_weights(folder)
     groups = group_into_shards(tensors, max_shard_bytes)
     if len(groups) == 1:
         write_safetensors(folder / SINGLE_FILE_NAME, groups[0])
@@ -194,6 +250,25 @@ def write_weight_files(model_folder: str | Path, tensors: dict[str, torch.Tensor
     write_index(folder / INDEX_FILE_NAME, weight_map, total_size)
     written_names.append(INDEX_FILE_NAME)
     return written_names
+
+
+def refuse_folder_with_weights(folder: Path) -> None:
+    """A folder that already holds weights is refused (ValueError, a bug in the caller): an old `model.safetensors`
+    would hide new shards, an old index would name old shards, and old shards beside a new single file or index would
+    be left for a later reader. Refusing any of them means the reader always reads exactly what was written."""
+    if not folder.is_dir():
+        return
+    held = sorted(path.name for path in folder.iterdir() if is_written_weight_name(path.name))
+    if held:
+        raise ValueError(
+            f"{folder} already holds weight files ({', '.join(held)}); write the weights into a new folder"
+        )
+
+
+def is_written_weight_name(file_name: str) -> bool:
+    if file_name in (SINGLE_FILE_NAME, INDEX_FILE_NAME):
+        return True
+    return file_name.startswith(SHARD_NAME_PREFIX) and file_name.endswith(SHARD_SUFFIX)
 
 
 def group_into_shards(tensors: dict[str, torch.Tensor], max_shard_bytes: int) -> list[dict[str, torch.Tensor]]:

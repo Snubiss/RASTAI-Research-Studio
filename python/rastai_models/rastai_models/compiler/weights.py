@@ -4,8 +4,10 @@ Two ways in, nothing else:
 - `bind_weights`: strictly from safetensors files, read through SafetensorsFile, so every header has passed the
   rastai_formats check first (contracts 2.4 rule 10) and nothing is ever unpickled. Strict means every parameter
   needs a tensor and every tensor a parameter, with the same shape. A tensor's dtype is converted to its parameter's
-  (a bf16 file loads into an fp32 model). Every name, and every shape the headers give, is checked before the first
-  value is read, so a refused bind leaves the model as it was.
+  (a bf16 file loads into an fp32 model) when both are floating point; an integer or bool tensor for a float
+  parameter, or the reverse, is RRS-M2004 unless a family's conversion produced a fitting one. Every name, and every
+  shape and dtype kind the headers give, is checked before the first value is read, so a refused bind leaves the
+  model as it was.
 - `init_weights`: a fresh design, from one seed. Each op module draws its values in graph order from one CPU
   generator, so the same seed gives the same weights every time, on any device and in any dtype.
 
@@ -36,6 +38,8 @@ from rastai_models.io.safetensors_reader import SafetensorsFile
 SHOWN_NAME_COUNT = 10
 # The attribute CompiledModel keeps its op modules under: the first part of a parameter's state_dict key.
 OP_MODULES_ATTRIBUTE = "op_modules"
+# torch writes a dtype as `torch.float32`; messages show `float32`.
+TORCH_DTYPE_PREFIX = "torch."
 
 
 @dataclass(frozen=True)
@@ -141,11 +145,12 @@ def check_names(
 
 
 def check_header_shapes(parameters: dict[str, torch.nn.Parameter], sources: dict[str, TensorSource]) -> None:
-    """Every shape from the headers, before any tensor byte is read. Only without a family: a conversion may change
-    a shape, so then each is checked after it (load_parameter_tensor)."""
+    """Every shape and dtype kind from the headers, before any tensor byte is read. Only without a family: a
+    conversion may change both, so then each is checked after it (load_parameter_tensor)."""
     for name, parameter in parameters.items():
         source = sources[name]
         check_shape(name, source.weight_file.shape(source.file_name), parameter)
+        check_dtype_kind(name, source.weight_file.dtype(source.file_name), parameter)
 
 
 def check_shape(name: str, found_shape: list[int], parameter: torch.nn.Parameter) -> None:
@@ -153,6 +158,24 @@ def check_shape(name: str, found_shape: list[int], parameter: torch.nn.Parameter
     if found_shape != expected_shape:
         message = f"Tensor {name} has shape {found_shape}, but the ModelSpec needs {expected_shape}."
         raise ModelError(RRS_M2004, message)
+
+
+def check_dtype_kind(name: str, found_dtype: torch.dtype, parameter: torch.nn.Parameter) -> None:
+    """A tensor converts to its parameter's dtype only when both are floating point, or both aren't. An integer or
+    bool tensor for a float parameter is a quantized or wrong file, which a plain cast would hide (RRS-M2004, the
+    code of a tensor that doesn't fit its parameter); a family that dequantizes converts it first."""
+    if found_dtype.is_floating_point != parameter.dtype.is_floating_point:
+        found = dtype_name(found_dtype)
+        expected = dtype_name(parameter.dtype)
+        message = (
+            f"Tensor {name} has dtype {found}, but the ModelSpec needs {expected}: floating point values and integer "
+            "or bool values don't convert into each other."
+        )
+        raise ModelError(RRS_M2004, message)
+
+
+def dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).removeprefix(TORCH_DTYPE_PREFIX)
 
 
 def load_parameter_tensor(
@@ -169,6 +192,7 @@ def load_parameter_tensor(
     tensor = source.weight_file.load(source.file_name, device=device)
     tensor = family.convert_tensor(source.file_name, tensor)
     check_shape(name, list(tensor.shape), parameter)
+    check_dtype_kind(name, tensor.dtype, parameter)
     return tensor.to(dtype=parameter.dtype)
 
 

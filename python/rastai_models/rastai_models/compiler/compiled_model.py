@@ -101,14 +101,19 @@ class CompiledModel(nn.Module):
     def prepare(self, device: str | torch.device) -> None:
         """Builds every op's per-device tables (the RoPE inverse frequencies, the embedding scale) on `device`: after
         bind_weights filled a model compiled on the meta device, and before any graph capture, which may not copy
-        from the CPU. Raises ValueError when a parameter or buffer is still on the meta device afterwards: its
-        weights were never bound."""
+        from the CPU. Raises ValueError when a parameter or buffer is still on the meta device afterwards (its
+        weights were never bound) or on another device than `device` (it was bound to another one): a pass would
+        otherwise fail later, inside a kernel, with a message that names no tensor."""
         for op_module in self.op_modules:
             op_module.prepare(device)
-        left_on_meta = [name for name, tensor in self.named_parameters() if tensor.is_meta]
-        left_on_meta += [name for name, tensor in self.named_buffers() if tensor.is_meta]
+        tensors = list(self.named_parameters()) + list(self.named_buffers())
+        left_on_meta = [name for name, tensor in tensors if tensor.is_meta]
         if left_on_meta:
             raise ValueError(f"{left_on_meta[:3]} are still on the meta device; bind the weights before prepare")
+        wanted = torch.device(device)
+        elsewhere = [f"{name} on {tensor.device}" for name, tensor in tensors if not is_on_device(tensor, wanted)]
+        if elsewhere:
+            raise ValueError(f"{elsewhere[:3]} aren't on {wanted}; bind the weights to the device prepare is given")
 
     def point_names(self) -> list[str]:
         """The observation points a pass can emit, in graph order. A node's sibling points come first, in the order its
@@ -143,3 +148,10 @@ def read_step_input(source: StepInput, input_sequence: torch.Tensor, outputs: di
     # sequence_length gives the range what it has, as slicing does; TextCNN pools over whatever length arrives.
     span = source.input_range
     return input_sequence[:, span.start : span.end]
+
+
+def is_on_device(tensor: torch.Tensor, device: torch.device) -> bool:
+    """`cuda` matches any CUDA device and `cuda:1` only that one, as torch reads a device without an index."""
+    if tensor.device.type != device.type:
+        return False
+    return device.index is None or tensor.device.index == device.index
