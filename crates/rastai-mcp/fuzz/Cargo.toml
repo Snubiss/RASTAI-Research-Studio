@@ -28,7 +28,7 @@ path = "../../rastai-proto"
 
 # Reads back the arguments of a tool call. The same exact version as the root Cargo.toml.
 [dependencies.serde_json]
-version = "=1.0.151"
+version = "=1.0.157"
 
 # An independent workspace for the fuzz targets.
 [workspace]

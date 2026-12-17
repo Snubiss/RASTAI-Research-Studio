@@ -177,11 +177,11 @@ publish = false            # nothing goes to crates.io; also lets cargo-deny acc
 [workspace.dependencies]
 # Every external crate is declared here once, with an exact version. Member crates write `tokio = { workspace = true }`.
 # The reason and allowed users of each one are in [workspace.metadata.rastai.allowlist] below.
-tokio = { version = "=1.53.0", default-features = false }
+tokio = { version = "=1.53.3", default-features = false }
 axum = { version = "=0.8.9", default-features = false }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
-rusqlite = { version = "=0.40.2", features = ["bundled"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
 blake3 = "=1.x.y"           # exact version pinned when the crate is first added
 miniz_oxide = "=0.x.y"      # inflate only, behind rastai-formats/src/zip/inflate.rs
 libc = "=0.2.x"             # one statvfs call, rastai-store/src/disk_space.rs (ADR-0033)
