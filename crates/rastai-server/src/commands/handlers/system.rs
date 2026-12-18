@@ -56,7 +56,7 @@ use crate::secrets::{
 use crate::server_state::Server;
 use crate::shutdown::request_shutdown;
 use crate::support_bundle::{
-    BUNDLE_FAILED_JOBS, BundleInputs, BundleLimits, build_bundle, bundle_failed_jobs, check_bundle_path,
+    BundleInputs, BundleLimits, build_bundle, bundle_failed_jobs, check_bundle_path, failed_jobs_filter,
     write_bundle_file,
 };
 
@@ -78,7 +78,6 @@ const EGRESS_REPORT_BUFFER: usize = 16;
 const HF_TOKEN_LIMIT_BYTES: usize = 1024;
 const HF_TOKEN_EXPECTED: &str = "a token of 1 to 1024 visible ASCII characters with no spaces";
 /// The support bundle's failed-jobs list reads only this state (contracts 6.7).
-const FAILED_JOB_STATE: &str = "failed";
 const CODE_ZIP_UNWRITABLE: &str = "RRS-E1008";
 const ZIP_FAILED_REASON: &str = "the support bundle's zip couldn't be built";
 const CODE_BUNDLE_WRITE_FAILED: &str = "RRS-S3005";
@@ -410,13 +409,7 @@ async fn bundle_inputs(context: &CommandContext<'_>) -> Result<BundleInputs, Vec
     let node_id = embedded_node_id(server);
     let hardware = get_hardware_on_node(server, &node_id).await;
     // Only the newest failed jobs of the embedded node are read, not every failed job.
-    let filter = JobFilter {
-        state: FAILED_JOB_STATE.to_string(),
-        node_id: node_id.clone(),
-        limit: Some(BUNDLE_FAILED_JOBS as u32),
-        ..JobFilter::default()
-    };
-    let failed_jobs = bundle_failed_jobs(read_jobs(server, &filter)?, &node_id);
+    let failed_jobs = bundle_failed_jobs(read_jobs(server, &failed_jobs_filter(&node_id))?, &node_id);
     // Without a home folder nothing is written as `~`; every other rule still runs.
     let home_folder = read_path_environment()
         .map(|environment| environment.home.to_string_lossy().into_owned())

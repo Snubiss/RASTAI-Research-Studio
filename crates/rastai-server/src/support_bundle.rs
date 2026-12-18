@@ -36,7 +36,7 @@ use rastai_formats::limits::ImportLimits;
 use rastai_formats::zip::writer::write_small_zip;
 use rastai_node::pause_points::pause_at;
 use rastai_proto::node::v1::{EnvironmentInfo, GetHardwareResponse};
-use rastai_store::index::runs::JobRow;
+use rastai_store::index::runs::{JobFilter, JobRow};
 use serde_json::{Map, Value, json};
 
 use crate::bundle_text::{CleanText, clean_characters, clean_json_entry, clean_log, clean_stderr};
@@ -83,6 +83,9 @@ const STATUS_SOURCE: &str = "system.status";
 const SETTINGS_SOURCE: &str = "settings.get";
 const HARDWARE_SOURCE: &str = "GetHardware";
 const FAILED_JOBS_SOURCE: &str = "job.list";
+/// The answers the daemon computes, never left out by the total cap: each is cut to `1 / ANSWER_SHARE_OF_CAP` of it.
+const ANSWER_SOURCES: &[&str] = &[STATUS_SOURCE, SETTINGS_SOURCE, HARDWARE_SOURCE, FAILED_JOBS_SOURCE];
+const ANSWER_SHARE_OF_CAP: u64 = 8;
 const STATE_ROOT: &str = "<state>";
 const DATA_ROOT: &str = "<data>";
 
@@ -237,6 +240,7 @@ pub fn build_bundle(inputs: &BundleInputs, limits: &BundleLimits) -> Result<Buil
         home,
     );
     add_stderr_entries(&mut collected, &inputs.paths, &inputs.failed_jobs, limits, home);
+    cut_answers_to_their_share(&mut collected, limits.max_bytes / ANSWER_SHARE_OF_CAP);
     let zip_bytes = zip_within_total_cap(inputs, &mut collected, limits.max_bytes)?;
     Ok(BuiltBundle {
         zip_bytes,
@@ -247,7 +251,8 @@ pub fn build_bundle(inputs: &BundleInputs, limits: &BundleLimits) -> Result<Buil
 /// The zip, with entries left out until the zip itself is within `max_bytes`: the cleaned text, not the bytes read,
 /// is what is written, and rule 1 can make it larger (an invalid byte becomes a 3-byte U+FFFD). The oldest rotated
 /// logs go first (`node.2`, `daemon.2`, then the `.1` files), then the stderr entries from the oldest job, the hardware
-/// profile and the current logs. The answers the daemon computes are always kept.
+/// profile and the current logs. The answers the daemon computes are always kept, each already cut to its share of the
+/// cap (`cut_answers_to_their_share`), so the zip stays within any cap that leaves room for the manifest.
 fn zip_within_total_cap(
     inputs: &BundleInputs,
     collected: &mut Collected,
@@ -268,6 +273,22 @@ fn zip_within_total_cap(
         };
         let removed = collected.entries.remove(position);
         skip(collected, &removed.source, SkipReason::OverTotalCap);
+    }
+}
+
+/// Each answer the daemon computes is kept to `share` bytes, cut after its last whole line within them and marked
+/// `cut` (the answers are pretty JSON, one value per line), so together they take at most half the cap.
+fn cut_answers_to_their_share(collected: &mut Collected, share: u64) {
+    let share = usize::try_from(share).unwrap_or(usize::MAX);
+    for entry in &mut collected.entries {
+        if ANSWER_SOURCES.contains(&entry.source.as_str()) && entry.bytes.len() > share {
+            let last_whole = entry.bytes[..share]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |at| at + 1);
+            entry.bytes.truncate(last_whole);
+            entry.cut = true;
+        }
     }
 }
 
@@ -299,6 +320,16 @@ fn next_left_out(entries: &[BundleEntry]) -> Option<usize> {
         }
     }
     None
+}
+
+/// What the bundle reads from the `jobs` index: the embedded node's failed jobs, the newest `BUNDLE_FAILED_JOBS` only.
+pub fn failed_jobs_filter(embedded_node_id: &str) -> JobFilter {
+    JobFilter {
+        state: JOB_STATE_FAILED.to_string(),
+        node_id: embedded_node_id.to_string(),
+        limit: Some(BUNDLE_FAILED_JOBS as u32),
+        ..JobFilter::default()
+    }
 }
 
 /// The jobs whose stderr goes in: the `BUNDLE_FAILED_JOBS` newest failed jobs of the embedded node with a well-formed
@@ -1466,6 +1497,45 @@ mod tests {
             ["<state>/logs/node.jsonl"]
         );
         assert!(entry_text(&built.zip_bytes, "logs/daemon.jsonl").contains('\u{FFFD}'));
+        remove_root(&paths);
+    }
+
+    /// Review round 2, N15: when the answers the daemon computes are large, each is cut to an eighth of the cap and
+    /// marked `cut`, so the zip still keeps within it.
+    #[test]
+    fn large_answers_are_cut_to_their_share_and_the_zip_keeps_within_the_cap() {
+        let paths = test_paths("answers-cap");
+        let mut bundle_inputs = inputs(&paths, Vec::new());
+        let long_values: Vec<String> = (0..400).map(|number| format!("value number {number}")).collect();
+        bundle_inputs.settings = json!({"values": {"ui": {"recent": long_values}}});
+        bundle_inputs.status = json!({"app_version": "0.2.0", "nodes": long_values});
+        let limits = BundleLimits {
+            max_bytes: 12_000,
+            ..BundleLimits::default()
+        };
+        let built = build_bundle(&bundle_inputs, &limits).unwrap();
+        assert!(
+            built.zip_bytes.len() as u64 <= limits.max_bytes,
+            "{}",
+            built.zip_bytes.len()
+        );
+        let manifest = manifest_of(&built.zip_bytes);
+        let entries = manifest["entries"].as_array().unwrap();
+        for name in [SETTINGS_ENTRY, VERSIONS_ENTRY] {
+            let entry = entries.iter().find(|entry| entry["name"] == name).unwrap();
+            assert_eq!(entry["cut"], true, "{name}");
+            let size = entry["size_bytes"].as_u64().unwrap();
+            assert!(
+                size > 0 && size <= limits.max_bytes / ANSWER_SHARE_OF_CAP,
+                "{name}: {size}"
+            );
+            let text = entry_text(&built.zip_bytes, name);
+            assert_eq!(text.len() as u64, size);
+            assert!(text.ends_with('\n'), "{name} cut inside a line");
+        }
+        // Small answers stay whole.
+        let jobs = entries.iter().find(|entry| entry["name"] == FAILED_JOBS_ENTRY).unwrap();
+        assert_eq!(jobs["cut"], false);
         remove_root(&paths);
     }
 

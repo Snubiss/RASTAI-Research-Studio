@@ -17,6 +17,11 @@ use rastai_formats::byte_source::{SliceSource, VecSink};
 use rastai_formats::limits::ImportLimits;
 use rastai_formats::zip::reader::{copy_zip_entry, list_zip_entries};
 use rastai_server::server_state::Server;
+use rastai_server::support_bundle::{BUNDLE_FAILED_JOBS, failed_jobs_filter};
+use rastai_store::index::reads::open_index_reader;
+use rastai_store::index::runs::{JobRow, RunRow, list_jobs};
+use rastai_store::index::writes::IndexWrite;
+use rastai_store::writer_thread::write_index;
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -29,6 +34,9 @@ const BUNDLE_COMMAND: &str = "system.bundle";
 /// finds it if any entry holds it.
 const MARKER: &[u8] = b"rastai-bundle-marker-6f1d0c2a";
 const OUTSIDE_FOLDER: &str = "outside";
+/// More failed jobs than the bundle reads, and two on another node.
+const FAILED_JOBS_WRITTEN: usize = 14;
+const OTHER_NODE_ID: &str = "node_01JA2B3C4D5E6F7G8H9J0K1M2P";
 /// Files under `<config>/auth/` and `<data>/plugin-data/` that only the marker test writes.
 const AUTH_MARKER_FILES: &[&str] = &["secrets.enc", "secrets.key", "marker.txt"];
 const PLUGIN_DATA_MARKER_FILE: &str = "plugin-data/org.example.plugin/state.json";
@@ -189,4 +197,93 @@ async fn the_path_rules_and_the_dry_run() {
 
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
+}
+
+/// Review round 2: with more failed jobs than `BUNDLE_FAILED_JOBS` in the index, the bundle reads only that many rows,
+/// the embedded node's newest, and lists them in `failed-jobs/jobs.json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bundle_reads_only_the_newest_failed_jobs_of_the_embedded_node() {
+    let paths = test_paths("bundle-jobs");
+    let running = start_test_daemon(&paths).await;
+    let node_id = running.embedded_node.node_id.clone();
+    for number in 0..FAILED_JOBS_WRITTEN {
+        let run_id = format!("run_01JA2B3C4D5E6F7G8H9J0K1M{number:02}");
+        let job_node = if number % 7 == 6 {
+            OTHER_NODE_ID
+        } else {
+            node_id.as_str()
+        };
+        write_index(
+            &running.server.store.index,
+            IndexWrite::UpsertRun(failed_run(&run_id, job_node)),
+        )
+        .await
+        .unwrap();
+        let job = failed_job(&format!("job_01JA2B3C4D5E6F7G8H9J0K1M{number:02}"), &run_id, job_node);
+        write_index(&running.server.store.index, IndexWrite::UpsertJob(job))
+            .await
+            .unwrap();
+    }
+
+    let reader = open_index_reader(&running.server.store.index_readers).unwrap();
+    let read = list_jobs(&reader, &failed_jobs_filter(&node_id)).unwrap();
+    drop(reader);
+    let read_ids: Vec<&str> = read.iter().map(|job| job.job_id.as_str()).collect();
+    let expected: Vec<String> = (0..FAILED_JOBS_WRITTEN)
+        .rev()
+        .filter(|number| number % 7 != 6)
+        .take(BUNDLE_FAILED_JOBS)
+        .map(|number| format!("job_01JA2B3C4D5E6F7G8H9J0K1M{number:02}"))
+        .collect();
+    assert_eq!(read_ids, expected);
+
+    let target = outside_folder(&paths).join("jobs.zip");
+    make_bundle(&running.server, &target).await;
+    let entries = read_entries(&fs::read(&target).unwrap());
+    let (_, jobs_bytes) = entries
+        .iter()
+        .find(|(name, _)| name == "failed-jobs/jobs.json")
+        .unwrap();
+    let jobs: Value = serde_json::from_slice(jobs_bytes).unwrap();
+    let listed: Vec<&str> = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["job_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, expected);
+
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+fn failed_run(run_id: &str, node_id: &str) -> RunRow {
+    RunRow {
+        run_id: run_id.to_string(),
+        kind: "train".to_string(),
+        state: "failed".to_string(),
+        project_id: String::new(),
+        node_id: node_id.to_string(),
+        parent_run_id: String::new(),
+        record_hash: String::new(),
+        acked_sequence: 0,
+        created_unix_ms: 1,
+        finished_unix_ms: Some(2),
+        pinned: false,
+        archive_state: "local".to_string(),
+    }
+}
+
+fn failed_job(job_id: &str, run_id: &str, node_id: &str) -> JobRow {
+    JobRow {
+        job_id: job_id.to_string(),
+        run_id: run_id.to_string(),
+        node_id: node_id.to_string(),
+        kind: "train".to_string(),
+        state: "failed".to_string(),
+        pid: None,
+        process_group_id: None,
+        exit_code: Some(1),
+        error_code: "RRS-J1005".to_string(),
+    }
 }

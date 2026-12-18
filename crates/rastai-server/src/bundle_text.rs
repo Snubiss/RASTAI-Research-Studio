@@ -285,17 +285,20 @@ fn clean_string(text: &str, home_folder: &str) -> String {
 
 /// Every secret shape of rule 4 in `text` becomes `<redacted>`. Shapes that touch (a key whose last characters are
 /// hex digits, then more hex) are hidden as one: a redaction runs on through any shape its end cuts in two.
+///
+/// Linear in the text's length: each byte is looked at a bounded number of times. What rule 4 needs to know about the
+/// text already written (its last word) is carried forward in `Written`, never found by looking back over it.
 pub fn redact_shapes(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut output: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut output = Written::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if let Some(end) = token_end(bytes, at).or_else(|| hex_run_end(bytes, at, &output)) {
-            output.extend_from_slice(REDACTED.as_bytes());
+            output.push_all(REDACTED.as_bytes());
             at = through_touching_shapes(bytes, at, end);
         } else if let Some((kept_end, end)) = auth_word(bytes, at).or_else(|| url_secrets(bytes, at, &output)) {
-            output.extend_from_slice(&bytes[at..kept_end]);
-            output.extend_from_slice(REDACTED.as_bytes());
+            output.push_all(&bytes[at..kept_end]);
+            output.push_all(REDACTED.as_bytes());
             at = through_touching_shapes(bytes, kept_end, end);
         } else {
             output.push(bytes[at]);
@@ -303,7 +306,58 @@ pub fn redact_shapes(text: &str) -> String {
         }
     }
     // Only whole ASCII runs were replaced, each by ASCII, so the bytes are still UTF-8.
-    String::from_utf8(output).unwrap_or_default()
+    String::from_utf8(output.bytes).unwrap_or_default()
+}
+
+/// The text rule 4 has written so far, with what it needs to know about the last word: how long it is and whether it
+/// has held `://` (so a `?` in it starts a URL's query string). A word ends at a byte that isn't visible ASCII or is a
+/// quote; the angle brackets of an earlier `<redacted>` stay inside it.
+struct Written {
+    bytes: Vec<u8>,
+    word_length: usize,
+    word_holds_scheme: bool,
+}
+
+impl Written {
+    fn with_capacity(capacity: usize) -> Written {
+        Written {
+            bytes: Vec::with_capacity(capacity),
+            word_length: 0,
+            word_holds_scheme: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.bytes.push(byte);
+        if ends_a_word(byte) {
+            self.word_length = 0;
+            self.word_holds_scheme = false;
+            return;
+        }
+        self.word_length += 1;
+        let separator = URL_SCHEME_SEPARATOR.as_bytes();
+        if self.word_length >= separator.len() && self.bytes.ends_with(separator) {
+            self.word_holds_scheme = true;
+        }
+    }
+
+    fn push_all(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.push(*byte);
+        }
+    }
+
+    fn last_is_hex_digit(&self) -> bool {
+        self.bytes.last().is_some_and(|byte| byte.is_ascii_hexdigit())
+    }
+
+    fn ends_with(&self, text: &str) -> bool {
+        self.bytes.ends_with(text.as_bytes())
+    }
+}
+
+fn ends_a_word(byte: u8) -> bool {
+    !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\'' | b'`')
 }
 
 /// Where a redaction of `start..end` really ends: past any token or `Bearer`/`Basic` word that starts inside its last
@@ -337,16 +391,19 @@ fn through_touching_shapes(bytes: &[u8], start: usize, end: usize) -> usize {
     }
 }
 
-/// When hex digits sit on both sides of `at`, the end of the whole run they belong to, if that run is a shape.
+/// When hex digits sit on both sides of `at`, the end of the whole run they belong to, if that run is a shape. It
+/// looks back at most `MIN_HEX_RUN` digits: a run that long before `at` is a shape whatever lies further back (it
+/// sits inside a redaction, so it can't follow `blake3:`).
 fn hex_run_across(bytes: &[u8], at: usize) -> Option<usize> {
     if at == 0 || at >= bytes.len() || !bytes[at - 1].is_ascii_hexdigit() || !bytes[at].is_ascii_hexdigit() {
         return None;
     }
     let mut run_start = at;
-    while run_start > 0 && bytes[run_start - 1].is_ascii_hexdigit() {
+    while run_start > 0 && at - run_start < MIN_HEX_RUN && bytes[run_start - 1].is_ascii_hexdigit() {
         run_start -= 1;
     }
-    if bytes[..run_start].ends_with(BLAKE3_PREFIX.as_bytes()) {
+    let whole_run_seen = run_start == 0 || !bytes[run_start - 1].is_ascii_hexdigit();
+    if whole_run_seen && bytes[..run_start].ends_with(BLAKE3_PREFIX.as_bytes()) {
         return None;
     }
     let run_end = run_end(bytes, at, |byte| byte.is_ascii_hexdigit());
@@ -371,11 +428,8 @@ fn token_end(bytes: &[u8], at: usize) -> Option<usize> {
 /// Where a run of at least `MIN_HEX_RUN` hex digits starting at `at` ends. What was already written decides whether
 /// a run starts here: not right after a hex digit that was kept, and not right after `blake3:` (a content hash, which
 /// stays). A digit a redaction took doesn't count, so hex right after a hidden key still starts a run.
-fn hex_run_end(bytes: &[u8], at: usize, written: &[u8]) -> Option<usize> {
-    if written.last().is_some_and(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    if written.ends_with(BLAKE3_PREFIX.as_bytes()) {
+fn hex_run_end(bytes: &[u8], at: usize, written: &Written) -> Option<usize> {
+    if written.last_is_hex_digit() || written.ends_with(BLAKE3_PREFIX) {
         return None;
     }
     let end = run_end(bytes, at, |byte| byte.is_ascii_hexdigit());
@@ -387,15 +441,22 @@ fn hex_run_end(bytes: &[u8], at: usize, written: &[u8]) -> Option<usize> {
 
 /// Whether `text` still holds a rule 4 shape: a prefixed token, a run of `MIN_HEX_RUN` hex digits not right after
 /// `blake3:`, a `Bearer`/`Basic` word, a URL's user or query string. Written apart from `redact_shapes`, so the fuzz
-/// target and the tests can check its output with it.
+/// target and the tests can check its output with it. Linear, like `redact_shapes`: a scan that finds nothing ends
+/// at a byte the next scan starts after, or within a few bytes.
 pub fn holds_a_secret_shape(text: &str) -> bool {
     let bytes = text.as_bytes();
-    (0..bytes.len()).any(|at| {
-        token_end(bytes, at).is_some()
+    let mut written = Written::with_capacity(bytes.len());
+    for at in 0..bytes.len() {
+        let found = token_end(bytes, at).is_some()
             || starts_a_secret_hex_run(bytes, at)
             || auth_word(bytes, at).is_some()
-            || starts_a_url_secret(bytes, at)
-    })
+            || starts_a_url_secret(bytes, at, written.word_holds_scheme);
+        if found {
+            return true;
+        }
+        written.push(bytes[at]);
+    }
+    false
 }
 
 fn starts_a_secret_hex_run(bytes: &[u8], at: usize) -> bool {
@@ -405,7 +466,7 @@ fn starts_a_secret_hex_run(bytes: &[u8], at: usize) -> bool {
         && run_end(bytes, at, |byte| byte.is_ascii_hexdigit()) - at >= MIN_HEX_RUN
 }
 
-fn starts_a_url_secret(bytes: &[u8], at: usize) -> bool {
+fn starts_a_url_secret(bytes: &[u8], at: usize, inside_url: bool) -> bool {
     if bytes[at..].starts_with(URL_SCHEME_SEPARATOR.as_bytes()) {
         let authority_start = at + URL_SCHEME_SEPARATOR.len();
         let authority_end = run_end(bytes, authority_start, is_authority_character);
@@ -414,7 +475,7 @@ fn starts_a_url_secret(bytes: &[u8], at: usize) -> bool {
     let query_follows = bytes
         .get(at + 1)
         .is_some_and(|byte| is_url_character(*byte) && *byte != b'#');
-    bytes[at] == b'?' && query_follows && inside_url(&bytes[..at])
+    bytes[at] == b'?' && query_follows && inside_url
 }
 
 /// `Bearer <word>` or `Basic <word>`: keeps the scheme, hides the word (everything up to the next space or quote).
@@ -434,7 +495,7 @@ fn auth_word(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
 
 /// At a URL's `://`: its user and password (`scheme://<redacted>@host`) or, at a `?` inside a URL, its query string
 /// (`?<redacted>`). Answers what to keep before the redaction and where the hidden part ends.
-fn url_secrets(bytes: &[u8], at: usize, written: &[u8]) -> Option<(usize, usize)> {
+fn url_secrets(bytes: &[u8], at: usize, written: &Written) -> Option<(usize, usize)> {
     if bytes[at..].starts_with(URL_SCHEME_SEPARATOR.as_bytes()) {
         let authority_start = at + URL_SCHEME_SEPARATOR.len();
         let authority_end = run_end(bytes, authority_start, is_authority_character);
@@ -444,25 +505,13 @@ fn url_secrets(bytes: &[u8], at: usize, written: &[u8]) -> Option<(usize, usize)
             .map(|offset| authority_start + offset)?;
         return Some((authority_start, user_end));
     }
-    if bytes[at] == b'?' && inside_url(written) {
+    if bytes[at] == b'?' && written.word_holds_scheme {
         let query_end = run_end(bytes, at + 1, |byte| is_url_character(byte) && byte != b'#');
         if query_end > at + 1 {
             return Some((at + 1, query_end));
         }
     }
     None
-}
-
-/// Whether the text written so far ends inside a URL: its last word (back to a space or a quote) holds `://`. The
-/// angle brackets of an earlier `<redacted>` user stay inside the word.
-fn inside_url(written: &[u8]) -> bool {
-    let word_start = written
-        .iter()
-        .rposition(|byte| !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\'' | b'`'))
-        .map_or(0, |position| position + 1);
-    written[word_start..]
-        .windows(URL_SCHEME_SEPARATOR.len())
-        .any(|window| window == URL_SCHEME_SEPARATOR.as_bytes())
 }
 
 fn run_end(bytes: &[u8], start: usize, allowed: impl Fn(u8) -> bool) -> usize {
@@ -641,9 +690,21 @@ fn is_identifier(text: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const HOME: &str = "/home/alice";
+    /// The linear-time test: 64 KiB and 1 MiB inputs, 1 MiB at most 32 times as slow plus the slack (16 is linear),
+    /// the fastest of a few tries.
+    const LINEAR_SMALL_BYTES: usize = 64 * 1024;
+    const LINEAR_LARGE_BYTES: usize = 1024 * 1024;
+    const LINEAR_RATIO_LIMIT: u32 = 32;
+    const LINEAR_SLACK: Duration = Duration::from_millis(50);
+    const LINEAR_TRIES: usize = 2;
+    /// The longest the 1 MiB runs are waited for, whatever the 64 KiB run took: far above a linear run (about a second
+    /// in a debug build), far below a quadratic one, so a rule that isn't linear fails instead of running for hours.
+    const LINEAR_LARGE_WAIT_LIMIT: Duration = Duration::from_secs(120);
 
     fn redacted(text: &str) -> bool {
         redact_shapes(text).contains(REDACTED)
@@ -906,6 +967,88 @@ mod tests {
             assert!(!holds_a_secret_shape(&out), "{text:?} -> {out:?}");
             assert_eq!(redact_shapes(&out), out, "{text:?}");
         }
+    }
+
+    /// Review round 2, B3: every rule, and the whole log-line and JSON-entry paths, take time linear in the input.
+    /// Each input is one character or short piece repeated, the kinds that made a rule look back over what it wrote
+    /// or ahead over the rest of the text at every byte. 1 MiB may take at most 32 times what 64 KiB takes (16 times
+    /// is linear), plus a little, so the test doesn't depend on the machine's speed.
+    #[test]
+    fn every_rule_takes_time_linear_in_its_input() {
+        let pieces = [
+            "?",
+            ":",
+            "/",
+            "://",
+            "a",
+            "A",
+            "B",
+            "f0",
+            "AKIA",
+            "AKIAF",
+            "ASIA0",
+            "hf_",
+            "sk-",
+            "ghp_",
+            "Bearer ",
+            "Basic ",
+            "Ba",
+            "a@",
+            "https://x/?",
+            "?a",
+            "blake3:",
+            "x",
+            "a ",
+            "/home/alice.",
+            "/home/alicex",
+            "<redacted>",
+            "\"",
+            "\u{7}",
+            "\u{FFFD}",
+            "  File \"a?b\", line 1, in f\n",
+            "Traceback (most recent call last):\n",
+            "{\"text\":\"?\",\"token\":\"x\"}\n",
+        ];
+        for piece in pieces {
+            let small = fastest_run(piece, LINEAR_SMALL_BYTES);
+            let limit = small * LINEAR_RATIO_LIMIT + LINEAR_SLACK;
+            // On its own thread, so a rule that isn't linear fails here instead of running for hours.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(fastest_run(piece, LINEAR_LARGE_BYTES)));
+            let waited = (limit * (LINEAR_TRIES as u32 + 1)).min(LINEAR_LARGE_WAIT_LIMIT);
+            let large = receiver
+                .recv_timeout(waited)
+                .unwrap_or_else(|_| panic!("{piece:?}: {small:?} for 64 KiB, and 1 MiB not done after {waited:?}"));
+            assert!(
+                large <= limit,
+                "{piece:?}: {small:?} for 64 KiB but {large:?} for 1 MiB"
+            );
+        }
+    }
+
+    /// The fastest of a few runs of every rule and path over `piece` repeated to about `size` bytes.
+    fn fastest_run(piece: &str, size: usize) -> Duration {
+        let text = piece.repeat(size / piece.len());
+        let line = format!("{{\"msg\":{}}}\n", serde_json::to_string(&text).unwrap());
+        let mut object = Map::new();
+        object.insert(text.clone(), Value::String(text.clone()));
+        let entry = Value::Object(object);
+        (0..LINEAR_TRIES)
+            .map(|_| {
+                let started = Instant::now();
+                let _ = clean_characters(text.as_bytes());
+                let _ = redact_shapes(&text);
+                let _ = holds_a_secret_shape(&text);
+                let _ = replace_home_folder(&text, HOME);
+                let _ = reduce_traceback(&text);
+                let _ = clean_stderr(text.as_bytes(), HOME, 50);
+                let _ = clean_log(text.as_bytes(), HOME);
+                let _ = clean_log(line.as_bytes(), HOME);
+                let _ = clean_json_entry(entry.clone(), HOME);
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
     }
 
     #[test]
