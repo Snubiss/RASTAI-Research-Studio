@@ -27,7 +27,9 @@ How each detail of the Hugging Face reference (`LlamaForCausalLM`) is kept, and 
   the op divides by √head_dim, which differs in the last bit for a head_dim such as 128 or 8).
 - RoPE on every layer with `rope_theta` (10000 for Llama 2, 500000 for 3.x) and, for 3.1 and 3.2, `llama3` scaling
   (`factor`, `low_freq_factor`, `high_freq_factor`, `original_max_position_embeddings` → the RopeSettings
-  `original_max_position`); Llama 2's `linear` scaling divides every frequency by its factor (blocks/rope.py).
+  `original_max_position`); Llama 2's `linear` scaling divides every frequency by its factor (blocks/rope.py). The
+  settings come from transformers 5's `rope_parameters` (one object: the kind, `rope_theta` and the scaling numbers)
+  when the config has it, else from the older `rope_theta` and `rope_scaling` (`read_rope`, #343).
 - The feed-forward gated with SiLU: down(silu(gate(x)) * up(x)) (blocks/feed_forward.py).
 - No embedding scale, no final softcap, no sliding window; the unembedding tied to the embedding when
   `tie_word_embeddings` is true (Llama 3.2 1B and 3B) and its own `lm_head.weight` otherwise (Llama 2, Llama 3.1 8B).
@@ -40,15 +42,22 @@ from rastai_formats.generated.model import ModelSpec
 from rastai_models.errors import ModelError, shown_text
 from rastai_models.families import family
 from rastai_models.families.family import (
+    DEFAULT_ROPE_KIND,
     EMBEDDING_NODE,
     FINAL_NORM_NODE,
+    FULL_ROTARY_FACTOR,
+    LINEAR_ROPE_KIND,
+    LLAMA3_ROPE_KIND,
     RESIDUAL_BRANCH_INPUT,
-    ROPE_PARAMETERS_FEATURE,
     ROPE_PARAMETERS_KEY,
+    ROPE_SCALING_KEY,
+    ROPE_THETA_KEY,
     UNEMBED_NODE,
     UNNAMED_MODEL,
     Family,
     check_decoder_weight_sizes,
+    check_same_rope,
+    check_same_rope_base,
     checked_head_dim,
     config_unreadable,
     decoder_graph,
@@ -62,13 +71,13 @@ from rastai_models.families.family import (
     read_layer_count,
     read_optional_bool,
     read_optional_object,
+    read_optional_rope_base,
     read_positive_number,
-    read_rope_band_factor,
-    read_rope_base,
-    read_rope_factor,
+    read_rope_parameters_entry,
     read_rope_type,
     read_spec_dtype,
     read_string,
+    rope_settings,
     shown_number,
     shown_value,
     validated_spec,
@@ -82,15 +91,13 @@ SUPPORTED_ACTIVATION = "silu"
 # configs have no rope_theta, and an untied lm_head is LlamaConfig's default.
 DEFAULT_ROPE_THETA = 10000.0
 DEFAULT_TIE_WORD_EMBEDDINGS = False
-# The rope_scaling kinds the RopeSettings express exactly. `default` is transformers' name for no scaling.
-DEFAULT_ROPE_SCALING = "default"
-LINEAR_ROPE_SCALING = "linear"
-LLAMA3_ROPE_SCALING = "llama3"
+# The RoPE kinds the RopeSettings express exactly, in either layout. `default` is transformers' name for no scaling.
+LLAMA_ROPE_KINDS = (DEFAULT_ROPE_KIND, LINEAR_ROPE_KIND, LLAMA3_ROPE_KIND)
 # Fields the reference reads that only one value of is supported: anything else changes the computation in a way no
 # op attribute expresses (pretraining_tp splits each projection into slices summed in another order, a partial rotary
 # factor rotates only part of each head, attention dropout changes training).
 SUPPORTED_PRETRAINING_TP = 1
-SUPPORTED_PARTIAL_ROTARY_FACTOR = 1.0
+SUPPORTED_PARTIAL_ROTARY_FACTOR = FULL_ROTARY_FACTOR
 SUPPORTED_ATTENTION_DROPOUT = 0.0
 SPEC_ID = "family_llama"
 
@@ -182,11 +189,9 @@ def read_llama_config(config: dict, model_name: str = UNNAMED_MODEL) -> LlamaCon
 
 
 def check_supported(config: dict, model_name: str) -> None:
-    """Refuses the variants this family can't build exactly (RRS-M1005): another activation, biases, the
-    transformers 5 rope_parameters layout, and a pretraining_tp, partial rotary factor or attention dropout the ops
-    don't express."""
-    if config.get(ROPE_PARAMETERS_KEY) is not None:
-        raise unsupported(ROPE_PARAMETERS_FEATURE, model_name)
+    """Refuses the variants this family can't build exactly (RRS-M1005): another activation, biases, and a
+    pretraining_tp, partial rotary factor or attention dropout the ops don't express. RoPE variants are refused where
+    the RoPE is read (read_rope)."""
     activation = read_string(config, "hidden_act")
     if activation != SUPPORTED_ACTIVATION:
         raise unsupported(f"the activation {shown_text(activation)}", model_name)
@@ -249,40 +254,36 @@ def read_head_dim(config: dict, hidden_size: int, head_count: int, model_name: s
 
 
 def read_rope(config: dict, model_name: str) -> dict:
-    """The attention op's RopeSettings: the base, and the scaling of rope_scaling (none, linear or llama3)."""
-    base = DEFAULT_ROPE_THETA
-    if config.get("rope_theta") is not None:
-        base = read_rope_base(config, "rope_theta")
-    rope_scaling = read_optional_object(config, "rope_scaling")
+    """The attention op's RopeSettings, from transformers 5's rope_parameters when the config has it, else from the
+    older rope_theta and rope_scaling. A config with both is read from rope_parameters, and refused (RRS-M1004) when
+    an older field it gives too disagrees: transformers would take the older rope_scaling whole and each layout's
+    rope_theta by another rule, so neither is guessed at. The older rope_theta fills a rope_parameters without one,
+    as in transformers."""
+    older_base = read_optional_rope_base(config, ROPE_THETA_KEY)
+    if config.get(ROPE_PARAMETERS_KEY) is None:
+        if older_base is None:
+            older_base = DEFAULT_ROPE_THETA
+        return read_rope_scaling(config, older_base, model_name)
+    fallback_base = DEFAULT_ROPE_THETA if older_base is None else older_base
+    settings = read_rope_parameters_entry(
+        config[ROPE_PARAMETERS_KEY], ROPE_PARAMETERS_KEY, LLAMA_ROPE_KINDS, fallback_base, FAMILY_NAME, model_name
+    )
+    check_same_rope_base(ROPE_THETA_KEY, older_base, f"{ROPE_PARAMETERS_KEY}.{ROPE_THETA_KEY}", settings["base"])
+    if config.get(ROPE_SCALING_KEY) is not None:
+        older_settings = read_rope_scaling(config, settings["base"], model_name)
+        check_same_rope(older_settings, ROPE_SCALING_KEY, settings, ROPE_PARAMETERS_KEY)
+    return settings
+
+
+def read_rope_scaling(config: dict, base: float, model_name: str) -> dict:
+    """The older layout's RopeSettings: `base`, and the scaling of rope_scaling (none, linear or llama3)."""
+    rope_scaling = read_optional_object(config, ROPE_SCALING_KEY)
     if rope_scaling is None:
         return {"base": base}
     rope_type = read_rope_type(rope_scaling)
-    if rope_type == DEFAULT_ROPE_SCALING:
-        return {"base": base}
-    if rope_type == LINEAR_ROPE_SCALING:
-        return {"base": base, "scaling": "linear", "factor": read_rope_factor(rope_scaling, "factor")}
-    if rope_type == LLAMA3_ROPE_SCALING:
-        return llama3_rope(base, rope_scaling)
-    raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
-
-
-def llama3_rope(base: float, rope_scaling: dict) -> dict:
-    """Llama 3.1's scaling, every field required as transformers requires it. The low band's factor must be below the
-    high band's: the blend between them divides by their difference, so equal factors give NaN frequencies."""
-    low_freq_factor = read_rope_band_factor(rope_scaling, "low_freq_factor")
-    high_freq_factor = read_rope_band_factor(rope_scaling, "high_freq_factor")
-    if low_freq_factor >= high_freq_factor:
-        raise config_unreadable(
-            f"rope_scaling's low_freq_factor ({low_freq_factor}) isn't below its high_freq_factor ({high_freq_factor})"
-        )
-    return {
-        "base": base,
-        "scaling": "llama3",
-        "factor": read_rope_factor(rope_scaling, "factor"),
-        "original_max_position": read_integer(rope_scaling, "original_max_position_embeddings"),
-        "low_freq_factor": low_freq_factor,
-        "high_freq_factor": high_freq_factor,
-    }
+    if rope_type not in LLAMA_ROPE_KINDS:
+        raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
+    return rope_settings(base, rope_type, rope_scaling, ROPE_SCALING_KEY)
 
 
 # ---- the ModelSpec ----

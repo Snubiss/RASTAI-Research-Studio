@@ -26,8 +26,14 @@ from rastai_models.attention_kernel import KERNEL_EAGER
 from rastai_models.blocks.basic_ops import gelu_tanh
 from rastai_models.caches.ring_cache import RingKeyValueCache
 from rastai_models.compiler.compile import META_DEVICE
-from rastai_models.families.family import MAX_HEAD_DIM, MAX_WEIGHT_ELEMENTS, Family
-from rastai_models.families.gemma3 import Gemma3Family, gemma3_parameter_name
+from rastai_models.families.family import (
+    MAX_HEAD_DIM,
+    MAX_WEIGHT_ELEMENTS,
+    ROPE_PARAMETERS_KEY,
+    ROPE_THETA_KEY,
+    Family,
+)
+from rastai_models.families.gemma3 import FULL_ATTENTION, SLIDING_ATTENTION, Gemma3Family, gemma3_parameter_name
 from rastai_models.families.registry import FAMILIES, find_family
 from rastai_models.loading import MAX_CONFIG_BYTES, read_model_config
 
@@ -49,6 +55,8 @@ GEMMA3_FIXTURES = Path("models/gemma3")
 LLAMA2_FIXTURES = Path("models/llama/llama2")
 LLAMA3_2_FIXTURES = Path("models/llama/llama3_2")
 CONFIG_FILE = "config.json"
+# Beside each tiny config, the same config as transformers 5.17.0's save_pretrained writes it (#343).
+ROPE_PARAMETERS_FOLDER = "rope_parameters"
 COUNTS_FILE = "expected_counts.json"
 SEED = 62
 OTHER_SEED = 63
@@ -138,6 +146,44 @@ LLAMA_INTERESTING_VALUES = INTERESTING_VALUES + (
     dict(LLAMA3_SCALING, low_freq_factor=1e-6, high_freq_factor=1e6),
     dict(LLAMA3_SCALING, factor=1.0),
     dict(LLAMA3_SCALING, rope_type="yarn"),
+)
+# The saved configs (#343) are mutated with the same values plus broken rope_parameters objects, and may gain the older
+# RoPE fields, so the mutations reach the entry reader, its key check and the check that two layouts agree.
+ROPE_PARAMETERS_SEED_PREFIX = "rastai_models.gemma3_rope_parameters_mutations"
+LLAMA_ROPE_PARAMETERS_SEED_PREFIX = "rastai_models.llama_rope_parameters_mutations"
+OLDER_ROPE_KEYS = ("rope_theta", "rope_local_base_freq", "rope_scaling")
+ROPE_ENTRY_VALUES = (
+    {"rope_type": "default", "rope_theta": 1e4},
+    {"rope_type": "linear", "rope_theta": 1e6, "factor": 8.0},
+    {"rope_type": "linear", "rope_theta": 1e6},
+    {"rope_type": "default", "rope_theta": 1e4, "factor": 8.0},
+    {"rope_type": "yarn", "rope_theta": 1e4, "factor": 8.0},
+    {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
+    {"rope_type": "default", "rope_theta": 1e-12},
+    {"type": "default"},
+)
+GEMMA3_ROPE_PARAMETERS_VALUES = (
+    INTERESTING_VALUES
+    + ROPE_ENTRY_VALUES
+    + (
+        {"full_attention": {"rope_type": "default", "rope_theta": 1e6}, "sliding_attention": {"rope_type": "default"}},
+        {
+            "full_attention": {"rope_type": "linear", "factor": 2.0},
+            "sliding_attention": {"rope_type": "linear", "factor": 2.0},
+        },
+        {"full_attention": {"rope_type": "default", "rope_theta": 1e6}, "sliding_attention": None},
+        {"full_attention": {"rope_type": "default", "rope_theta": 1e6}, "global": {}},
+    )
+)
+LLAMA_ROPE_PARAMETERS_VALUES = (
+    LLAMA_INTERESTING_VALUES
+    + ROPE_ENTRY_VALUES
+    + (
+        dict(LLAMA3_SCALING, rope_theta=5e5),
+        dict(LLAMA3_SCALING, rope_theta=5e5, low_freq_factor=8.0),
+        dict(LLAMA3_SCALING, rope_theta=5e5, beta_fast=32.0),
+        {"full_attention": {"rope_type": "default", "rope_theta": 1e4}},
+    )
 )
 LLAMA_EXTRA_KEYS = (
     "head_dim",
@@ -754,21 +800,197 @@ def test_a_config_the_family_cant_build_gives_its_code(fixtures_folder, changes,
     assert raised.value.code == code
 
 
-def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fixtures_folder) -> None:
-    config = tiny_config(fixtures_folder)
-    for key in ("rope_theta", "rope_local_base_freq", "rope_scaling"):
-        del config[key]
-    config["rope_parameters"] = {
-        "full_attention": {"rope_type": "linear", "rope_theta": 1_000_000.0, "factor": 8.0},
-        "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
-    }
+# ---- the transformers 5 rope_parameters layout (#343) ----
+
+
+def saved_config(fixtures_folder: Path, fixtures: Path = GEMMA3_FIXTURES, **changes) -> dict:
+    """A tiny config as transformers 5.17.0's save_pretrained writes it (rope_parameters, layer_types, dtype, none of
+    the older RoPE fields): `<fixtures>/rope_parameters/config.json`, which tests/parity checks against the library."""
+    config = tiny_config(fixtures_folder, fixtures / ROPE_PARAMETERS_FOLDER)
+    config.update(changes)
+    return config
+
+
+def saved_rope_entry(fixtures_folder: Path, layer_type: str, **changes) -> dict:
+    """The saved Gemma 3 config's rope_parameters with one layer type's entry changed (a change to None removes the
+    key)."""
+    rope_parameters = saved_config(fixtures_folder)["rope_parameters"]
+    entry = dict(rope_parameters[layer_type])
+    for key, value in changes.items():
+        if value is None:
+            entry.pop(key, None)
+        else:
+            entry[key] = value
+    rope_parameters[layer_type] = entry
+    return rope_parameters
+
+
+@pytest.mark.parametrize("fixtures", [GEMMA3_FIXTURES, LLAMA2_FIXTURES, LLAMA3_2_FIXTURES])
+def test_a_config_transformers_5_saved_builds_the_spec_of_the_older_layout(fixtures_folder, fixtures) -> None:
+    """Each tiny config and the same config as the pinned transformers writes it build one spec, byte for byte, with
+    the family picked from either: the RoPE of every layer, the layer kinds (layer_types in the saved one, the
+    pattern in the older) and the dtype default (dtype in the saved one, torch_dtype in the older) included."""
+    older = tiny_config(fixtures_folder, fixtures)
+    newer = saved_config(fixtures_folder, fixtures)
+    assert ROPE_PARAMETERS_KEY in newer and ROPE_THETA_KEY not in newer and "torch_dtype" not in newer
+    older_spec = find_family(older).build_spec(older)
+    newer_spec = find_family(newer).build_spec(newer)
+    assert model_spec_to_json(newer_spec) == model_spec_to_json(older_spec)
+
+
+@pytest.mark.parametrize(
+    ("rope_parameters", "code"),
+    [
+        ("default", CONFIG_UNREADABLE_CODE),
+        ([], CONFIG_UNREADABLE_CODE),
+        # Both layer types' entries are required, and each is an object.
+        ({"full_attention": {"rope_type": "default", "rope_theta": 1e6}}, CONFIG_UNREADABLE_CODE),
+        ({"sliding_attention": {"rope_type": "default", "rope_theta": 1e4}}, CONFIG_UNREADABLE_CODE),
+        (
+            {"full_attention": None, "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}},
+            CONFIG_UNREADABLE_CODE,
+        ),
+        (
+            {"full_attention": [], "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}},
+            CONFIG_UNREADABLE_CODE,
+        ),
+        # One object for every layer is Llama's layout, not Gemma 3's; a layer type the family doesn't build.
+        ({"rope_type": "default", "rope_theta": 1e6}, UNSUPPORTED_CODE),
+        (
+            {
+                "full_attention": {"rope_type": "default", "rope_theta": 1e6},
+                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+                "chunked_attention": {"rope_type": "default", "rope_theta": 1e4},
+            },
+            UNSUPPORTED_CODE,
+        ),
+    ],
+)
+def test_a_rope_parameters_of_another_shape_gives_its_code(fixtures_folder, rope_parameters, code) -> None:
     with pytest.raises(ModelError) as raised:
-        Gemma3Family().build_spec(config, "'tiny'")
+        Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters))
+    assert raised.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "changes", "code"),
+    [
+        (FULL_ATTENTION, {"rope_type": None}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"type": "default"}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"factor": None}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"factor": "8"}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"factor": 9.99e-7}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"rope_theta": 9.99e-7}, CONFIG_UNREADABLE_CODE),
+        (FULL_ATTENTION, {"rope_theta": True}, CONFIG_UNREADABLE_CODE),
+        (SLIDING_ATTENTION, {"rope_theta": -1.0}, CONFIG_UNREADABLE_CODE),
+        (SLIDING_ATTENTION, {"partial_rotary_factor": "1"}, CONFIG_UNREADABLE_CODE),
+        # No base in the entry and no older field to fall back on.
+        (FULL_ATTENTION, {"rope_theta": None}, CONFIG_UNREADABLE_CODE),
+        (SLIDING_ATTENTION, {"rope_theta": None}, CONFIG_UNREADABLE_CODE),
+        # A kind Gemma 3 doesn't build on that layer type, a key no kind has, a key of another kind, part of a head.
+        (FULL_ATTENTION, {"rope_type": "yarn"}, UNSUPPORTED_CODE),
+        (FULL_ATTENTION, {"rope_type": "llama3"}, UNSUPPORTED_CODE),
+        (SLIDING_ATTENTION, {"rope_type": "linear", "factor": 2.0}, UNSUPPORTED_CODE),
+        (SLIDING_ATTENTION, {"factor": 2.0}, UNSUPPORTED_CODE),
+        (FULL_ATTENTION, {"original_max_position_embeddings": 8192}, UNSUPPORTED_CODE),
+        (FULL_ATTENTION, {"attention_factor": 1.0}, UNSUPPORTED_CODE),
+        (SLIDING_ATTENTION, {"partial_rotary_factor": 0.25}, UNSUPPORTED_CODE),
+    ],
+)
+def test_a_rope_parameters_entry_the_family_cant_read_gives_its_code(fixtures_folder, layer_type, changes, code):
+    rope_parameters = saved_rope_entry(fixtures_folder, layer_type, **changes)
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters))
+    assert raised.value.code == code
+
+
+def test_a_sliding_layer_scaled_by_rope_parameters_is_named_and_refused(fixtures_folder) -> None:
+    rope_parameters = saved_rope_entry(fixtures_folder, SLIDING_ATTENTION, rope_type="linear", factor=2.0)
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters), "'tiny'")
     assert raised.value.code == UNSUPPORTED_CODE
     assert raised.value.message == (
-        "'tiny' is a gemma3 model with RoPE settings in the newer rope_parameters layout (transformers 5), "
+        "'tiny' is a gemma3 model with the RoPE type 'linear' in rope_parameters.sliding_attention, "
         "which Rastai's gemma3 family doesn't support."
     )
+
+
+def test_an_entry_rope_parameters_doesnt_have_is_named_and_refused(fixtures_folder) -> None:
+    rope_parameters = dict(saved_config(fixtures_folder)["rope_parameters"], chunked_attention={})
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters), "'tiny'")
+    assert raised.value.message == (
+        "'tiny' is a gemma3 model with the entry 'chunked_attention' in rope_parameters, where it reads only "
+        "full_attention and sliding_attention, which Rastai's gemma3 family doesn't support."
+    )
+
+
+def test_an_entry_without_a_base_takes_the_older_field_of_its_layer_type(fixtures_folder) -> None:
+    """transformers fills a missing rope_theta from rope_theta (full layers) and rope_local_base_freq (sliding)."""
+    rope_parameters = {
+        "full_attention": {"rope_type": "linear", "factor": 2.0},
+        "sliding_attention": {"rope_type": "default"},
+    }
+    config = saved_config(fixtures_folder, rope_parameters=rope_parameters, rope_theta=5e5, rope_local_base_freq=5e3)
+    spec = Gemma3Family().build_spec(config)
+    assert node_attributes(spec, "full_layer", "attention")["rope"] == {"base": 5e5, "scaling": "linear", "factor": 2.0}
+    assert node_attributes(spec, "sliding_layer", "attention")["rope"] == {"base": 5e3}
+
+
+def test_full_layers_without_scaling_in_rope_parameters_use_their_base_alone(fixtures_folder) -> None:
+    rope_parameters = saved_rope_entry(fixtures_folder, FULL_ATTENTION, rope_type="default", factor=None)
+    spec = Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters))
+    assert node_attributes(spec, "full_layer", "attention")["rope"] == {"base": 1e6}
+
+
+def test_both_layouts_that_agree_build_the_same_spec(fixtures_folder) -> None:
+    older = tiny_config(fixtures_folder)
+    both = dict(older, rope_parameters=saved_config(fixtures_folder)["rope_parameters"])
+    assert model_spec_to_json(Gemma3Family().build_spec(both)) == model_spec_to_json(Gemma3Family().build_spec(older))
+
+
+@pytest.mark.parametrize(
+    ("older_fields", "message"),
+    [
+        ({"rope_theta": 5e5}, "rope_theta is 500000.0 but rope_parameters.full_attention.rope_theta is 1000000.0"),
+        (
+            {"rope_local_base_freq": 5e3},
+            "rope_local_base_freq is 5000.0 but rope_parameters.sliding_attention.rope_theta is 10000.0",
+        ),
+        (
+            {"rope_scaling": {"rope_type": "linear", "factor": 4.0}},
+            "rope_scaling.factor is 4.0 but rope_parameters.full_attention.factor is 8.0",
+        ),
+    ],
+)
+def test_both_layouts_that_disagree_are_refused_naming_both_fields(fixtures_folder, older_fields, message) -> None:
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(saved_config(fixtures_folder, **older_fields))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert raised.value.message == (
+        f"The model configuration config.json can't be read: {message}: the older and the newer RoPE layout "
+        "disagree, so keep only one of them."
+    )
+
+
+def test_a_scaled_older_layout_beside_an_unscaled_rope_parameters_disagrees(fixtures_folder) -> None:
+    rope_parameters = saved_rope_entry(fixtures_folder, FULL_ATTENTION, rope_type="default", factor=None)
+    config = saved_config(
+        fixtures_folder, rope_parameters=rope_parameters, rope_scaling={"rope_type": "linear", "factor": 8.0}
+    )
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(config)
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert "rope_scaling.rope_type is 'linear' but rope_parameters.full_attention.rope_type is 'default'" in (
+        raised.value.message
+    )
+
+
+def test_an_older_rope_scaling_gemma3_doesnt_build_stays_a_variant_beside_rope_parameters(fixtures_folder) -> None:
+    config = saved_config(fixtures_folder, rope_scaling={"rope_type": "yarn", "factor": 8.0})
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(config)
+    assert raised.value.code == UNSUPPORTED_CODE
 
 
 def test_the_largest_head_size_allowed_builds(fixtures_folder) -> None:
@@ -971,6 +1193,12 @@ class MutationPlan:
 
 GEMMA3_MUTATIONS = MutationPlan(MUTATION_SEED_PREFIX, INTERESTING_VALUES, GEMMA3_EXTRA_KEYS)
 LLAMA_MUTATIONS = MutationPlan(LLAMA_MUTATION_SEED_PREFIX, LLAMA_INTERESTING_VALUES, LLAMA_EXTRA_KEYS)
+GEMMA3_ROPE_PARAMETERS_MUTATIONS = MutationPlan(
+    ROPE_PARAMETERS_SEED_PREFIX, GEMMA3_ROPE_PARAMETERS_VALUES, GEMMA3_EXTRA_KEYS + OLDER_ROPE_KEYS
+)
+LLAMA_ROPE_PARAMETERS_MUTATIONS = MutationPlan(
+    LLAMA_ROPE_PARAMETERS_SEED_PREFIX, LLAMA_ROPE_PARAMETERS_VALUES, LLAMA_EXTRA_KEYS + OLDER_ROPE_KEYS
+)
 
 
 def mutate_values(config: dict, rng: random.Random, plan: MutationPlan) -> dict:
@@ -1057,6 +1285,9 @@ MUTATION_PLANS = [
     (GEMMA3_FIXTURES, GEMMA3_MUTATIONS),
     (LLAMA2_FIXTURES, LLAMA_MUTATIONS),
     (LLAMA3_2_FIXTURES, LLAMA_MUTATIONS),
+    (GEMMA3_FIXTURES / ROPE_PARAMETERS_FOLDER, GEMMA3_ROPE_PARAMETERS_MUTATIONS),
+    (LLAMA2_FIXTURES / ROPE_PARAMETERS_FOLDER, LLAMA_ROPE_PARAMETERS_MUTATIONS),
+    (LLAMA3_2_FIXTURES / ROPE_PARAMETERS_FOLDER, LLAMA_ROPE_PARAMETERS_MUTATIONS),
 ]
 
 

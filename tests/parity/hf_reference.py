@@ -44,6 +44,8 @@ ATTENTION_IMPLEMENTATIONS = (ATTENTION_EAGER, ATTENTION_SDPA)
 # The keys of from_pretrained's loading info; each must come back empty.
 LOADING_PROBLEM_KEYS = ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
 META_DEVICE = "meta"
+# The file a model folder's configuration is in; save_pretrained writes it under this name.
+CONFIG_FILE_NAME = "config.json"
 
 transformers.utils.logging.disable_progress_bar()
 
@@ -114,6 +116,21 @@ def load_reference_model(model_folder: Path, dtype: torch.dtype, attention: str)
     if problems:
         raise ValueError(f"transformers didn't load {model_folder} cleanly: {problems}")
     return model.eval()
+
+
+def save_reference_config(model_folder: Path, folder: Path) -> Path:
+    """The folder's config.json read by transformers and written back by its own save_pretrained into `folder`, as
+    the pinned version writes it: transformers 5 writes the newer rope_parameters layout and dtype in place of the
+    older RoPE fields and torch_dtype (#343). Returns the written config.json."""
+    load_reference_config(model_folder).save_pretrained(folder)
+    return folder / CONFIG_FILE_NAME
+
+
+def save_reference_model(model, folder: Path) -> Path:
+    """The model written by transformers' own save_pretrained into `folder`: its config.json in the pinned version's
+    layout and its weights as safetensors (safe_serialization, never pickle). Returns `folder`."""
+    model.save_pretrained(folder, safe_serialization=True)
+    return folder
 
 
 @torch.inference_mode()
