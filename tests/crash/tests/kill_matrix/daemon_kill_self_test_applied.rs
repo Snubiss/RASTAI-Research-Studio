@@ -51,7 +51,10 @@ fn self_test_daemon_killed_between_the_verdicts_and_the_jobs_end_keeps_them() {
     // The training rows' after-row check counts metrics, which a CPU self-test writes none of: here the run's log is
     // indexed to its last record, and no worker group is left.
     let indexed = run_row(&scenario.paths, &run_id).unwrap();
-    assert_eq!(indexed.acked_sequence, run_log(&scenario.paths, &run_id).last_sequence());
+    assert_eq!(
+        indexed.acked_sequence,
+        run_log(&scenario.paths, &run_id).last_sequence()
+    );
     assert_eq!(indexed.kind, "doctor_selftest");
     check_no_worker_group_left(&scenario);
     second.stop(&scenario);
