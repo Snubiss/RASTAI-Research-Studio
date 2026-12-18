@@ -46,6 +46,10 @@ def template_pieces(sentinel_text: str, sentinels: list[str]) -> list[str]:
     for index, sentinel in enumerate(sentinels):
         if sentinel_text.count(sentinel) != 1:
             raise ValueError(f"the template didn't write message {index} exactly once")
+        if sentinel not in rest:
+            raise ValueError(
+                f"the template wrote message {index} before message {index - 1}; messages must keep their order"
+            )
         before, rest = rest.split(sentinel, 1)
         pieces.append(before)
     pieces.append(rest)
