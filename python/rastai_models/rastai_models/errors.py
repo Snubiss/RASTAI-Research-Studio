@@ -30,6 +30,12 @@ def shown_text(text: str) -> str:
     return repr(text)
 
 
+def shown_path(path: object) -> str:
+    """A path as a message shows it: whole, so it stays findable, with each control character escaped (as repr would
+    write it) so a hostile folder name can't rewrite the terminal or the log line it lands in."""
+    return "".join(character if character.isprintable() else repr(character)[1:-1] for character in str(path))
+
+
 def model_error_from_refusal(error: FormatsValidationError, file_name: str) -> ModelError:
     """The wheel's refusal as a ModelError with the same code and message. Its path is a JSON pointer into the
     header (`#/a/shape`) or empty, so the file's name goes in front of it."""

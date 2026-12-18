@@ -227,7 +227,8 @@ python/rastai_models/
       family.py                 Family base class, config field readers, the decoder spec parts families share
       registry.py               FAMILIES list and find_family(config)
       gemma3.py                 Gemma 3 text: config fields, (1 + weight) norms, embedding scale, softcap, names
-      llama.py                  Llama 2/3.x: one pre-norm decoder_layer body, GQA, llama3 RoPE scaling, (un)tied head
+      llama.py                  Llama 2/3.x: one pre-norm decoder_layer body, GQA, llama3 RoPE scaling, (un)tied head;
+                                no attention_out or feedforward_out point yet (no norm follows a sub-layer; issue #337)
       qwen.py                   Qwen2, Qwen2.5, Qwen3 dense
       mistral.py
       gpt2.py                   transposed Conv1D weights converted at load
@@ -283,7 +284,7 @@ class DecodeReadout:
         """Returns (logits [vocabulary], packet [packet_size] float32), both still on the GPU."""
 ```
 
-Point names follow contracts.md §5.3 (M2-03): a node's main output is the point under the node's bare path, and each other output of a node is `<node path>.<output>`. A family names its nodes so the standard names fall out (`embedding`, `blocks.<i>.attention_out`, `blocks.<i>.feedforward_out`, `blocks.<i>.residual_out`, `final_norm_out`); the attention node `blocks.<i>.attention` adds `.attention_pattern`, `.last_token_attention` and `.head_outputs`. Designer nodes without a family name use their node path.
+Point names follow contracts.md §5.3 (M2-03): a node's main output is the point under the node's bare path, and each other output of a node is `<node path>.<output>`. A family names its nodes so the standard names fall out (`embedding`, `blocks.<i>.attention_out`, `blocks.<i>.feedforward_out`, `blocks.<i>.residual_out`, `final_norm_out`); the attention node `blocks.<i>.attention` adds `.attention_pattern`, `.last_token_attention` and `.head_outputs`. A Llama layer has no norm after its attention or feed-forward sub-layer, so a Llama model has no `attention_out` or `feedforward_out` point; whether it gets them is the owner's decision in issue #337. Designer nodes without a family name use their node path.
 
 Compile and run:
 

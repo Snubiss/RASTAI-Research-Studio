@@ -26,7 +26,7 @@ from rastai_models.attention_kernel import KERNEL_EAGER
 from rastai_models.blocks.basic_ops import gelu_tanh
 from rastai_models.caches.ring_cache import RingKeyValueCache
 from rastai_models.compiler.compile import META_DEVICE
-from rastai_models.families.family import MAX_HEAD_DIM, Family
+from rastai_models.families.family import MAX_HEAD_DIM, MAX_WEIGHT_ELEMENTS, Family
 from rastai_models.families.gemma3 import Gemma3Family, gemma3_parameter_name
 from rastai_models.families.registry import FAMILIES, find_family
 from rastai_models.loading import MAX_CONFIG_BYTES, read_model_config
@@ -92,6 +92,21 @@ CONFIG_MUTATIONS = 400
 MUTATION_SEED_PREFIX = "rastai_models.gemma3_config_mutations"
 LLAMA_MUTATION_SEED_PREFIX = "rastai_models.llama_config_mutations"
 MAX_EDITS_PER_MUTATION = 3
+# The second pass (#336 B1): two size fields at once set to large values each field accepts alone, so their product,
+# not one field, is what a family must bound. Its own seed prefix leaves the first pass's cases as they were.
+SIZE_PAIR_MUTATIONS = 200
+SIZE_PAIR_SEED_SUFFIX = "size_pairs"
+SIZE_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "num_hidden_layers",
+    "max_position_embeddings",
+)
+LARGE_SIZES = (2**31 - 1, 2**31 - 2, 2**30, 2**20, 4096, 1)
 MAX_SECONDS_PER_BUILD = 5.0
 # A built spec with at most this many parameters also runs one token on the CPU; a bigger one (a mutated size far
 # past the tiny model's) only compiles on meta, so the test stays quick. The tiny model has 102,688.
@@ -690,10 +705,22 @@ def test_a_tensor_the_family_doesnt_know_is_refused_by_name(tmp_path, fixtures_f
         ({"num_key_value_heads": 3}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": -1.0}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": 10**400}, CONFIG_UNREADABLE_CODE),
-        # Contracts 5.3's RoPE ranges: a base or a factor below 1 is refused by name, not by the spec's validation.
-        ({"rope_theta": 0.5}, CONFIG_UNREADABLE_CODE),
+        # Contracts 5.3's RoPE ranges: a base or a factor below 1e-6 is refused by name, not by the spec's validation.
+        ({"rope_theta": 9.99e-7}, CONFIG_UNREADABLE_CODE),
         ({"rope_local_base_freq": 1e-12}, CONFIG_UNREADABLE_CODE),
-        ({"rope_scaling": {"rope_type": "linear", "factor": 0.999}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": "linear", "factor": 9.99e-7}}, CONFIG_UNREADABLE_CODE),
+        # A rope_scaling must name its kind once: none, a null or two that disagree is unreadable.
+        ({"rope_scaling": {"factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": None, "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": "linear", "type": "dynamic", "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": None, "type": "linear", "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        # Each size fits alone, but a weight they size together would overflow: B1 of the #336 review.
+        (
+            {"hidden_size": 2**31 - 1, "num_attention_heads": 2**31 - 2, "num_key_value_heads": 1, "head_dim": 4096},
+            CONFIG_UNREADABLE_CODE,
+        ),
+        ({"vocab_size": 2**31 - 1, "hidden_size": 2**31 - 1}, CONFIG_UNREADABLE_CODE),
+        ({"intermediate_size": 2**31 - 1, "hidden_size": 2**20}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": "24"}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": 5e-324}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": 1e300}, CONFIG_UNREADABLE_CODE),
@@ -765,11 +792,73 @@ def test_the_head_size_bound_mirrors_the_contracts_bound(fixtures_folder) -> Non
     assert codes == {"RRS-E2006"}
 
 
-def test_rope_bases_and_factor_of_one_build(fixtures_folder) -> None:
-    changes = {"rope_theta": 1, "rope_local_base_freq": 1.0, "rope_scaling": {"rope_type": "linear", "factor": 1}}
+def test_rope_bases_and_factor_at_the_lower_bound_build(fixtures_folder) -> None:
+    changes = {"rope_theta": 1e-6, "rope_local_base_freq": 0.5, "rope_scaling": {"rope_type": "linear", "factor": 1e-6}}
     spec = Gemma3Family().build_spec(changed_config(fixtures_folder, **changes))
-    assert node_attributes(spec, "sliding_layer", "attention")["rope"] == {"base": 1.0}
-    assert node_attributes(spec, "full_layer", "attention")["rope"] == {"base": 1.0, "scaling": "linear", "factor": 1.0}
+    assert node_attributes(spec, "sliding_layer", "attention")["rope"] == {"base": 0.5}
+    assert node_attributes(spec, "full_layer", "attention")["rope"] == {
+        "base": 1e-6,
+        "scaling": "linear",
+        "factor": 1e-6,
+    }
+
+
+def test_a_rope_scaling_whose_two_kinds_agree_builds(fixtures_folder) -> None:
+    rope_scaling = {"rope_type": "linear", "type": "linear", "factor": 8.0}
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, rope_scaling=rope_scaling))
+    assert node_attributes(spec, "full_layer", "attention")["rope"]["factor"] == 8.0
+
+
+def test_the_largest_weight_allowed_builds_and_compiles_on_meta(fixtures_folder) -> None:
+    # vocab_size x hidden_size exactly MAX_WEIGHT_ELEMENTS: built, and compiled without storage.
+    changes = {
+        "vocab_size": 2**20,
+        "hidden_size": 2**20,
+        "intermediate_size": 8,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "num_hidden_layers": 1,
+        "layer_types": ["full_attention"],
+    }
+    assert changes["vocab_size"] * changes["hidden_size"] == MAX_WEIGHT_ELEMENTS
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, **changes))
+    compile_model(spec, META_DEVICE, torch.bfloat16)
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(changed_config(fixtures_folder, **dict(changes, vocab_size=2**20 + 1)))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert "the embedding (vocab_size × hidden_size)" in raised.value.message
+
+
+@pytest.mark.parametrize(
+    ("changes", "weight_name"),
+    [
+        (
+            {"hidden_size": 2**31 - 1, "num_attention_heads": 2**31 - 2, "num_key_value_heads": 1, "head_dim": 4096},
+            "the query and output projections (num_attention_heads × head_dim × hidden_size)",
+        ),
+        ({"vocab_size": 2**31 - 1, "hidden_size": 2**31 - 1}, "the embedding (vocab_size × hidden_size)"),
+        ({"intermediate_size": 2**31 - 1, "hidden_size": 2**20}, "each feed-forward projection"),
+        (
+            {"num_key_value_heads": 2**20, "num_attention_heads": 2**20, "head_dim": 4096, "hidden_size": 2**20},
+            "the query and output projections",
+        ),
+    ],
+)
+def test_two_large_sizes_are_refused_before_the_compile(fixtures_folder, changes, weight_name) -> None:
+    """The reviewer's case (#336 B1) and its kin: each size passes alone, the weight they size together doesn't."""
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(changed_config(fixtures_folder, **changes))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert weight_name in raised.value.message
+    assert f"more than the {MAX_WEIGHT_ELEMENTS} values one weight may hold" in raised.value.message
+
+
+def test_a_huge_number_is_shown_by_its_length(fixtures_folder) -> None:
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(changed_config(fixtures_folder, vocab_size=10**400))
+    assert "vocab_size is a whole number of 401 digits," in raised.value.message
+    assert len(raised.value.message) < 200
 
 
 def test_a_score_scale_at_the_edge_of_its_range_builds(fixtures_folder) -> None:
@@ -918,39 +1007,85 @@ def run_one_token(spec) -> bool:
     return True
 
 
+def size_pair_config_bytes(original: dict, mutation_index: int, plan: MutationPlan) -> bytes:
+    """The config with two different size fields set to large values at once."""
+    rng = random.Random(f"{plan.seed_prefix}:{SIZE_PAIR_SEED_SUFFIX}:{mutation_index}")
+    mutated = dict(original)
+    for key in rng.sample(SIZE_FIELDS, 2):
+        mutated[key] = rng.choice(LARGE_SIZES)
+    return json.dumps(mutated).encode("utf-8")
+
+
+@dataclass
+class MutationOutcomes:
+    """How a pass of mutated configs ended: each code (or "built") with its count, the specs that ran a token, and
+    the messages of the refusals."""
+
+    counts: dict[str, int]
+    run_count: int
+    messages: list[str]
+
+
+def run_mutated_configs(folder: Path, config_texts: list[bytes]) -> MutationOutcomes:
+    """Each config.json read, its family picked and its spec built, compiled on meta and, if small, run one token.
+    Every refusal must be RRS-M1004 or RRS-M1005 (or no family); nothing else may escape, and nothing may hang."""
+    outcomes = MutationOutcomes({"built": 0, NO_FAMILY_CODE: 0, CONFIG_UNREADABLE_CODE: 0, UNSUPPORTED_CODE: 0}, 0, [])
+    for mutation_index, config_text in enumerate(config_texts):
+        (folder / CONFIG_FILE).write_bytes(config_text)
+        started = time.monotonic()
+        try:
+            config = read_model_config(folder)
+            family = find_family(config)
+            if family is None:
+                outcomes.counts[NO_FAMILY_CODE] += 1
+                continue
+            spec = family.build_spec(config)
+            if run_one_token(spec):
+                outcomes.run_count += 1
+        except ModelError as error:
+            assert error.code in (CONFIG_UNREADABLE_CODE, UNSUPPORTED_CODE), (mutation_index, error)
+            outcomes.counts[error.code] += 1
+            outcomes.messages.append(error.message)
+        else:
+            outcomes.counts["built"] += 1
+        elapsed = time.monotonic() - started
+        assert elapsed < MAX_SECONDS_PER_BUILD, f"mutation {mutation_index} took {elapsed:.1f} s"
+    return outcomes
+
+
+MUTATION_PLANS = [
+    (GEMMA3_FIXTURES, GEMMA3_MUTATIONS),
+    (LLAMA2_FIXTURES, LLAMA_MUTATIONS),
+    (LLAMA3_2_FIXTURES, LLAMA_MUTATIONS),
+]
+
+
 @pytest.mark.fuzz
-@pytest.mark.parametrize(
-    ("fixtures", "plan"),
-    [(GEMMA3_FIXTURES, GEMMA3_MUTATIONS), (LLAMA2_FIXTURES, LLAMA_MUTATIONS), (LLAMA3_2_FIXTURES, LLAMA_MUTATIONS)],
-)
+@pytest.mark.parametrize(("fixtures", "plan"), MUTATION_PLANS)
 def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder, fixtures, plan) -> None:
     """Every damaged config.json of each tiny config is either refused with RRS-M1001, RRS-M1004 or RRS-M1005, or
     builds a spec that compiles on the meta device and, when it has at most MAX_RUN_PARAMETERS parameters, compiles
     on the CPU and runs one token to finite logits. Nothing else escapes and nothing hangs."""
     original = tiny_config(fixtures_folder, fixtures)
-    outcomes = {"built": 0, NO_FAMILY_CODE: 0, CONFIG_UNREADABLE_CODE: 0, UNSUPPORTED_CODE: 0}
-    run_count = 0
-    for mutation_index in range(CONFIG_MUTATIONS):
-        (tmp_path / CONFIG_FILE).write_bytes(mutated_config_bytes(original, mutation_index, plan))
-        started = time.monotonic()
-        try:
-            config = read_model_config(tmp_path)
-            family = find_family(config)
-            if family is None:
-                outcomes[NO_FAMILY_CODE] += 1
-                continue
-            spec = family.build_spec(config)
-            if run_one_token(spec):
-                run_count += 1
-        except ModelError as error:
-            assert error.code in (CONFIG_UNREADABLE_CODE, UNSUPPORTED_CODE), (mutation_index, error)
-            outcomes[error.code] += 1
-        else:
-            outcomes["built"] += 1
-        elapsed = time.monotonic() - started
-        assert elapsed < MAX_SECONDS_PER_BUILD, f"mutation {mutation_index} took {elapsed:.1f} s"
+    config_texts = [mutated_config_bytes(original, index, plan) for index in range(CONFIG_MUTATIONS)]
+    outcomes = run_mutated_configs(tmp_path, config_texts)
     # Every outcome happens, so the mutations reach the field readers and the variant checks, not only the JSON, and
     # built specs really run.
-    assert all(count > 0 for count in outcomes.values()), outcomes
-    assert run_count > 0, outcomes
-    assert sum(outcomes.values()) == CONFIG_MUTATIONS
+    assert all(count > 0 for count in outcomes.counts.values()), outcomes.counts
+    assert outcomes.run_count > 0, outcomes.counts
+    assert sum(outcomes.counts.values()) == CONFIG_MUTATIONS
+
+
+@pytest.mark.fuzz
+@pytest.mark.parametrize(("fixtures", "plan"), MUTATION_PLANS)
+def test_configs_with_two_large_sizes_give_a_spec_or_a_config_error(tmp_path, fixtures_folder, fixtures, plan) -> None:
+    """The second pass: two size fields large at once. Some build (and compile on meta, holding no storage), some
+    are refused, and none crashes the compile. Before the weight bound, a pair such as vocab_size 2^30 and
+    hidden_size 4096 overflowed torch's storage size here; the explicit tests above pin the bound's message, since
+    only about 1% of the pairs reach it for a config without head_dim."""
+    original = tiny_config(fixtures_folder, fixtures)
+    config_texts = [size_pair_config_bytes(original, index, plan) for index in range(SIZE_PAIR_MUTATIONS)]
+    outcomes = run_mutated_configs(tmp_path, config_texts)
+    assert outcomes.counts["built"] > 0, outcomes.counts
+    assert outcomes.counts[CONFIG_UNREADABLE_CODE] > 0, outcomes.counts
+    assert sum(outcomes.counts.values()) == SIZE_PAIR_MUTATIONS

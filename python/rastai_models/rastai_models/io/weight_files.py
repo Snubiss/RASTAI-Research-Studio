@@ -29,7 +29,7 @@ from pathlib import Path
 import torch
 from rastai_plugin.catalog.generated import RRS_M2001, RRS_M2005, RRS_M2006, RRS_M2007
 
-from rastai_models.errors import ModelError, shown_text
+from rastai_models.errors import ModelError, shown_path, shown_text
 from rastai_models.io.safetensors_reader import SafetensorsFile
 from rastai_models.io.safetensors_writer import PARTIAL_SUFFIX, sync_folder, write_safetensors
 
@@ -99,9 +99,11 @@ def missing_weights_error(folder: Path) -> ModelError:
     if folder.is_dir():
         pickle_names = sorted(path.name for path in folder.iterdir() if path.suffix in PICKLE_SUFFIXES)
     if pickle_names:
-        message = f"The weights of {folder} exist only in pickle format ({', '.join(pickle_names)}); they are refused."
+        shown_names = ", ".join(shown_path(name) for name in pickle_names)
+        message = f"The weights of {shown_path(folder)} exist only in pickle format ({shown_names}); they are refused."
         return ModelError(RRS_M2005, message)
-    message = f"The weights of {folder} are not there: it has neither {SINGLE_FILE_NAME} nor {INDEX_FILE_NAME}."
+    shown_folder = shown_path(folder)
+    message = f"The weights of {shown_folder} are not there: it has neither {SINGLE_FILE_NAME} nor {INDEX_FILE_NAME}."
     return ModelError(RRS_M2001, message)
 
 
@@ -224,11 +226,12 @@ def check_index_matches_shards(
 
 
 def index_unreadable(index_file: Path, reason: str) -> ModelError:
-    return ModelError(RRS_M2006, f"The weight index {index_file} can't be read: {reason}.")
+    return ModelError(RRS_M2006, f"The weight index {shown_path(index_file)} can't be read: {reason}.")
 
 
 def index_mismatch(index_file: Path, reason: str) -> ModelError:
-    return ModelError(RRS_M2007, f"The weight index {index_file} doesn't match the shard files beside it: {reason}.")
+    message = f"The weight index {shown_path(index_file)} doesn't match the shard files beside it: {reason}."
+    return ModelError(RRS_M2007, message)
 
 
 def write_weight_files(model_folder: str | Path, tensors: dict[str, torch.Tensor], max_shard_bytes: int) -> list[str]:

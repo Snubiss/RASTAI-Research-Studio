@@ -52,12 +52,20 @@ MAX_LAYER_COUNT = 1024
 MAX_HEAD_DIM = 4096
 # Contracts 5.3's RoPE ranges, mirrored from crates/rastai-formats/src/documents/model_ops.rs (MIN_ROPE_BASE,
 # MIN_ROPE_FACTOR, MIN_ROPE_BAND_NUMBER, MAX_ROPE_BAND_NUMBER) so a config field outside them is refused by name
-# (RRS-M1004) before a spec is built. A base below 1 or a factor below 1 can overflow a frequency; a band factor is a
-# divisor of the llama3 blend.
-MIN_ROPE_BASE = 1.0
-MIN_ROPE_FACTOR = 1.0
+# (RRS-M1004) before a spec is built; tests/test_families.py checks the wheel agrees at each edge. The lower ends keep
+# every frequency and float32 angle finite; a band factor is a divisor of the llama3 blend.
+MIN_ROPE_BASE = 1e-6
+MIN_ROPE_FACTOR = 1e-6
 MIN_ROPE_BAND_FACTOR = 1e-6
 MAX_ROPE_BAND_FACTOR = 1e6
+# The most values one weight may hold. Each size is capped alone, but their products aren't: a config with a huge
+# hidden_size and head count passed every field check and then overflowed torch's storage size (2^63 bytes) in the
+# meta compile, with no catalog code. 2^40 values (8 TiB at 8 bytes each, far from the overflow) is about 500 times the
+# largest real weight (Llama 3.1 405B's embedding, 128256 x 16384, about 2^31), and a meta compile holds no storage,
+# so nothing is allocated by it; load_model only ever reads tensors of these shapes from files.
+MAX_WEIGHT_ELEMENTS = 2**40
+# A whole number with more digits than this is shown in a message by its length, not in full.
+MAX_SHOWN_DIGITS = 20
 # A Hugging Face config names its weights' dtype under torch_dtype (or dtype, transformers 5); the spec's defaults
 # keep it as a number format. Anything else is bf16, the dtype the decoder families publish their weights in.
 CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
@@ -73,6 +81,14 @@ ROPE_PARAMETERS_FEATURE = f"RoPE settings in the newer {ROPE_PARAMETERS_KEY} lay
 # The key a rope_scaling object names its kind with; older configs wrote `type` (transformers reads both, in this
 # order).
 ROPE_TYPE_KEYS = ("rope_type", "type")
+
+# Each weight a decoder family's spec holds, by the config fields whose product is its size (check_weight_sizes).
+DECODER_WEIGHTS = {
+    "the embedding": ("vocab_size", "hidden_size"),
+    "the query and output projections": ("num_attention_heads", "head_dim", "hidden_size"),
+    "the key and value projections": ("num_key_value_heads", "head_dim", "hidden_size"),
+    "each feed-forward projection": ("intermediate_size", "hidden_size"),
+}
 
 # The ModelSpec document (contracts 5.2).
 MODEL_SCHEMA_URL = "https://schemas.rastai.dev/rastai.model/1.json"
@@ -134,7 +150,7 @@ def read_integer(config: dict, key: str, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise config_unreadable(f"{key} is {kind_name(value)}, not a whole number")
     if value < minimum or value > MAX_CONFIG_INTEGER:
-        raise config_unreadable(f"{key} is {value}, outside {minimum} to {MAX_CONFIG_INTEGER}")
+        raise config_unreadable(f"{key} is {shown_number(value)}, outside {minimum} to {MAX_CONFIG_INTEGER}")
     return value
 
 
@@ -191,10 +207,10 @@ def positive_number(key: str, value: object) -> float:
         raise config_unreadable(f"{key} is {kind_name(value)}, not a number")
     # An int with hundreds of digits overflows float(); it is out of range like any other huge value.
     if isinstance(value, int) and value > MAX_CONFIG_INTEGER:
-        raise config_unreadable(f"{key} is {value}, larger than {MAX_CONFIG_INTEGER}")
+        raise config_unreadable(f"{key} is {shown_number(value)}, larger than {MAX_CONFIG_INTEGER}")
     number = float(value)
     if not math.isfinite(number) or number <= 0:
-        raise config_unreadable(f"{key} is {value}, not a number above 0")
+        raise config_unreadable(f"{key} is {shown_number(value)}, not a number above 0")
     if number < MIN_CONFIG_NUMBER or number > MAX_CONFIG_NUMBER:
         raise config_unreadable(f"{key} is {value}, outside {MIN_CONFIG_NUMBER} to {MAX_CONFIG_NUMBER}")
     return number
@@ -222,6 +238,16 @@ def unsupported(family_name: str, feature: str, model_name: str) -> ModelError:
         f"{model_name} is a {family_name} model with {feature}, which Rastai's {family_name} family doesn't support."
     )
     return ModelError(RRS_M1005, message)
+
+
+def shown_number(value: int | float) -> str:
+    """A number from the config as a message shows it: in full, unless it is a whole number of more than
+    MAX_SHOWN_DIGITS digits, which is shown by its length (a config may hold one of thousands of digits)."""
+    if isinstance(value, int) and abs(value) >= 10**MAX_SHOWN_DIGITS:
+        # log10 of an int this size is exact enough for a count of digits, and never builds its text.
+        digit_count = math.floor(math.log10(abs(value))) + 1
+        return f"a whole number of {digit_count} digits"
+    return str(value)
 
 
 def shown_value(value: object) -> str:
@@ -265,6 +291,33 @@ def at_least(key: str, value: float, minimum: float) -> float:
     return value
 
 
+def check_weight_sizes(sizes: dict[str, int], weights: dict[str, tuple[str, ...]]) -> None:
+    """RRS-M1004 when a weight would hold more than MAX_WEIGHT_ELEMENTS values. `weights` names each weight by the
+    config fields whose product is its size; `sizes` holds those fields' values."""
+    for weight_name, fields in weights.items():
+        element_count = math.prod(sizes[field] for field in fields)
+        if element_count > MAX_WEIGHT_ELEMENTS:
+            product = " × ".join(fields)
+            raise config_unreadable(
+                f"{weight_name} ({product}) would hold more than the {MAX_WEIGHT_ELEMENTS} values one weight may hold"
+            )
+
+
+def check_decoder_weight_sizes(config: object) -> None:
+    """The weights every decoder family's layers and ends hold, checked from a family's read config (its
+    vocab_size, hidden_size, intermediate_size, head_count, kv_head_count and head_dim). The norms are one size wide
+    and need no check."""
+    sizes = {
+        "vocab_size": config.vocab_size,
+        "hidden_size": config.hidden_size,
+        "intermediate_size": config.intermediate_size,
+        "num_attention_heads": config.head_count,
+        "num_key_value_heads": config.kv_head_count,
+        "head_dim": config.head_dim,
+    }
+    check_weight_sizes(sizes, DECODER_WEIGHTS)
+
+
 def checked_head_dim(head_dim: int) -> int:
     """A head size the attention op can rotate and the compiler can build cheaply: even (RoPE turns pairs of values,
     and contracts 5.3 refuses an odd one in the spec too) and at most MAX_HEAD_DIM. RRS-M1004 otherwise."""
@@ -276,11 +329,16 @@ def checked_head_dim(head_dim: int) -> int:
 
 
 def read_rope_type(rope_scaling: dict) -> object:
-    """The kind a rope_scaling object names, as written (any JSON value), or None when it names none."""
-    for key in ROPE_TYPE_KEYS:
-        if key in rope_scaling:
-            return rope_scaling[key]
-    return None
+    """The kind a rope_scaling object names, as written (any JSON value but null). RRS-M1004 when it names none, or
+    when its rope_type and type disagree: transformers lets one overwrite the other, so the config contradicts itself
+    and neither is guessed at."""
+    kinds = [rope_scaling[key] for key in ROPE_TYPE_KEYS if key in rope_scaling]
+    if len(kinds) == len(ROPE_TYPE_KEYS) and kinds[0] != kinds[1]:
+        first, second = (shown_value(kind) for kind in kinds)
+        raise config_unreadable(f"rope_scaling's rope_type ({first}) and type ({second}) disagree")
+    if not kinds or kinds[0] is None:
+        raise config_unreadable("rope_scaling names no kind: it has no rope_type or type")
+    return kinds[0]
 
 
 def read_spec_dtype(config: dict) -> str:
