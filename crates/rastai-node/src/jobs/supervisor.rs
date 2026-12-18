@@ -27,9 +27,11 @@
 //! ends it through `finish_download_job` with its `download_finished`, and `signal_job` stops its transfer through the
 //! stop handle in its record (contracts 4.4, "The node-native download job").
 //!
-//! Not here yet: leases and sandbox reservations at admission (M3, M5), an environment still installing that keeps
-//! the job `queued` with `RRS-H2006` (M2-16), and the disk-free check at admission (`RRS-S3001`, with a job's space
-//! estimate).
+//! A job runs in an environment its starter named (`JobOptions.environments`) or in a ready uv environment
+//! (environments.rs, M2-16). Not here yet: leases and sandbox reservations at admission (M3, M5), a job whose
+//! environment isn't ready kept `queued` with `RRS-H2006` while the daemon installs it (the daemon's scheduler runs
+//! `system.env.install` and starts the job again, M2-19; until then the node refuses it with `RRS-N0004`), and the
+//! disk-free check at admission (`RRS-S3001`, with a job's space estimate).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -57,6 +59,9 @@ use rastai_transport::grpc_channel::connect_grpc_channel;
 use tokio::process::Child;
 use tonic::transport::Channel;
 
+use crate::environments::{
+    EnvironmentOptions, is_uv_environment_folder, production_environment_options, ready_environment_folder,
+};
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
 use crate::heartbeat::request_heartbeat;
@@ -117,12 +122,15 @@ pub struct JobOptions {
     pub stop_grace: Duration,
     /// How long a job reattached after a node restart has to register again (`RRS-J3003` after it).
     pub host_reconnect_timeout: Duration,
-    /// The environments this node can run jobs in. Until uv environments land (M2-16), whoever starts the node names
-    /// them: the embedded node's start (rastai-server's daemon.rs) gives it one per folder of `<data>/envs/`, where a
-    /// developer links the cpu environment that `just env-cpu` syncs.
+    /// Environments named by whoever starts the node, beside the uv environments it syncs itself: the embedded node's
+    /// start (rastai-server's daemon.rs) gives it one per folder of `<data>/envs/`, where a developer links the cpu
+    /// environment that `just env-cpu` syncs, and the tests give stand-ins. A job's environment is looked up here
+    /// first, then among the ready uv environments (environments.rs).
     pub environments: Vec<JobEnvironment>,
     /// Where `download` jobs reach the Hub and how they wait (download_job.rs).
     pub downloads: DownloadJobOptions,
+    /// Where the node finds the bundle's environment projects and uv, for EnsureEnvironment (environments.rs).
+    pub uv_environments: EnvironmentOptions,
 }
 
 /// One environment a job can run in: its id (`cpu`, `cuda13`, contracts 8.6) and its folder (`bin/python` inside).
@@ -227,6 +235,7 @@ pub fn default_job_options(environments: Vec<JobEnvironment>) -> JobOptions {
         host_reconnect_timeout: Duration::from_secs(HOST_RECONNECT_TIMEOUT_SECONDS),
         environments,
         downloads: production_download_job_options(),
+        uv_environments: production_environment_options(),
     }
 }
 
@@ -386,8 +395,9 @@ fn admit_job(state: &NodeState, spec: &JobSpec) -> Admission {
 }
 
 /// Why this node can never run the job: ids that aren't ids, a kind it doesn't run, an environment it doesn't
-/// have (contracts 9.1, queued → failed). Until M2-16 no environment is ever still installing, so one that isn't in
-/// `JobOptions.environments` is one the node can't provide (layout 7.4 step 1), not a wait.
+/// have (contracts 9.1, queued → failed). An environment that is neither named in `JobOptions.environments` nor a
+/// ready uv environment is one the node can't provide now (layout 7.4 step 1); waiting for an install is the
+/// daemon's (M2-19).
 fn spec_refusal(state: &NodeState, spec: &JobSpec) -> Option<Diagnostic> {
     if let Some(reason) = id_problem(spec) {
         return Some(diagnostic(
@@ -651,12 +661,20 @@ fn new_job_token() -> Result<String, String> {
     Ok(hex.concat())
 }
 
+/// A ready uv environment's folder (one whose `.rastai-ready` holds the bundle's lock), else a named environment's.
+/// A named folder that is the node's own uv folder without a marker (a sync that failed or was killed) is never used.
 fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
+    if let Some(folder) = ready_environment_folder(state, environment_id) {
+        return Some(folder);
+    }
     let environments = &state.job_options.environments;
     let found = environments
         .iter()
-        .find(|environment| environment.environment_id == environment_id);
-    found.map(|environment| environment.folder.clone())
+        .find(|environment| environment.environment_id == environment_id)?;
+    if is_uv_environment_folder(state, environment_id, &found.folder) {
+        return None;
+    }
+    Some(found.folder.clone())
 }
 
 // ---- Watching a running job ----

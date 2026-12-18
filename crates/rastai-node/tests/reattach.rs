@@ -39,6 +39,7 @@ mod on_linux {
         DataPaths, job_socket_path, node_hub_socket_path, node_socket_path, run_dir, run_events_log_path,
         worker_host_socket_path,
     };
+    use rastai_node::environments::production_environment_options;
     use rastai_node::jobs::download_job::production_download_job_options;
     use rastai_node::jobs::job_file::{JobFile, job_file_path, read_job_file, write_job_file};
     use rastai_node::jobs::signals::{ProcessIdentity, read_process_identity};
@@ -149,6 +150,7 @@ exec sleep 600
                 folder: environment_folder(folder),
             }],
             downloads: production_download_job_options(),
+            uv_environments: production_environment_options(),
         };
         options
     }

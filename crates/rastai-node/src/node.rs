@@ -17,6 +17,7 @@ use rastai_transport::local_socket::bind_local_socket;
 use tokio::sync::Notify;
 use tonic::transport::Server;
 
+use crate::environments::{EnvironmentLocks, pick_for_bundle};
 use crate::error::NodeError;
 use crate::handshake::HandshakeTable;
 use crate::hardware::{DetectedHardware, HardwareSources, detect_hardware};
@@ -70,6 +71,8 @@ pub struct NodeState {
     pub heartbeat_now: Notify,
     /// Fixed for the node's life, so it needs no lock.
     pub job_options: JobOptions,
+    /// One lock per environment folder, so two EnsureEnvironment calls never sync into one folder (environments.rs).
+    pub environment_locks: EnvironmentLocks,
 }
 
 /// Starts the node and serves NodeService on node.sock until the server stops.
@@ -103,6 +106,9 @@ pub(crate) fn build_node_state(
 ) -> NodeState {
     // Detection doesn't know the data folder, so free disk joins here; the telemetry loop keeps it current.
     hardware.disk_free_bytes = data_folder_free_bytes(&options.paths);
+    // Nor the bundle's list of AMD targets, so the environment the hardware selects joins here too (layout 7.6).
+    let choice = pick_for_bundle(&hardware, &options.jobs.uv_environments.projects_folder);
+    hardware.backend = choice.environment_id;
     let telemetry = NodeTelemetry {
         ram_total_bytes: hardware.ram_total_bytes,
         disk_free_bytes: hardware.disk_free_bytes,
@@ -123,6 +129,7 @@ pub(crate) fn build_node_state(
         hub: Mutex::new(None),
         heartbeat_now: Notify::new(),
         job_options: options.jobs,
+        environment_locks: EnvironmentLocks::default(),
     }
 }
 

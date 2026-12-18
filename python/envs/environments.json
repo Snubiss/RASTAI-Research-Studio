@@ -5,7 +5,7 @@
     "cpu": {
       "lock": "python/envs/cpu/uv.lock",
       "pytorch_build": "2.14.1+cpu",
-      "selection_rule": "No supported GPU; every CI runner; the M1 embedded node until M2-16 replaces `just env-cpu`.",
+      "selection_rule": "No supported GPU; every CI runner; the developer's `just env-cpu` folder.",
       "supported_amd_gfx_targets": [],
       "expected_download_gib": 0.74
     },

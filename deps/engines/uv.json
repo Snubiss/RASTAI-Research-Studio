@@ -1,0 +1,38 @@
+{
+  "format_version": 1,
+  "about": "The pinned uv (spec section 27 foundation; contracts.md 15.8). The release tooling downloads each target's archive from release_url and checks archive_sha256; the node runs only a uv whose SHA-256 is its build target's binary_sha256 and refuses any other with RRS-H2001 (node layout 7.6, M2-16). The version is the one `required-version` in python/pyproject.toml and python/envs/*/pyproject.toml enforces and the justfile names. Hashes were taken from the 0.13.0 release's .sha256 files and from the binaries unpacked out of the checked archives.",
+  "version": "0.13.0",
+  "release_url": "https://github.com/astral-sh/uv/releases/download/0.13.0/",
+  "targets": {
+    "x86_64-unknown-linux-gnu": {
+      "archive": "uv-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154",
+      "binary": "uv-x86_64-unknown-linux-gnu/uv",
+      "binary_sha256": "3e801df892439f5cde65d8b51ea69b69abff199ef37cc3cae4481be15d592df0"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "archive": "uv-aarch64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "3ccfb6af6e242433eb552f7d9676abd5412c6595c497e990d9c8cb7b5bd4d2c3",
+      "binary": "uv-aarch64-unknown-linux-gnu/uv",
+      "binary_sha256": "a72b2853c84ac54d63147f32e4ace266a1d9e2017e53e5486fe3b9494145eff4"
+    },
+    "aarch64-apple-darwin": {
+      "archive": "uv-aarch64-apple-darwin.tar.gz",
+      "archive_sha256": "a9c1b29002cf3c83f07fa9cd8a887a3be0107d90e23189721221e7257db8e3d6",
+      "binary": "uv-aarch64-apple-darwin/uv",
+      "binary_sha256": "4cd60b63cf3221572ccb0e171cfc3404cede505ce8f701b6520439476bc1d240"
+    },
+    "x86_64-apple-darwin": {
+      "archive": "uv-x86_64-apple-darwin.tar.gz",
+      "archive_sha256": "5f44dcbde809b632f47c36fadb241cb4d6f9af71d0c8f172b5d2026d3dde742c",
+      "binary": "uv-x86_64-apple-darwin/uv",
+      "binary_sha256": "f31d4fdce12aad810a045b24aa322642fb8bfbaa441b24a90cbad0cdc7a0f3ca"
+    },
+    "x86_64-pc-windows-msvc": {
+      "archive": "uv-x86_64-pc-windows-msvc.zip",
+      "archive_sha256": "088962f9e7b7bd9ea740c04c650b2a21c8928c345bd99ac24350dc924dba656c",
+      "binary": "uv.exe",
+      "binary_sha256": "2bfbe53d3cc95799e98fa08323b04844fc01d4f8c87dd5c00089e43f6554f162"
+    }
+  }
+}

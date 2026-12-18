@@ -30,6 +30,13 @@ const CODE_HF_TOKEN_REJECTED: &str = "RRS-N3007";
 const CODE_HUB_UNAVAILABLE: &str = "RRS-N3014";
 /// A redirect on a Hub API request (whoami, repository metadata), never retried. `RRS-N3013` stays a file download's.
 pub const CODE_HUB_API_REDIRECT: &str = "RRS-N3015";
+const CODE_FEATURE_NOT_AVAILABLE: &str = "RRS-H0003";
+const CODE_CAPABILITY_MISSING: &str = "RRS-N0004";
+const CODE_UV_UNUSABLE: &str = "RRS-H2001";
+const CODE_ENVIRONMENT_PLATFORM_UNSUPPORTED: &str = "RRS-H2002";
+const CODE_ENVIRONMENT_CHECK_FAILED: &str = "RRS-H2003";
+const CODE_ENVIRONMENT_SYNC_FAILED: &str = "RRS-H2004";
+const CODE_ENVIRONMENT_PACKAGE_HASH_MISMATCH: &str = "RRS-H2005";
 /// What N0003's message shows when the running node's process id can't be read.
 const UNKNOWN_PROCESS_ID: &str = "unknown";
 /// What N0002's message shows for a signature checked without a node to name (see `SignatureRefused`).
@@ -94,6 +101,24 @@ pub enum NodeError {
     /// by the Hub itself, so a redirect is refused, never followed, and a retry gets the same answer
     /// (`CODE_HUB_API_REDIRECT`). `request` names the request, never its path or token.
     HubApiRedirect { request: String },
+    /// A hardware or environment request this version doesn't build yet, such as a plugin's environment (RRS-H0003).
+    FeatureNotAvailable { command_id: String },
+    /// The node can't provide what the request names: an environment it doesn't ship, has no lock for, can't use on
+    /// its hardware, or a lock it doesn't have (RRS-N0004). `capability` names it.
+    CapabilityMissing { node_id: String, capability: String },
+    /// No uv whose SHA-256 is the pinned one was found; `path` is the uv that was found, or where it should be
+    /// (RRS-H2001).
+    UvUnusable { path: PathBuf },
+    /// uv says the environment's lockfile has no wheels for this platform (RRS-H2002).
+    EnvironmentPlatformUnsupported { environment_id: String },
+    /// `python -I -m rastai_worker check` failed or its line couldn't be read (RRS-H2003). The folder is kept and no
+    /// marker is written. `reason` is bounded printable text.
+    EnvironmentCheckFailed { environment_id: String, reason: String },
+    /// The sync failed for any other reason: the package index, the network, a folder that can't be written
+    /// (RRS-H2004). `reason` is uv's last line or the system's words, bounded printable text.
+    EnvironmentSyncFailed { environment_id: String, reason: String },
+    /// uv found a package whose hash isn't the lockfile's (RRS-H2005); the folder was deleted.
+    EnvironmentPackageHashMismatch { package: String },
 }
 
 impl NodeError {
@@ -120,6 +145,13 @@ impl NodeError {
             NodeError::HfTokenRejected => CODE_HF_TOKEN_REJECTED,
             NodeError::HubUnavailable { .. } => CODE_HUB_UNAVAILABLE,
             NodeError::HubApiRedirect { .. } => CODE_HUB_API_REDIRECT,
+            NodeError::FeatureNotAvailable { .. } => CODE_FEATURE_NOT_AVAILABLE,
+            NodeError::CapabilityMissing { .. } => CODE_CAPABILITY_MISSING,
+            NodeError::UvUnusable { .. } => CODE_UV_UNUSABLE,
+            NodeError::EnvironmentPlatformUnsupported { .. } => CODE_ENVIRONMENT_PLATFORM_UNSUPPORTED,
+            NodeError::EnvironmentCheckFailed { .. } => CODE_ENVIRONMENT_CHECK_FAILED,
+            NodeError::EnvironmentSyncFailed { .. } => CODE_ENVIRONMENT_SYNC_FAILED,
+            NodeError::EnvironmentPackageHashMismatch { .. } => CODE_ENVIRONMENT_PACKAGE_HASH_MISMATCH,
         }
     }
 }
@@ -171,7 +203,51 @@ pub fn node_error_diagnostic(error: &NodeError) -> Diagnostic {
         NodeError::Core(core_error) => core_error_diagnostic(core_error),
         NodeError::Transport(transport_error) => transport_error_diagnostic(transport_error),
         NodeError::Store(store_error) => store_error_diagnostic(store_error),
+        NodeError::FeatureNotAvailable { .. }
+        | NodeError::CapabilityMissing { .. }
+        | NodeError::UvUnusable { .. }
+        | NodeError::EnvironmentPlatformUnsupported { .. }
+        | NodeError::EnvironmentCheckFailed { .. }
+        | NodeError::EnvironmentSyncFailed { .. }
+        | NodeError::EnvironmentPackageHashMismatch { .. } => environment_error_diagnostic(error),
         _ => download_error_diagnostic(error),
+    }
+}
+
+/// The environment errors (layout 7.6). Each message names the environment, the uv or the package it is about.
+fn environment_error_diagnostic(error: &NodeError) -> Diagnostic {
+    match error {
+        NodeError::FeatureNotAvailable { command_id } => {
+            diagnostic(CODE_FEATURE_NOT_AVAILABLE, &[("command_id", command_id)])
+        }
+        NodeError::CapabilityMissing { node_id, capability } => diagnostic(
+            CODE_CAPABILITY_MISSING,
+            &[("node_id", node_id), ("capability", capability)],
+        ),
+        NodeError::UvUnusable { path } => {
+            let path = path.display().to_string();
+            diagnostic(CODE_UV_UNUSABLE, &[("path", &path)])
+        }
+        NodeError::EnvironmentPlatformUnsupported { environment_id } => {
+            let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            diagnostic(
+                CODE_ENVIRONMENT_PLATFORM_UNSUPPORTED,
+                &[("environment", environment_id), ("platform", &platform)],
+            )
+        }
+        NodeError::EnvironmentCheckFailed { environment_id, reason } => diagnostic(
+            CODE_ENVIRONMENT_CHECK_FAILED,
+            &[("environment", environment_id), ("reason", reason)],
+        ),
+        NodeError::EnvironmentSyncFailed { environment_id, reason } => diagnostic(
+            CODE_ENVIRONMENT_SYNC_FAILED,
+            &[("environment", environment_id), ("reason", reason)],
+        ),
+        NodeError::EnvironmentPackageHashMismatch { package } => {
+            diagnostic(CODE_ENVIRONMENT_PACKAGE_HASH_MISMATCH, &[("package", package)])
+        }
+        // Only the variants above reach here; node_error_diagnostic answers the rest.
+        _ => diagnostic(error.code(), &[]),
     }
 }
 

@@ -1631,7 +1631,7 @@ sequenceDiagram
   - SIGHUP is ignored.
 - **Multi-GPU.** Rank 0 is the worker process. It starts ranks 1..N−1 as `python -m rastai_worker rank --job-file <path> --rank <n>` subprocesses in the same process group (plain argv, no multiprocessing pickling). The process group initializes from a `FileStore` at `runs/<run_id>/distributed.store`. Only rank 0 writes the event log, serves `WorkerService` and writes checkpoints.
 - **Plugin modules** run as `python -m rastai_worker plugin --plugin <plugin_id> --job-file <path>`. The node starts a third-party module without network (a network namespace); where user namespaces are unavailable, a trusted preinstalled first-party module runs without the namespace and the node shows `RRS-P2005` (contracts 8.8). The worker doesn't enforce either rule; it just never opens sockets other than its two.
-- **Environment check.** `python -I -m rastai_worker check` takes no job file and opens no socket. The node runs it after `uv sync` and writes `.rastai-ready` only if it exits 0 (platform flow 1.3, node layout §7.6); a failure gives `RRS-H2003` with the printed JSON attached.
+- **Environment check.** `python -I -m rastai_worker check` takes no job file and opens no socket. The node runs it after `uv sync` and writes `.rastai-ready` only if it exits 0 (platform flow 1.3, node layout §7.6); a failure gives `RRS-H2003` with the printed JSON attached. Built in M2-16 (`check.py`): the line's exact shape is contracts 15.2, and torch is imported inside `check_line`, so a torch that won't import is a failure line with exit 1.
 
 ### 7.7 Dependencies
 
@@ -2124,7 +2124,7 @@ Warm reinstall from the uv cache took under 1 s for every backend (spike). The c
 
 - Every package in a lock must be in `deps/allowlist-python.json` (`tools/checks/check-deps`); `pillow` and `numpy` are listed there as transitive packages of `torchvision`, and no Rastai file may import them.
 - CI resolves every lockfile on every change (§28 risk 11) and fails on a hash change it didn't expect.
-- The installer shows the download size per backend before starting. It reads `expected_download_gib` from `environments.json` (contracts.md 15.8), which holds the spike's measured cold size; M2-16 re-measures it with torchvision, numpy, pillow and PyMySQL included (open point 1).
+- The installer shows the download size per backend before starting. It reads `expected_download_gib` from `environments.json` (contracts.md 15.8), which holds the spike's measured cold size; it is to be re-measured with torchvision, numpy, pillow and PyMySQL included (open point 1; not done in M2-16, which had no network for a cold sync: the node reads the value as it stands, and counts an environment not measured yet as the largest measured locked one).
 - Extras are synced from the same lock by `system.env.install` with an extras list; this is a locked sync, not a runtime install. Installed extras go in the hardware fingerprint.
 - Plugin environments layer on top through a `.pth` file (contracts.md §8.1), each from its own lockfile.
 - The CUDA runtime packages (`nvidia-*`) are pinned directly in the CUDA pyprojects, each with `sys_platform == 'linux'`, and `cuda-toolkit` is excluded (`exclude-dependencies`): torch's Windows wheel declares no CUDA runtime, and cuda-toolkit has no license on PyPI. Each CUDA lock's `required-environments` names the platforms a wheel must exist for, so `uv lock` refuses a pin that a supported platform can't install.

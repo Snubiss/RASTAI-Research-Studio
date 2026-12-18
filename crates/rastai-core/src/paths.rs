@@ -93,6 +93,8 @@ const KNOWN_NODES_FILE: &str = "known_nodes.json";
 const SSH_KNOWN_HOSTS_FILE: &str = "ssh_known_hosts";
 const HARDWARE_PROFILE_FILE: &str = "hardware_profile.json";
 const ENVIRONMENTS_FOLDER: &str = "envs";
+const ENVIRONMENT_SYNCS_FOLDER: &str = "environment-syncs";
+const ENVIRONMENT_SYNC_RECORD_EXTENSION: &str = "json";
 const PYTHON_FOLDER: &str = "python";
 const BIN_FOLDER: &str = "bin";
 const PLUGINS_FOLDER: &str = "plugins";
@@ -356,6 +358,17 @@ pub fn environments_dir(paths: &DataPaths) -> PathBuf {
 pub fn environment_dir(paths: &DataPaths, environment_id: &str, lock_hash12: &str) -> PathBuf {
     let environment_folder = format!("{environment_id}-{lock_hash12}");
     environments_dir(paths).join(environment_folder)
+}
+
+/// `<data>/node/environment-syncs/<environment_id>-<lock_hash12>.json`: the running uv sync's process, so the next
+/// ensure can stop a uv that a killed node left running (M2-16).
+pub fn environment_sync_record_path(paths: &DataPaths, environment_id: &str, lock_hash12: &str) -> PathBuf {
+    let file_name = format!("{environment_id}-{lock_hash12}.{ENVIRONMENT_SYNC_RECORD_EXTENSION}");
+    paths
+        .data
+        .join(NODE_FOLDER)
+        .join(ENVIRONMENT_SYNCS_FOLDER)
+        .join(file_name)
 }
 
 /// `<data>/python/`: the uv-managed CPython 3.12.
@@ -804,6 +817,10 @@ mod tests {
             (
                 environment_dir(&paths, "cpu", "0123456789ab"),
                 "/r/data/envs/cpu-0123456789ab",
+            ),
+            (
+                environment_sync_record_path(&paths, "cpu", "0123456789ab"),
+                "/r/data/node/environment-syncs/cpu-0123456789ab.json",
             ),
             (plugin_dir(&paths, "eval", "1.2.0"), "/r/data/plugins/eval/1.2.0"),
             (plugin_data_dir(&paths, "eval"), "/r/data/plugin-data/eval"),

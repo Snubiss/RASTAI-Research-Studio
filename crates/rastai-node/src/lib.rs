@@ -2,6 +2,7 @@
 //! as `rastai node serve`. Read node.rs first: `run_node` lists the start-up order.
 
 pub mod downloads;
+pub mod environments;
 pub mod error;
 pub mod handshake;
 pub mod hardware;
