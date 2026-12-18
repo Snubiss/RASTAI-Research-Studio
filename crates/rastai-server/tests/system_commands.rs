@@ -821,6 +821,40 @@ async fn a_job_waits_for_its_environment_until_the_install() {
     remove_test_folder(&paths);
 }
 
+// Contracts 4.4 "The automatic run" and "A job waiting for its environment" (#370 item 1): `doctor_selftest` is a
+// Python job, so system.doctor's job waits under RRS-H2006 while the cpu environment isn't ready; a second
+// system.doctor answers that same queued job, and it leaves the queue only after system.env.install. The scheduler
+// passes only when woken, so the launch after the install also shows the install's end woke it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_doctor_self_test_waits_for_its_environment_and_a_second_doctor_answers_it() {
+    let paths = test_paths("sys-doctor-hold");
+    let bundle = prepare_bundle(&paths);
+    let running = daemon_woken_only(&paths, &bundle).await;
+    let first = run(&running, "system.doctor", json!({}), false).await;
+    let first_result = ok_result(&first).clone();
+    assert!(!first.job_id.is_empty(), "{first_result}");
+    wait_until("the self-test's hold", || job_is_held(&running, &first.job_id)).await;
+    wait_until("the hold's record", || !logged_codes(&paths, &first.job_id).is_empty()).await;
+    assert_eq!(logged_codes(&paths, &first.job_id), ["RRS-H2006"]);
+    let held = job_summary(&running, &first.job_id).await;
+    assert_eq!(held["state"], "queued");
+    assert_eq!(held["kind"], "doctor_selftest");
+    assert_eq!(held["error_code"], "RRS-H2006");
+
+    let second = run(&running, "system.doctor", json!({}), false).await;
+    assert_eq!(second.job_id, first.job_id, "the held job is the live self-test");
+    assert_eq!(ok_result(&second)["run_id"], first_result["run_id"]);
+    assert_eq!(job_count(&running), 1);
+
+    let install = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    wait_for_state(&running, &install.job_id, &["succeeded"]).await;
+    let launched = wait_for_state(&running, &first.job_id, &["starting", "running", "succeeded", "failed"]).await;
+    assert_ne!(launched["error_code"], "RRS-H2006", "{launched}");
+    assert!(!job_is_held(&running, &first.job_id));
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
 fn job_is_held(running: &RunningDaemon, job_id: &str) -> bool {
     rastai_server::scheduler::environment_holds::job_is_held_for_environment(&running.server, job_id)
 }

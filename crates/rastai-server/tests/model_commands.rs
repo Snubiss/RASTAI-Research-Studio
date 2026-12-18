@@ -216,6 +216,9 @@ async fn a_download_runs_its_job_and_the_model_is_listed_and_inspected() {
     assert_eq!(result["size_bytes"], 48, "12 F32 elements");
     assert_eq!(result["model_hash"], hash);
     assert_eq!(result["config"]["hidden_size"], 32);
+    // From the models row the download wrote (#370 item 6).
+    assert_eq!(result["license"], "mit");
+    assert_eq!(result["gated"], false);
 
     let again = run(&running, "model.download", json!({"model_ref": REPOSITORY}), false).await;
     assert_eq!(ok_result(&again)["plan"]["download_bytes"], 0);
@@ -291,6 +294,18 @@ async fn a_gated_download_needs_the_token_and_the_license() {
     let accepted = run(&running, "model.download", arguments, false).await;
     assert!(accepted.ok, "{:?}", accepted.diagnostics);
     wait_for_job(&running, &accepted.job_id, "succeeded").await;
+    let inspected = run(
+        &running,
+        "model.inspect",
+        json!({"model_ref": format!("hf:{GATED_REPOSITORY}")}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        ok_result(&inspected)["gated"],
+        true,
+        "from the models row (#370 item 6)"
+    );
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
