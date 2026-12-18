@@ -10,10 +10,13 @@
 use std::fs;
 use std::path::Path;
 
-use rastai_core::proto_json::{hardware_profile_to_json, job_spec_from_json, job_spec_to_json, node_telemetry_to_json};
+use rastai_core::proto_json::{
+    hardware_fingerprint_to_json, hardware_profile_from_json, hardware_profile_to_json, job_spec_from_json,
+    job_spec_to_json, node_telemetry_to_json,
+};
 use rastai_proto::common::v1::{
-    Diagnostic, GpuInfo, GpuTelemetry, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram, ResourceRequest,
-    SelfTestVerdict, Severity,
+    Diagnostic, GpuInfo, GpuTelemetry, HardwareFingerprint, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram,
+    ResourceRequest, SelfTestVerdict, Severity,
 };
 use rastai_proto::node::v1::{JobKind, JobSpec};
 use serde_json::{Value, json};
@@ -21,6 +24,7 @@ use serde_json::{Value, json};
 const JOB_SPEC_GOLDEN: &str = "fixtures/proto-golden/node/JobSpec.json";
 const HARDWARE_PROFILE_GOLDEN: &str = "fixtures/proto-golden/common/HardwareProfile.json";
 const NODE_TELEMETRY_GOLDEN: &str = "fixtures/proto-golden/common/NodeTelemetry.json";
+const HARDWARE_FINGERPRINT_GOLDEN: &str = "fixtures/proto-golden/common/HardwareFingerprint.json";
 const DRIVER: &str = "580.82.09";
 
 fn golden_json(golden: &str) -> Value {
@@ -157,6 +161,54 @@ fn the_hardware_profile_golden_writes_its_json_golden() {
     assert_eq!(
         hardware_profile_to_json(&golden_hardware_profile()),
         golden_json(HARDWARE_PROFILE_GOLDEN)
+    );
+}
+
+// The node reads its hardware_profile.json back at start (M2-20, contracts 4.4): the golden decodes to the golden
+// message, every verdict and its diagnostic included, and a profile at its defaults reads back the same.
+#[test]
+fn the_hardware_profile_json_golden_reads_back_as_its_message() {
+    let golden = golden_hardware_profile();
+    assert_eq!(
+        hardware_profile_from_json(&golden_json(HARDWARE_PROFILE_GOLDEN)),
+        Ok(golden)
+    );
+    let unusable = HardwareProfile {
+        self_tests: vec![SelfTestVerdict {
+            gpu_index: 3,
+            usable: false,
+            diagnostic: None,
+        }],
+        ..HardwareProfile::default()
+    };
+    assert_eq!(
+        hardware_profile_from_json(&hardware_profile_to_json(&unusable)),
+        Ok(unusable)
+    );
+    assert!(hardware_profile_from_json(&json!("not an object")).is_err());
+}
+
+/// The message of fixtures/proto-golden/common/HardwareFingerprint.json.
+fn golden_hardware_fingerprint() -> HardwareFingerprint {
+    HardwareFingerprint {
+        environment_hash: "blake3:6d0b1f4e3a2c5b7d9e8f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f".to_string(),
+        gpus: vec![golden_gpu(1, "NVIDIA GeForce RTX 5080", "sm_120", 17_094_934_528)],
+        driver_version: DRIVER.to_string(),
+        backend_version: "13.0".to_string(),
+        torch_version: "2.14.1+cu130".to_string(),
+        dtype: "bfloat16".to_string(),
+        quantization: "q4_k_m".to_string(),
+        attention_kernel: "flash".to_string(),
+        seed: 18_446_744_073_709_551_557,
+        deterministic: true,
+    }
+}
+
+#[test]
+fn the_hardware_fingerprint_golden_writes_its_json_golden() {
+    assert_eq!(
+        hardware_fingerprint_to_json(&golden_hardware_fingerprint()),
+        golden_json(HARDWARE_FINGERPRINT_GOLDEN)
     );
 }
 

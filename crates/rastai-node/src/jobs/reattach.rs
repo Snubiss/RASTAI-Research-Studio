@@ -43,6 +43,7 @@ use crate::jobs::download_job::lost_with_node_outcome;
 use crate::jobs::exit_cause::NodeKill;
 use crate::jobs::job_file::{JOB_FILE, JobFile, read_job_file, recorded_process};
 use crate::jobs::log_lines::{JobLogs, STDERR_LOG_FILE, STDOUT_LOG_FILE, follow_job_logs};
+use crate::jobs::self_test::reattach_self_test;
 use crate::jobs::signals::{ProcessIdentity, is_running_process};
 use crate::jobs::supervisor::{
     adopt_reattached_job, finish_job, finish_vanished_job, job_has_ended, job_state, kill_job_group,
@@ -144,6 +145,17 @@ fn reattach_job(state: &Arc<NodeState>, job: UnfinishedJob) {
     let process = recorded_process(&job.job_file).filter(is_running_process);
     if !adopt_reattached_job(state, &spec, &job.job_file, process.clone()) {
         return;
+    }
+    if spec.kind() == JobKind::DoctorSelftest {
+        let job_file = &job.job_file;
+        let live = process.is_some();
+        reattach_self_test(
+            state,
+            &spec,
+            &job_file.environment_id,
+            &job_file.environment_lock_hash,
+            live,
+        );
     }
     match process {
         Some(identity) => watch_reattached_job(state, &spec.job_id, &job.run_folder, identity),

@@ -96,6 +96,10 @@ pub enum NodeKill {
     GraceExpired { signal: JobSignal, grace_seconds: u64 },
     /// A reattached job whose worker didn't register again within `HOST_RECONNECT_TIMEOUT_SECONDS` (`RRS-J3003`).
     ReconnectTimeout,
+    /// A `doctor_selftest` launch the self-test watchdog killed (contracts 4.4, "The node's watchdog"). It ends the
+    /// launch, not the job; only a launch that gained no verdict ends the job with it: `failed`, `RRS-J1003`, with
+    /// `start_timeout_seconds` in the reason.
+    SelfTestWatchdog { start_timeout_seconds: u64 },
 }
 
 /// What this job wrote to the run's event log that its outcome depends on. Records of other jobs of the run (an
@@ -383,6 +387,10 @@ fn outcome_of_node_kill(job_id: &str, kill: NodeKill) -> JobOutcome {
             cancelled_by_node(job_id, &reason)
         }
         NodeKill::ReconnectTimeout => failed(diagnostic("RRS-J3003", &[("job_id", job_id)])),
+        NodeKill::SelfTestWatchdog { start_timeout_seconds } => {
+            let reason = format!("the self-test made no progress in {start_timeout_seconds} s");
+            failed(diagnostic("RRS-J1003", &[("job_id", job_id), ("reason", &reason)]))
+        }
     }
 }
 

@@ -6,6 +6,7 @@ pub mod environments;
 pub mod error;
 pub mod handshake;
 pub mod hardware;
+pub mod hardware_profile;
 pub mod heartbeat;
 pub mod hf_account;
 pub mod hf_cache;

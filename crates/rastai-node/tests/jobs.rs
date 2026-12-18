@@ -174,6 +174,7 @@ exit "$(cat "$run_folder/exit-code")"
             }],
             downloads: production_download_job_options(),
             uv_environments: production_environment_options(),
+            self_test: rastai_node::jobs::self_test::default_self_test_times(),
         };
         let (node, client) = start_node(options).await;
         JobNode {

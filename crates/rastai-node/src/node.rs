@@ -25,6 +25,7 @@ use crate::heartbeat::start_heartbeat_loop;
 use crate::hub_client::HubConnection;
 use crate::identity::{NodeIdentity, load_or_create_identity, public_key_bytes};
 use crate::jobs::reattach::reattach_jobs;
+use crate::jobs::self_test::load_self_test_verdicts;
 use crate::jobs::supervisor::{JobOptions, JobTable};
 use crate::live::LiveHub;
 use crate::node_service::NodeServiceHandler;
@@ -85,6 +86,9 @@ pub async fn run_node(options: NodeOptions) -> Result<(), NodeError> {
     let nvidia_gpus = detected.nvidia_gpus.clone();
     let amd_gpus = detected.amd_gpus.clone();
     let state = Arc::new(build_node_state(options, identity, detected.profile));
+    // The self-test verdicts that are still current, and the pick's own, before any job is reattached or admitted:
+    // a reattached self-test applies its verdicts over them (contracts 4.4).
+    load_self_test_verdicts(&state);
     // Every live job is in the table before worker-host.sock exists: a worker's Register for a job the node hasn't
     // read yet would be refused, and the worker takes a refusal as final (layout 7.3).
     reattach_jobs(&state).await;
