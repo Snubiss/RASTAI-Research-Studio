@@ -192,6 +192,28 @@ fn the_hardware_profile_json_golden_reads_back_as_its_message() {
     assert!(hardware_profile_from_json(&json!("not an object")).is_err());
 }
 
+// A verdict's `diagnostic` that isn't an object (a damaged or hand-edited hardware_profile.json) reads as no
+// diagnostic: the verdict keeps its GPU and `usable`, and the profile still loads (#370).
+#[test]
+fn a_verdict_whose_diagnostic_isnt_an_object_reads_as_none() {
+    for not_an_object in [
+        json!("RRS-H1002"),
+        json!(7),
+        json!(["RRS-H1002"]),
+        json!(true),
+        Value::Null,
+    ] {
+        let profile = json!({"self_tests": [{"gpu_index": 1, "usable": false, "diagnostic": not_an_object}]});
+        let read = hardware_profile_from_json(&profile).unwrap();
+        let expected = SelfTestVerdict {
+            gpu_index: 1,
+            usable: false,
+            diagnostic: None,
+        };
+        assert_eq!(read.self_tests, vec![expected], "{not_an_object}");
+    }
+}
+
 /// The message of fixtures/proto-golden/common/HardwareFingerprint.json.
 fn golden_hardware_fingerprint() -> HardwareFingerprint {
     HardwareFingerprint {

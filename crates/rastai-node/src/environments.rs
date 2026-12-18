@@ -35,6 +35,7 @@ use rastai_core::paths::{
     DataPaths, environment_dir, environment_sync_record_path, environments_dir, python_dir, uv_cache_dir,
 };
 use rastai_diag::diagnostic::{Diagnostic, diagnostic};
+use rastai_diag::printable::{MESSAGE_MAX_CHARACTERS, is_hidden_character, printable_line};
 use rastai_formats::hashing::hash_bytes;
 use rastai_proto::common::v1::{GpuInfo, HardwareProfile};
 use rastai_proto::node::v1::{EnsureEnvironmentRequest, EnvironmentInfo, EnvironmentProgress};
@@ -176,8 +177,6 @@ const UV_LINE_STEPS: &[(&str, &str)] = &[
 ];
 /// A uv line longer than this is cut; the rest of it is read and dropped.
 pub const UV_LINE_MAX_BYTES: usize = 4096;
-/// The most characters of untrusted text a progress message or a diagnostic carries.
-pub const MESSAGE_MAX_CHARACTERS: usize = 200;
 /// How many of uv's last lines the node keeps to say why a sync failed.
 const UV_TAIL_LINES: usize = 20;
 /// What uv prints for the failures that have codes of their own (platform flow 1.3), lowercased.
@@ -190,20 +189,6 @@ const PLATFORM_TEXTS: &[&str] = &[
 ];
 const UNKNOWN_PACKAGE: &str = "unknown";
 const BACKTICK: char = '`';
-const ESCAPE: char = '\u{1b}';
-/// Invisible format characters (Unicode category Cf) that change how the text around them is shown: zero-width
-/// characters, the Arabic letter mark, bidi embeddings, overrides and isolates, and the byte-order mark. A progress
-/// message drops them, so uv's output can't reorder or hide what a user reads.
-const HIDDEN_CHARACTER_RANGES: &[(char, char)] = &[
-    ('\u{00AD}', '\u{00AD}'),
-    ('\u{061C}', '\u{061C}'),
-    ('\u{180E}', '\u{180E}'),
-    ('\u{200B}', '\u{200F}'),
-    ('\u{202A}', '\u{202E}'),
-    ('\u{2060}', '\u{2064}'),
-    ('\u{2066}', '\u{206F}'),
-    ('\u{FEFF}', '\u{FEFF}'),
-];
 /// The progress message of an ensure that waits for another ensure of the same folder.
 const WAITING_MESSAGE: &str = "waiting for another ensure of this environment";
 
@@ -1215,47 +1200,6 @@ pub fn uv_line_step(line: &str) -> Option<&'static str> {
         .map(|(_, step)| *step)
 }
 
-/// Untrusted bytes as one line of printable text: invalid UTF-8 replaced, terminal escape sequences and hidden format
-/// characters (bidi controls, zero-width characters) dropped, other control characters made spaces, runs of spaces
-/// folded, cut to `MESSAGE_MAX_CHARACTERS`.
-pub fn printable_line(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut cleaned = String::new();
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == ESCAPE {
-            skip_escape_sequence(&mut characters);
-            continue;
-        }
-        if is_hidden_character(character) {
-            continue;
-        }
-        let shown = if character.is_control() { ' ' } else { character };
-        cleaned.push(shown);
-    }
-    bounded_text(&cleaned.split_whitespace().collect::<Vec<&str>>().join(" "))
-}
-
-/// Drops the rest of an ANSI escape: `ESC [` parameters and one final letter, or the one character after `ESC`.
-fn skip_escape_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    if characters.peek() != Some(&'[') {
-        characters.next();
-        return;
-    }
-    characters.next();
-    for character in characters.by_ref() {
-        if character.is_ascii_alphabetic() {
-            return;
-        }
-    }
-}
-
-fn is_hidden_character(character: char) -> bool {
-    HIDDEN_CHARACTER_RANGES
-        .iter()
-        .any(|(first, last)| (*first..=*last).contains(&character))
-}
-
 fn bounded_text(text: &str) -> String {
     text.chars().take(MESSAGE_MAX_CHARACTERS).collect()
 }
@@ -1907,27 +1851,10 @@ mod tests {
         assert_eq!(uv_line_step(""), None);
     }
 
+    // Bidi overrides and zero-width characters (category Cf) would reorder or hide what a user reads: refused in a
+    // check line's values (a progress line drops them, rastai-diag's printable.rs).
     #[test]
-    fn untrusted_text_becomes_one_bounded_printable_line() {
-        assert_eq!(printable_line(b"\x1b[31mred\x1b[0m text\r\n"), "red text");
-        assert_eq!(printable_line(b"a\x07b\tc\x00d"), "a b c d");
-        assert_eq!(printable_line(&[0xff, b'o', b'k']), "\u{fffd}ok");
-        assert_eq!(
-            printable_line("x".repeat(5000).as_bytes()).chars().count(),
-            MESSAGE_MAX_CHARACTERS
-        );
-    }
-
-    // Bidi overrides and zero-width characters (category Cf) would reorder or hide what a user reads: dropped from a
-    // progress line, and refused in a check line's values.
-    #[test]
-    fn hidden_format_characters_never_reach_a_message() {
-        assert_eq!(
-            printable_line("Installed \u{202E}cpt.exe\u{202C}".as_bytes()),
-            "Installed cpt.exe"
-        );
-        assert_eq!(printable_line("to\u{200B}rch \u{FEFF}2.14".as_bytes()), "torch 2.14");
-        assert_eq!(printable_line("\u{2066}a\u{2069}\u{061C}b".as_bytes()), "ab");
+    fn hidden_format_characters_are_refused_in_a_check_line() {
         let line = r#"{"format_version": 1, "python_version": "3.12.3", "torch_version": "2.14.1\u202e", "backend": "cpu", "backend_version": "", "visible_devices": []}"#;
         assert!(parse_check_line(line.as_bytes()).is_err());
     }

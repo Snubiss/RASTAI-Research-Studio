@@ -1407,6 +1407,11 @@ mod tests {
         assert_eq!(found.code, "RRS-H1001");
         assert_eq!(found.message.chars().count(), VERDICT_MESSAGE_MAX_CHARACTERS);
         assert!(found.message.starts_with("wrongmath"), "{}", found.message);
+        // Control characters go too (#368): an escape or a newline would let a worker draw or split what is shown.
+        let controlled = clean_worker_verdict(&worker_verdict("RRS-H1001", false, "a\u{1b}[2Jb\nc\rd\te"));
+        let message = controlled.diagnostic.unwrap().message;
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert_eq!(message, "a[2Jbcde");
         assert_ne!(found.fix_command_id, "something.else", "the fix is the catalog's");
         let warning = clean_worker_verdict(&worker_verdict("RRS-H1004", false, "capture"));
         assert!(warning.usable);

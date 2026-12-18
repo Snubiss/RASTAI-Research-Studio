@@ -385,6 +385,12 @@ fn check_listing_answer(body: &[u8]) -> Result<(), String> {
     let Ok(listing) = parse_listing(body, "fuzz/repository") else {
         return Ok(());
     };
+    check_accepted_listing(&listing)
+}
+
+/// The oracle's promises on a listing the reader accepted. Apart from the parse so a test can hand it a listing the
+/// reader would never build, and see the oracle still catch it.
+fn check_accepted_listing(listing: &RepoListing) -> Result<(), String> {
     if !is_full_commit(&listing.commit) {
         return Err(format!("accepted the commit {:?}", listing.commit));
     }
@@ -1363,6 +1369,22 @@ mod tests {
     fn the_listing_oracle_refuses_a_kept_bidirectional_override() {
         assert!(is_bidirectional_override('\u{202E}') && is_bidirectional_override('\u{2066}'));
         assert!(!is_bidirectional_override('a'));
+    }
+
+    /// The oracle itself, not only its helper, refuses a listing whose license kept U+202E, and accepts it clean.
+    #[test]
+    fn the_listing_oracle_refuses_a_listing_that_kept_a_right_to_left_override() {
+        let mut listing = RepoListing {
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            files: Vec::new(),
+            license: "mit".to_string(),
+            license_link: String::new(),
+            gated: false,
+        };
+        assert_eq!(check_accepted_listing(&listing), Ok(()));
+        listing.license = "mit\u{202E}tim".to_string();
+        let refused = check_accepted_listing(&listing).unwrap_err();
+        assert!(refused.contains("license"), "{refused}");
     }
 
     /// A dropped or stalled connection is still tried again.

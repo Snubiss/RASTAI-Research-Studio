@@ -285,10 +285,26 @@ pub fn download_is_held(server: &Server, job: &JobRow) -> bool {
     let Some(identity) = download_identity(&spec) else {
         return false;
     };
-    let Ok(live) = live_downloads(server, &job.node_id) else {
-        return true;
-    };
-    live.iter().any(|other| holds(job, &identity, other))
+    held_by(job, &identity, live_downloads(server, &job.node_id))
+}
+
+/// The hold given the node's live downloads, or the index error that kept them from being read: that error holds
+/// the job (see the top), and is logged so the reason a download waits shows in the daemon log.
+fn held_by(job: &JobRow, identity: &DownloadIdentity, live: Result<Vec<LiveDownload>, Vec<Diagnostic>>) -> bool {
+    match live {
+        Ok(live) => live.iter().any(|other| holds(job, identity, other)),
+        Err(problems) => {
+            let code = problems
+                .first()
+                .map(|problem| problem.code.as_str())
+                .unwrap_or_default();
+            log_warn(
+                "a queued download is held: the index couldn't be read to judge its overlap",
+                &[("job_id", &job.job_id), ("code", code)],
+            );
+            true
+        }
+    }
 }
 
 fn holds(job: &JobRow, identity: &DownloadIdentity, other: &LiveDownload) -> bool {
@@ -858,6 +874,17 @@ mod tests {
             identity: download_identity(&spec_for(&["b"])).unwrap(),
         };
         assert!(!holds(&job, &identity, &elsewhere));
+    }
+
+    // The hold fails closed: when the index can't be read, the queued download waits rather than risk two transfers
+    // into the same blob.
+    #[test]
+    fn a_queued_download_is_held_when_the_index_cant_be_read() {
+        let identity = download_identity(&spec_for(&["a"])).unwrap();
+        let job = row("job_b", "queued", "");
+        let unreadable = vec![diagnostic("RRS-S0006", &[("reason", "the index couldn't be read")])];
+        assert!(held_by(&job, &identity, Err(unreadable)));
+        assert!(!held_by(&job, &identity, Ok(Vec::new())), "nothing live holds nothing");
     }
 
     // Contracts 4.4: a lost current job is resent while the run has fewer than 4 rows, after every row is final; a

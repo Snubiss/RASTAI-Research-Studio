@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use rastai_core::commands::output::CommandOutput;
 use rastai_diag::diagnostic::{Diagnostic, diagnostic};
+use rastai_diag::printable::printable_line;
 use rastai_formats::byte_source::FileSource;
 use rastai_formats::commands::model::{GpuFit, ModelInspectArgs, ModelInspectResult};
 use rastai_formats::commands::result_json;
@@ -21,7 +22,6 @@ use rastai_formats::json::reader::read_json;
 use rastai_formats::limits::ImportLimits;
 use rastai_formats::safetensors::header_check::{HEADER_LENGTH_BYTES, read_safetensors_header_length};
 use rastai_formats::safetensors::reader::read_safetensors_header;
-use rastai_node::environments::printable_line;
 use rastai_node::hf_cache::repo_dir;
 use rastai_node::hf_cache_reads::{
     SCAN_ENTRY_BUDGET, is_commit, is_real_folder, is_repository_id, is_revision, is_snapshot_file_name,
@@ -443,7 +443,7 @@ pub fn top_level_weight_files(folder: &Path, max_files: usize, max_entries: u64)
 }
 
 /// A name read from the cache (a shard's, a tensor's) as it may appear in a message: one printable line without
-/// control, escape or bidirectional characters, at most `MESSAGE_MAX_CHARACTERS` characters (node environments.rs).
+/// control, escape or bidirectional characters, at most `MESSAGE_MAX_CHARACTERS` characters (rastai-diag printable.rs).
 pub fn shown_name(name: &str) -> String {
     printable_line(name.as_bytes())
 }
@@ -576,6 +576,24 @@ mod tests {
         for bad in ["acme/tiny", "ckpt:abc", "hf:../x", "hf:a/b@", "hf:a/b@a b", "hf:a--b"] {
             assert_eq!(parse_hf_ref(bad).unwrap_err()[0].code, "RRS-C0002", "{bad}");
         }
+    }
+
+    // The cap on top-level safetensors files: at the cap every name is kept, one past it is too many (`RRS-M2006`
+    // for the caller), whatever else sits beside them.
+    #[test]
+    fn more_top_level_safetensors_files_than_the_cap_are_too_many() {
+        let folder = std::env::temp_dir().join(format!("rsv-{}-weight-cap", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.json"), b"{}").unwrap();
+        fs::write(folder.join("a.safetensors"), b"").unwrap();
+        fs::write(folder.join("b.safetensors"), b"").unwrap();
+        let at_cap = top_level_weight_files(&folder, 2, 100);
+        assert!(!at_cap.too_many);
+        assert_eq!(at_cap.safetensors.len(), 2);
+        fs::write(folder.join("c.safetensors"), b"").unwrap();
+        assert!(top_level_weight_files(&folder, 2, 100).too_many);
+        let _ = fs::remove_dir_all(&folder);
     }
 
     // The family table is the one file; the model types of M2's two families find them, and nothing else does.

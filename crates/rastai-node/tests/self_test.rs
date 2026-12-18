@@ -708,6 +708,39 @@ mod on_linux {
         assert!(verdict_of(&profile, 1).unwrap().usable, "{profile:?}");
     }
 
+    // The node dies while GPU 0 hangs and its worker lives on; the restarted node reattaches the launch, and then the
+    // worker crashes. A reattached launch that vanishes with a GPU in progress and no final run state is a crash, as a
+    // spawned one is: GPU 0 gets RRS-H1002, and the next launch tests GPU 1 (contracts 4.4, "A node killed mid-job").
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the cpu environment: just test-node-jobs"]
+    async fn a_reattached_launch_that_crashes_blames_the_gpu_in_progress() {
+        let script = r#"{"hang_gpus": [0]}"#;
+        let folder = new_test_folder(TEST_FOLDER_PREFIX);
+        let paths = test_paths(&folder.path);
+        let mut first = start_on_own_runtime(&folder.path, script, times(LONG, LONG)).await;
+        let spec = self_test_spec();
+        first.client.start_job(spec.clone()).await.unwrap();
+        wait_for_record(&paths, &spec.run_id, &spec.job_id, 0, false).await;
+        let worker_pid = read_job_file(&job_file_path(&run_dir(&paths, &spec.run_id)))
+            .unwrap()
+            .pid;
+        first.runtime.shutdown_background();
+        wait_until_socket_released(&node_socket_path(&paths)).await;
+        let mut node = start_in(folder, TWO_GPU_FIXTURE, script, times(LONG, LONG), LONG).await;
+        // node.sock answers only after the reattach entered the job, so the crash lands on a reattached launch.
+        let status = std::process::Command::new("kill")
+            .args(["-s", "SEGV", &worker_pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let info = wait_for_end(&mut node, &spec.job_id, &spec.run_id).await;
+        assert_eq!(info.state(), JobState::Succeeded, "{:?}", info.last_error);
+        assert_eq!(launches(&node.paths, &spec.run_id), vec![vec![0, 1], vec![1]]);
+        let profile = hardware(&mut node).await;
+        assert_eq!(verdict_code(&profile, 0), "RRS-H1002", "{profile:?}");
+        assert!(verdict_of(&profile, 1).unwrap().usable, "{profile:?}");
+    }
+
     // The node dies while GPU 1 is in progress and its worker dies too: the restarted node applies GPU 0's verdict
     // from the log, blames no GPU for the death, starts no further launch, and finalizes the job `failed` with
     // RRS-J3002 (contracts 4.4, "A node killed mid-job"; walk-through (d)).
