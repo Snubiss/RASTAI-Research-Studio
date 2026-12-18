@@ -31,8 +31,10 @@ use rastai_transport::http_client::{
     EgressTag, HttpRequest, HttpStream, HttpTarget, Sha256, next_body_chunk, open_response_stream, send_request,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::error::NodeError;
+use crate::hf_account::{gated_from_answer, license_from_answer};
 use crate::hf_cache;
 use crate::live::{LiveHub, publish_live_event};
 
@@ -89,6 +91,11 @@ const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_NOT_FOUND: u16 = 404;
 const HTTP_RANGE_NOT_SATISFIABLE: u16 = 416;
+/// Why RRS-N3017 refused a listing's text.
+const NOT_PLAIN_ID_REASON: &str = "it isn't a plain id of letters and digits";
+const UNSAFE_NAME_REASON: &str = "it would leave the cache folder";
+/// The model card's key `parse_listing` reads the license from.
+const CARD_LICENSE_KEY: &str = "license";
 /// How many readers `check_hub_answer` picks from: the file list, the Content-Range, the redirect and the plain id.
 const HUB_ANSWER_READERS: u8 = 4;
 
@@ -97,8 +104,11 @@ const HUB_ANSWER_READERS: u8 = 4;
 pub struct DownloadRequest {
     /// A Hugging Face repository id, `<org>/<name>` (or `<name>` alone).
     pub model_ref: String,
-    /// A branch, tag or commit; empty for the repository's default branch.
+    /// A branch, tag or commit; empty for the repository's default branch. Its ref is written when the download ends.
     pub revision: String,
+    /// The commit the daemon's plan resolved `revision` to (M2-19): the listing is asked at it, and a listing of any
+    /// other commit is `RRS-N3016`. Empty for a spec from before M2-19, which lists at `revision`.
+    pub commit: String,
     /// The files to take, by name; empty for every file of the repository.
     pub only_files: Vec<String>,
 }
@@ -143,7 +153,8 @@ pub struct DownloadOptions {
 }
 
 /// What a finished download reports: the commit it resolved to, its files, which of them came over the network, which
-/// waited for another program's lock (RRS-N3010 is the note for those), and the bytes of the whole download.
+/// waited for another program's lock (RRS-N3010 is the note for those), the bytes of the whole download, and the
+/// listing's `license` and `gated` (M2-19).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DownloadOutcome {
     pub model_ref: String,
@@ -152,6 +163,11 @@ pub struct DownloadOutcome {
     pub fetched_files: Vec<String>,
     pub waited_files: Vec<String>,
     pub bytes_total: u64,
+    pub license: String,
+    pub gated: bool,
+    /// True when this download fetched every file from its first byte: none already complete in the cache and none
+    /// resumed from a partial `.incomplete` file (contracts 4.4 and 8.2, M2-19).
+    pub fetched_every_file: bool,
 }
 
 /// Hears how far a download has got. The job wiring turns each call into an ephemeral `download.progress`; a waiting
@@ -297,6 +313,8 @@ pub struct RepoFile {
 struct RepoListing {
     commit: String,
     files: Vec<RepoFile>,
+    license: String,
+    gated: bool,
 }
 
 #[derive(Deserialize)]
@@ -304,6 +322,12 @@ struct ListingJson {
     sha: String,
     #[serde(default)]
     siblings: Vec<SiblingJson>,
+    /// `false`, or the gating mode ("auto", "manual") of a gated repository.
+    #[serde(default)]
+    gated: Value,
+    /// The model card's data; only its `license` is read. Any shape is accepted: a card is the publisher's text.
+    #[serde(default, rename = "cardData")]
+    card_data: Value,
 }
 
 #[derive(Deserialize)]
@@ -350,7 +374,7 @@ pub fn check_hub_answer(input: &[u8]) -> Result<(), String> {
 
 /// A file list the reader accepts names only safe files and plain ids, so each can become a path part.
 fn check_listing_answer(body: &[u8]) -> Result<(), String> {
-    let Ok(listing) = parse_listing(body) else {
+    let Ok(listing) = parse_listing(body, "fuzz/repository") else {
         return Ok(());
     };
     if !is_plain_id(&listing.commit) {
@@ -360,6 +384,9 @@ fn check_listing_answer(body: &[u8]) -> Result<(), String> {
         if !hf_cache::is_safe_relative_name(&file.name) || !is_plain_id(&file.blob_name) {
             return Err(format!("accepted the file {:?}", file.name));
         }
+    }
+    if listing.license.len() > crate::hf_account::LICENSE_LIMIT_BYTES || listing.license.chars().any(char::is_control) {
+        return Err(format!("accepted the license {:?}", listing.license));
     }
     Ok(())
 }
@@ -512,6 +539,9 @@ async fn download_files(
         model_ref: request.model_ref.clone(),
         commit: listing.commit.clone(),
         bytes_total,
+        license: listing.license.clone(),
+        gated: listing.gated,
+        fetched_every_file: true,
         ..DownloadOutcome::default()
     };
     observer.progress(&request.model_ref, 0, bytes_total);
@@ -544,6 +574,9 @@ fn record_file(outcome: &mut DownloadOutcome, file: &RepoFile, status: BlobStatu
     outcome.files.push(file.name.clone());
     if status.fetched {
         outcome.fetched_files.push(file.name.clone());
+    }
+    if !status.fetched || status.resumed {
+        outcome.fetched_every_file = false;
     }
     if status.waited {
         outcome.waited_files.push(file.name.clone());
@@ -595,10 +628,12 @@ struct FileJob<'a> {
     bytes_total: u64,
 }
 
-/// Whether a file came over the network in this download, and whether it waited for another program's lock first.
+/// Whether a file came over the network in this download, whether that fetch resumed a partial file an earlier
+/// download left (so not every byte came in this one), and whether it waited for another program's lock first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BlobStatus {
     fetched: bool,
+    resumed: bool,
     waited: bool,
 }
 
@@ -609,20 +644,28 @@ async fn ensure_blob(job: &FileJob<'_>) -> Result<BlobStatus, NodeError> {
     if blob.exists() {
         return Ok(BlobStatus {
             fetched: false,
+            resumed: false,
             waited: false,
         });
     }
     let repository_folder = hf_cache::repo_folder_name(job.model_ref);
     let lock_file = hf_lock_path(&job.options.cache_root, &repository_folder, &job.file.blob_name);
     let (lock, waited) = take_file_lock(&lock_file, &job.file.name, job.options, job.observer).await?;
-    let fetched = if blob.exists() {
-        false
-    } else {
-        fetch_blob(job).await?;
-        true
+    let mut status = BlobStatus {
+        fetched: false,
+        resumed: false,
+        waited,
     };
+    if !blob.exists() {
+        // Read under the lock: a partial file left by an earlier download (or another program) makes this fetch a
+        // resume, whose first bytes didn't come in this download.
+        let incomplete = hf_cache::incomplete_path(job.repo_dir, &job.file.blob_name);
+        status.resumed = file_length(&incomplete).map_err(|error| cache_error(&incomplete, error))? > 0;
+        fetch_blob(job).await?;
+        status.fetched = true;
+    }
     drop(lock);
-    Ok(BlobStatus { fetched, waited })
+    Ok(status)
 }
 
 /// Takes the exclusive lock of one file, polling while another program holds it. Returns the open lock file, which
@@ -1047,11 +1090,15 @@ fn hub_status_refused(status: u16, what: &str) -> NodeError {
 
 /// The listing: the commit and the file list at the revision, with the default branch named as `main`.
 async fn fetch_listing(request: &DownloadRequest, access: &HubAccess) -> Result<RepoListing, NodeError> {
-    let path = listing_path(&request.model_ref, &request.revision);
+    let path = listing_path(&request.model_ref, listing_revision(request));
     let route = hub_route(access, path);
     let response = send_request(request_for_route(access, &route, None, HUB_LISTING_TIMEOUT_MS)).await?;
     match response.status {
-        HTTP_OK => parse_listing(&response.body),
+        HTTP_OK => {
+            let listing = parse_listing(&response.body, &request.model_ref)?;
+            check_planned_commit(request, &listing)?;
+            Ok(listing)
+        }
         HTTP_UNAUTHORIZED | HTTP_FORBIDDEN => Err(NodeError::ModelGated {
             repository: request.model_ref.clone(),
         }),
@@ -1063,28 +1110,65 @@ async fn fetch_listing(request: &DownloadRequest, access: &HubAccess) -> Result<
     }
 }
 
-/// Reads the Hub's listing. Every name and blob id must be plain, because each becomes part of a path.
-fn parse_listing(body: &[u8]) -> Result<RepoListing, NodeError> {
-    let listing: ListingJson = serde_json::from_slice(body)
-        .map_err(|error| connection_refused(format!("the file list didn't parse: {error}")))?;
-    if !is_plain_id(&listing.sha) {
-        return Err(NodeError::UnsafeHubPath { path: listing.sha });
+/// The revision the listing is asked at: the planned commit when the spec has one, else the revision (M2-19).
+fn listing_revision(request: &DownloadRequest) -> &str {
+    if request.commit.is_empty() {
+        &request.revision
+    } else {
+        &request.commit
     }
-    let mut files = Vec::new();
-    for sibling in listing.siblings {
-        files.push(repo_file_from(sibling)?);
+}
+
+/// A listing of another commit than the planned one is refused before any file request (RRS-N3016): a branch that
+/// moved after the plan can't change what the job fetches.
+fn check_planned_commit(request: &DownloadRequest, listing: &RepoListing) -> Result<(), NodeError> {
+    if request.commit.is_empty() || listing.commit == request.commit {
+        return Ok(());
     }
-    Ok(RepoListing {
-        commit: listing.sha,
-        files,
+    Err(NodeError::HubCommitMismatch {
+        repository: request.model_ref.clone(),
+        commit: request.commit.clone(),
+        found: listing.commit.clone(),
     })
 }
 
-fn repo_file_from(sibling: SiblingJson) -> Result<RepoFile, NodeError> {
+/// Reads the Hub's listing. Every name and blob id must be plain, because each becomes part of a path; one refused
+/// name refuses the whole listing (RRS-N3017), before any file is picked from it. The license and gated flag are the
+/// card's, cleaned.
+fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError> {
+    let listing: ListingJson = serde_json::from_slice(body)
+        .map_err(|error| connection_refused(format!("the file list didn't parse: {error}")))?;
+    if !is_plain_id(&listing.sha) {
+        return Err(refused_answer(repository, &listing.sha, NOT_PLAIN_ID_REASON));
+    }
+    let mut files = Vec::new();
+    for sibling in listing.siblings {
+        files.push(repo_file_from(sibling, repository)?);
+    }
+    let license = listing
+        .card_data
+        .get(CARD_LICENSE_KEY)
+        .map(license_from_answer)
+        .unwrap_or_default();
+    Ok(RepoListing {
+        commit: listing.sha,
+        files,
+        license,
+        gated: gated_from_answer(&listing.gated),
+    })
+}
+
+fn refused_answer(repository: &str, name: &str, reason: &str) -> NodeError {
+    NodeError::HubAnswerRefused {
+        repository: repository.to_string(),
+        name: name.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn repo_file_from(sibling: SiblingJson, repository: &str) -> Result<RepoFile, NodeError> {
     if !hf_cache::is_safe_relative_name(&sibling.rfilename) {
-        return Err(NodeError::UnsafeHubPath {
-            path: sibling.rfilename,
-        });
+        return Err(refused_answer(repository, &sibling.rfilename, UNSAFE_NAME_REASON));
     }
     let (blob_name, sha256, size) = match sibling.lfs {
         Some(lfs) => (lfs.sha256.clone(), lfs.sha256, lfs.size),
@@ -1097,7 +1181,7 @@ fn repo_file_from(sibling: SiblingJson) -> Result<RepoFile, NodeError> {
         )));
     }
     if !is_plain_id(&blob_name) {
-        return Err(NodeError::UnsafeHubPath { path: blob_name });
+        return Err(refused_answer(repository, &blob_name, NOT_PLAIN_ID_REASON));
     }
     Ok(RepoFile {
         name: sibling.rfilename,

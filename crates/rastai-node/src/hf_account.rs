@@ -39,6 +39,13 @@ pub const HF_LICENSE_PROBE_FILE: &str = "config.json";
 pub const HUB_ANSWER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// The model page a license link falls back to (orchestrator decision 1 of 2026-10-14).
 pub const HF_MODEL_PAGE_PREFIX: &str = "https://huggingface.co/";
+/// The most bytes of a license id (several joined with ", ") a Hub answer or a `download.finished` keeps (contracts
+/// 4.4 and 6.6, M2-19).
+pub const LICENSE_LIMIT_BYTES: usize = 256;
+/// The bidirectional overrides and isolates a license loses with the control characters: text shown never reorders
+/// what follows it (contracts 4.4).
+const BIDI_CONTROLS: &[(char, char)] = &[('\u{202A}', '\u{202E}'), ('\u{2066}', '\u{2069}')];
+const LICENSE_SEPARATOR: &str = ", ";
 const HUB_ACCOUNT_TIMEOUT_MS: u64 = 30_000;
 const MAIN_BRANCH: &str = "main";
 const BEARER_PREFIX: &str = "Bearer ";
@@ -361,13 +368,12 @@ fn unparsed_answer(what: &str) -> NodeError {
 
 fn license_from_body(body: &[u8], what: &str) -> Result<HubLicense, NodeError> {
     let info: ModelInfoJson = serde_json::from_slice(body).map_err(|_| unparsed_answer(what))?;
-    let gated = match &info.gated {
-        Value::Bool(gated) => *gated,
-        Value::String(_) => true,
-        _ => false,
-    };
+    let gated = gated_from_answer(&info.gated);
     let (license, license_link) = match info.card_data {
-        Some(card) => (license_text(&card.license), card.license_link.unwrap_or_default()),
+        Some(card) => (
+            license_from_answer(&card.license),
+            card.license_link.unwrap_or_default(),
+        ),
         None => (String::new(), String::new()),
     };
     Ok(HubLicense {
@@ -388,22 +394,71 @@ fn probe_file(siblings: &[SiblingJson]) -> String {
     }
 }
 
-/// A license id as text; a list of them joined with ", ".
-fn license_text(license: &Value) -> String {
-    match license {
+/// Whether a Hub answer's `gated` says the repository is gated: `true` or a gating mode ("auto", "manual"). `false`,
+/// and an answer without the field, is not.
+pub fn gated_from_answer(gated: &Value) -> bool {
+    match gated {
+        Value::Bool(gated) => *gated,
+        Value::String(_) => true,
+        _ => false,
+    }
+}
+
+/// A model card's `license` as text: an id, or a list of them joined with ", ", cleaned by `clean_license`.
+pub fn license_from_answer(license: &Value) -> String {
+    let text = match license {
         Value::String(text) => text.clone(),
         Value::Array(items) => {
             let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
-            names.join(", ")
+            names.join(LICENSE_SEPARATOR)
         }
         _ => String::new(),
+    };
+    clean_license(&text)
+}
+
+/// A license as untrusted text to show: control characters and bidirectional overrides removed, then cut to
+/// `LICENSE_LIMIT_BYTES` at a character boundary (contracts 4.4). The daemon cuts a node's `download.finished` again
+/// with it.
+pub fn clean_license(text: &str) -> String {
+    let mut cleaned = String::new();
+    for character in text.chars() {
+        if character.is_control() || is_bidi_control(character) {
+            continue;
+        }
+        if cleaned.len() + character.len_utf8() > LICENSE_LIMIT_BYTES {
+            break;
+        }
+        cleaned.push(character);
     }
+    cleaned
+}
+
+fn is_bidi_control(character: char) -> bool {
+    BIDI_CONTROLS
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&character))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    // Control characters and the bidirectional overrides go; the rest is cut to 256 bytes at a character boundary.
+    #[test]
+    fn a_license_is_cleaned_and_cut() {
+        assert_eq!(clean_license("mit\u{202E}\u{2066}\n\u{7}x"), "mitx");
+        let long = "é".repeat(200);
+        let cut = clean_license(&long);
+        assert_eq!(cut.len(), 256);
+        assert!(cut.chars().all(|character| character == 'é'));
+        let listed = serde_json::json!(["mit", "apache-2.0"]);
+        assert_eq!(license_from_answer(&listed), "mit, apache-2.0");
+        assert!(gated_from_answer(&serde_json::json!("manual")));
+        assert!(!gated_from_answer(&serde_json::json!(false)));
+        assert!(!gated_from_answer(&Value::Null));
+    }
 
     #[test]
     fn only_a_401_says_the_token_is_wrong() {

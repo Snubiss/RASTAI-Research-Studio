@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use rastai_core::proto_json::{
+    diagnostic_from_json, diagnostic_to_json, download_finished_from_json, download_finished_to_json,
     hardware_fingerprint_to_json, hardware_profile_from_json, hardware_profile_to_json, job_spec_from_json,
     job_spec_to_json, node_telemetry_to_json,
 };
@@ -26,6 +27,8 @@ const HARDWARE_PROFILE_GOLDEN: &str = "fixtures/proto-golden/common/HardwareProf
 const NODE_TELEMETRY_GOLDEN: &str = "fixtures/proto-golden/common/NodeTelemetry.json";
 const HARDWARE_FINGERPRINT_GOLDEN: &str = "fixtures/proto-golden/common/HardwareFingerprint.json";
 const DRIVER: &str = "580.82.09";
+const DIAGNOSTIC_GOLDEN: &str = "fixtures/proto-golden/common/Diagnostic.json";
+const DOWNLOAD_FINISHED_GOLDEN: &str = "fixtures/proto-golden/events/DownloadFinished.json";
 
 fn golden_json(golden: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(golden);
@@ -294,4 +297,21 @@ fn an_unknown_enum_number_is_written_as_the_number() {
         ..JobSpec::default()
     };
     assert_eq!(job_spec_to_json(&spec), json!({ "kind": 99 }));
+}
+
+// A download's final job.json keeps its last_error and download_finished as protobuf JSON (contracts 8.4, M2-19):
+// each golden reads back as a message with every field set, and writes back as the golden itself.
+#[test]
+fn the_diagnostic_and_download_finished_goldens_read_and_write_back() {
+    let diagnostic_golden = golden_json(DIAGNOSTIC_GOLDEN);
+    let diagnostic = diagnostic_from_json(&diagnostic_golden).unwrap();
+    assert_eq!(diagnostic.severity, Severity::Error as i32);
+    assert_eq!(diagnostic_to_json(&diagnostic), diagnostic_golden);
+    let finished_golden = golden_json(DOWNLOAD_FINISHED_GOLDEN);
+    let finished = download_finished_from_json(&finished_golden).unwrap();
+    assert!(finished.ok && finished.gated && finished.fetched_every_file);
+    assert_eq!(finished.size_bytes, 1_199_000_000);
+    assert_eq!(finished.diagnostic.as_ref().unwrap().code, "RRS-N3010");
+    assert_eq!(download_finished_to_json(&finished), finished_golden);
+    assert!(download_finished_from_json(&json!("not an object")).is_none());
 }

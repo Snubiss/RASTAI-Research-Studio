@@ -24,8 +24,9 @@
 //! enough to signal or to end.
 //!
 //! A node-native `download` job ran inside the node and died with it, so it is never reattached: it ends `failed`
-//! with the info `RRS-J3004`, and a new job with the same arguments resumes from its partial files (contracts 4.4 and
-//! 9.1; platform flow 2.3). Not here yet: leases restored from `granted_leases` (M3), sandboxes adopted (M5), and the
+//! with `RRS-J3007`, and a new job with the same arguments resumes from its partial files (contracts 4.4 and 9.1;
+//! platform flow 2.3). A download whose `job.json` already has its final state is entered as that final job, with
+//! its `last_error` and `download_finished`, the newest `ENDED_JOBS_KEPT` of them (M2-19). Not here yet: leases restored from `granted_leases` (M3), sandboxes adopted (M5), and the
 //! node-native `transfer` kind (M9).
 
 use std::path::{Path, PathBuf};
@@ -46,7 +47,8 @@ use crate::jobs::log_lines::{JobLogs, STDERR_LOG_FILE, STDOUT_LOG_FILE, follow_j
 use crate::jobs::self_test::reattach_self_test;
 use crate::jobs::signals::{ProcessIdentity, is_running_process};
 use crate::jobs::supervisor::{
-    adopt_reattached_job, finish_job, finish_vanished_job, job_has_ended, job_state, kill_job_group,
+    ENDED_JOBS_KEPT, adopt_ended_download, adopt_reattached_job, finish_job, finish_vanished_job, job_has_ended,
+    job_state, kill_job_group,
 };
 use crate::node::NodeState;
 
@@ -57,6 +59,8 @@ pub const HOST_RECONNECT_TIMEOUT_SECONDS: u64 = 300;
 const PROCESS_POLL_SECONDS: u64 = 1;
 /// `train` → `JOB_KIND_TRAIN`, the enum's own name.
 const JOB_KIND_NAME_PREFIX: &str = "JOB_KIND_";
+/// The `kind` a download's `job.json` holds (`job_kind_name`).
+const DOWNLOAD_KIND_NAME: &str = "download";
 
 /// One `job.json` without a final state, and the run folder it was found in.
 struct UnfinishedJob {
@@ -64,13 +68,29 @@ struct UnfinishedJob {
     job_file: JobFile,
 }
 
+/// What a restarted node finds in the run folders: the jobs that hasn't ended, and the final `job.json`s of
+/// downloads, the newest `ENDED_JOBS_KEPT` of them, oldest first.
+#[derive(Default)]
+struct FoundJobs {
+    unfinished: Vec<UnfinishedJob>,
+    ended_downloads: Vec<JobFile>,
+}
+
 /// Reads every run's `job.json` and takes back each job that hasn't ended: a live one waits `lost` for its worker,
-/// a gone one ends from its log. Returns once every such job is in the table; the waits and ends go on in the
-/// background.
+/// a gone one ends from its log. A download that had already ended is entered as that final job, so `ListJobs`
+/// reports it as what it was (contracts 4.4). Returns once every such job is in the table; the waits and ends go on
+/// in the background.
 pub async fn reattach_jobs(state: &Arc<NodeState>) {
     let runs_folder = runs_folder(state);
-    let found = tokio::task::spawn_blocking(move || find_unfinished_jobs(&runs_folder)).await;
-    let unfinished = found.unwrap_or_default();
+    let found = tokio::task::spawn_blocking(move || find_jobs(&runs_folder)).await;
+    let FoundJobs {
+        unfinished,
+        ended_downloads,
+    } = found.unwrap_or_default();
+    // The ended ones go in first, oldest first, so the table forgets the oldest of them before any later end.
+    for job_file in ended_downloads {
+        adopt_ended_download(state, &reattached_spec(&job_file), &job_file);
+    }
     for job in unfinished {
         let spec = reattached_spec(&job.job_file);
         if spec.kind() == JobKind::Download {
@@ -86,25 +106,39 @@ fn runs_folder(state: &NodeState) -> PathBuf {
     run_dir(&state.paths, "")
 }
 
-/// Every `job.json` under `runs_folder` that has no `final_state` and whose ids are ids. A missing runs folder has
-/// none.
-fn find_unfinished_jobs(runs_folder: &Path) -> Vec<UnfinishedJob> {
+/// Every `job.json` under `runs_folder` whose ids are ids: those with no `final_state`, and the final ones of
+/// downloads, the newest `ENDED_JOBS_KEPT` by `started_unix_ms`. A missing runs folder has none.
+fn find_jobs(runs_folder: &Path) -> FoundJobs {
+    let mut found = FoundJobs::default();
     let Ok(entries) = std::fs::read_dir(runs_folder) else {
-        return Vec::new();
+        return found;
     };
-    let mut unfinished = Vec::new();
     for entry in entries.flatten() {
         let run_folder = entry.path();
-        if let Some(job_file) = unfinished_job_file(&run_folder) {
-            unfinished.push(UnfinishedJob { run_folder, job_file });
+        let Some(job_file) = run_job_file(&run_folder) else {
+            continue;
+        };
+        if job_file.final_state.is_empty() {
+            found.unfinished.push(UnfinishedJob { run_folder, job_file });
+        } else if job_file.kind == DOWNLOAD_KIND_NAME {
+            found.ended_downloads.push(job_file);
         }
     }
-    unfinished
+    found.ended_downloads = newest_ended(found.ended_downloads);
+    found
 }
 
-/// The run folder's `job.json`, when it names a job that hasn't ended. A folder that isn't a run's, or holds no
-/// `job.json`, has none; a damaged one is logged.
-fn unfinished_job_file(run_folder: &Path) -> Option<JobFile> {
+/// The newest `ENDED_JOBS_KEPT` job files by `started_unix_ms`, oldest first.
+fn newest_ended(mut ended: Vec<JobFile>) -> Vec<JobFile> {
+    ended.sort_by_key(|job_file| std::cmp::Reverse(job_file.started_unix_ms));
+    ended.truncate(ENDED_JOBS_KEPT);
+    ended.reverse();
+    ended
+}
+
+/// The run folder's `job.json`, when its ids fit the folder. A folder that isn't a run's, or holds no `job.json`, has
+/// none; a damaged one is logged.
+fn run_job_file(run_folder: &Path) -> Option<JobFile> {
     let folder_name = run_folder.file_name()?.to_str()?;
     if !id_has_prefix(folder_name, IdPrefix::Run) {
         return None;
@@ -123,9 +157,6 @@ fn unfinished_job_file(run_folder: &Path) -> Option<JobFile> {
             return None;
         }
     };
-    if !job_file.final_state.is_empty() {
-        return None;
-    }
     // The ids become socket and folder names, and the job's own run folder is where its job.json must be.
     let ids_fit = id_has_prefix(&job_file.job_id, IdPrefix::Job) && job_file.run_id == folder_name;
     if !ids_fit {
@@ -318,7 +349,8 @@ mod tests {
         crate::jobs::job_file::write_job_file(&run_folder, job_file).unwrap();
     }
 
-    // Only a run folder's job.json without a final state, whose ids fit the folder, is taken back.
+    // Only a run folder's job.json without a final state, whose ids fit the folder, is taken back; a final train
+    // job.json is left alone.
     #[test]
     fn only_unfinished_job_files_of_run_folders_are_found() {
         let folder = test_folder("find");
@@ -334,11 +366,51 @@ mod tests {
         );
         write_run(&folder.path, "not-a-run", &job_file(""));
         std::fs::create_dir_all(folder.path.join("run_01JA2B3C4D5E6F7G8H9J0K1M2W")).unwrap();
-        let found = find_unfinished_jobs(&folder.path);
-        assert_eq!(found.len(), 1, "only the first run's own file");
-        assert_eq!(found[0].job_file.job_id, JOB_ID);
-        assert_eq!(found[0].run_folder, folder.path.join(RUN_ID));
-        assert!(find_unfinished_jobs(&folder.path.join("missing")).is_empty());
+        let found = find_jobs(&folder.path);
+        assert_eq!(found.unfinished.len(), 1, "only the first run's own file");
+        assert_eq!(found.unfinished[0].job_file.job_id, JOB_ID);
+        assert_eq!(found.unfinished[0].run_folder, folder.path.join(RUN_ID));
+        assert!(
+            found.ended_downloads.is_empty(),
+            "a final train job.json is not entered"
+        );
+        let missing = find_jobs(&folder.path.join("missing"));
+        assert!(missing.unfinished.is_empty() && missing.ended_downloads.is_empty());
+    }
+
+    // A final download job.json is found; the newest ENDED_JOBS_KEPT by started_unix_ms are kept, oldest first.
+    #[test]
+    fn the_newest_final_downloads_are_found_oldest_first() {
+        let folder = test_folder("ended-downloads");
+        let run_id = "run_01JA2B3C4D5E6F7G8H9J0K1M2V";
+        write_run(
+            &folder.path,
+            run_id,
+            &JobFile {
+                run_id: run_id.to_string(),
+                kind: DOWNLOAD_KIND_NAME.to_string(),
+                ..job_file("failed")
+            },
+        );
+        let found = find_jobs(&folder.path);
+        assert_eq!(found.ended_downloads.len(), 1);
+        assert_eq!(found.ended_downloads[0].run_id, run_id);
+
+        let many: Vec<JobFile> = (0..ENDED_JOBS_KEPT as i64 + 5)
+            .rev()
+            .map(|started| JobFile {
+                started_unix_ms: started,
+                ..job_file("succeeded")
+            })
+            .collect();
+        let kept = newest_ended(many);
+        assert_eq!(kept.len(), ENDED_JOBS_KEPT);
+        assert_eq!(
+            kept.first().unwrap().started_unix_ms,
+            5,
+            "the five oldest are not entered"
+        );
+        assert_eq!(kept.last().unwrap().started_unix_ms, ENDED_JOBS_KEPT as i64 + 4);
     }
 
     #[test]

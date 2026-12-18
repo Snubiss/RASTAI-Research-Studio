@@ -130,6 +130,7 @@ fn request_for(model: &str, revision: &str, only_files: &[&str]) -> DownloadRequ
     DownloadRequest {
         model_ref: model.to_string(),
         revision: revision.to_string(),
+        commit: String::new(),
         only_files: only_files.iter().map(|name| name.to_string()).collect(),
     }
 }
@@ -212,6 +213,10 @@ async fn a_second_download_links_what_is_already_there_and_fetches_nothing() {
         second.fetched_files.is_empty(),
         "the blobs are there, so nothing is fetched"
     );
+    assert!(
+        !second.fetched_every_file,
+        "a file already complete in the cache didn't come in this download"
+    );
     assert_eq!(
         hub.file_requests(WEIGHTS_NAME).len(),
         1,
@@ -238,6 +243,10 @@ async fn an_interrupted_download_resumes_from_its_length_and_the_hash_is_checked
         "the retry asks for the rest only"
     );
     assert!(outcome.fetched_files.contains(&WEIGHTS_NAME.to_string()));
+    assert!(
+        outcome.fetched_every_file,
+        "a connection this download resumed itself still brought every byte in this download"
+    );
     let blob = hf_cache::blob_path(&hf_cache::repo_dir(&cache, MODEL), &weights_blob());
     assert_eq!(
         fs::read(blob).unwrap(),
@@ -257,7 +266,7 @@ async fn a_partial_file_from_a_killed_job_resumes_at_its_length() {
     let first_half = weights_content()[..8_000].to_vec();
     fs::write(&incomplete, &first_half).unwrap();
 
-    download_all(&hub, &cache).await;
+    let outcome = download_all(&hub, &cache).await;
 
     let requests = hub.file_requests(WEIGHTS_NAME);
     assert_eq!(requests.len(), 1);
@@ -265,6 +274,11 @@ async fn a_partial_file_from_a_killed_job_resumes_at_its_length() {
         requests[0].range.as_deref(),
         Some("bytes=8000-"),
         "the bytes already on disk are not asked again"
+    );
+    assert!(outcome.fetched_files.contains(&WEIGHTS_NAME.to_string()));
+    assert!(
+        !outcome.fetched_every_file,
+        "a file resumed from an earlier job's partial file wasn't fetched from its first byte"
     );
     let blob = hf_cache::blob_path(&repo_dir, &weights_blob());
     assert_eq!(fs::read(blob).unwrap(), weights_content());
@@ -567,7 +581,7 @@ async fn a_token_from_the_source_authorises_a_gated_download() {
     let hub = FakeHub::start(vec![tiny_repo(gated)]).await;
     let options = options_for(&hub, &cache);
 
-    download_model(
+    let outcome = download_model(
         &request_for(MODEL, "", &[WEIGHTS_NAME]),
         &options,
         &SilentObserver,
@@ -578,6 +592,7 @@ async fn a_token_from_the_source_authorises_a_gated_download() {
 
     let listing = hub.requests()[0].clone();
     assert_eq!(listing.authorization.as_deref(), Some("Bearer hf_granted"));
+    assert!(outcome.gated, "the listing's gating mode makes the download gated");
 }
 
 #[tokio::test]
@@ -680,8 +695,9 @@ async fn a_name_that_would_leave_the_cache_is_refused_before_any_request() {
     );
 }
 
+// RRS-N3017: one refused name refuses the whole listing, even when only other files were asked for.
 #[tokio::test]
-async fn a_listed_file_name_that_would_leave_the_cache_is_refused() {
+async fn a_listed_file_name_that_would_leave_the_cache_refuses_the_whole_listing() {
     let folder = new_test_folder("hf-listed-escape");
     let cache = cache_in(&folder);
     let mut repo = tiny_repo(None);
@@ -699,8 +715,101 @@ async fn a_listed_file_name_that_would_leave_the_cache_is_refused() {
         .await,
     );
 
-    assert_eq!(error.code(), "RRS-N3001");
+    assert_eq!(error.code(), "RRS-N3017");
     assert!(!folder.path.join("escaped.txt").exists());
+
+    let only_config = download_model(
+        &request_for(MODEL, "", &[CONFIG_NAME]),
+        &options_for(&hub, &cache),
+        &SilentObserver,
+        &NoHfToken,
+    )
+    .await;
+    assert_eq!(download_error(only_config).code(), "RRS-N3017");
+    assert!(hub.file_requests(CONFIG_NAME).is_empty(), "nothing was fetched");
+}
+
+/// A request for the planned commit of a revision.
+fn planned_request(revision: &str, commit: &str) -> DownloadRequest {
+    DownloadRequest {
+        commit: commit.to_string(),
+        ..request_for(MODEL, revision, &[])
+    }
+}
+
+// M2-19: with the plan's commit the listing asks for that commit, and the revision's ref (refs/main for none) is
+// still written, holding the commit.
+#[tokio::test]
+async fn a_planned_commit_is_listed_and_the_revisions_ref_is_still_written() {
+    let folder = new_test_folder("hf-planned");
+    let cache = cache_in(&folder);
+    let hub = FakeHub::start(vec![tiny_repo(None)]).await;
+    hub.set_license(MODEL, "mit\u{202E}", None);
+
+    let outcome = download_model(
+        &planned_request("", COMMIT),
+        &options_for(&hub, &cache),
+        &SilentObserver,
+        &NoHfToken,
+    )
+    .await
+    .unwrap();
+
+    let listing = hub.requests()[0].clone();
+    assert_eq!(
+        listing.path,
+        format!("/api/models/{MODEL}/revision/{COMMIT}?blobs=true")
+    );
+    let repo_dir = hf_cache::repo_dir(&cache, MODEL);
+    assert_eq!(
+        fs::read_to_string(hf_cache::ref_path(&repo_dir, "main")).unwrap(),
+        COMMIT
+    );
+    assert_eq!(outcome.commit, COMMIT);
+    assert_eq!(
+        outcome.license, "mit",
+        "the card's license, its bidirectional override removed"
+    );
+    assert!(!outcome.gated);
+    assert!(
+        outcome.fetched_every_file,
+        "an empty cache: every byte came in this download"
+    );
+}
+
+// RRS-N3016: a listing of another commit than the planned one is refused before any file request, and no ref moves.
+#[tokio::test]
+async fn a_listing_of_another_commit_than_planned_is_refused_before_any_file() {
+    let folder = new_test_folder("hf-moved");
+    let cache = cache_in(&folder);
+    let hub = FakeHub::start(vec![tiny_repo(None)]).await;
+    let moved = "fedcba9876543210fedcba9876543210fedcba98";
+    hub.list_every_repository_at(Some(moved));
+
+    let error = download_error(
+        download_model(
+            &planned_request("main", COMMIT),
+            &options_for(&hub, &cache),
+            &SilentObserver,
+            &NoHfToken,
+        )
+        .await,
+    );
+
+    assert_eq!(error.code(), "RRS-N3016");
+    assert_eq!(hub.requests().len(), 1, "the listing alone");
+    let repo_dir = hf_cache::repo_dir(&cache, MODEL);
+    assert!(!hf_cache::ref_path(&repo_dir, "main").exists());
+
+    // A spec from before M2-19 has no commit and takes what the revision lists.
+    let unplanned = download_model(
+        &request_for(MODEL, "main", &[CONFIG_NAME]),
+        &options_for(&hub, &cache),
+        &SilentObserver,
+        &NoHfToken,
+    )
+    .await;
+    assert!(unplanned.is_ok() || download_error(unplanned).code() != "RRS-N3016");
 }
 
 #[tokio::test]

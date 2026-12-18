@@ -28,6 +28,8 @@ const CODE_DOWNLOAD_LOCK_TIMEOUT: &str = "RRS-N3011";
 const CODE_REDIRECT_REFUSED: &str = "RRS-N3013";
 const CODE_HF_TOKEN_REJECTED: &str = "RRS-N3007";
 const CODE_HUB_UNAVAILABLE: &str = "RRS-N3014";
+const CODE_HUB_COMMIT_MISMATCH: &str = "RRS-N3016";
+const CODE_HUB_ANSWER_REFUSED: &str = "RRS-N3017";
 /// A redirect on a Hub API request (whoami, repository metadata), never retried. `RRS-N3013` stays a file download's.
 pub const CODE_HUB_API_REDIRECT: &str = "RRS-N3015";
 const CODE_FEATURE_NOT_AVAILABLE: &str = "RRS-H0003";
@@ -88,8 +90,23 @@ pub enum NodeError {
     /// A redirect a file answered with can't be followed: it has no Location, or the chain is longer than the limit
     /// (RRS-N3013). The Hub gives the same answer on a retry, so this is never retried. `reason` is the words for the log.
     RedirectRefused { file_name: String, reason: String },
-    /// The Hub listed a file name or revision that would leave the cache folder (RRS-N3001).
+    /// A repository id or revision asked for, or a redirect's address, that would leave the cache folder or that
+    /// Rastai doesn't follow (RRS-N3001).
     UnsafeHubPath { path: String },
+    /// The Hub listed `repository` at commit `found`, not the planned `commit` (RRS-N3016, M2-19); nothing was
+    /// downloaded.
+    HubCommitMismatch {
+        repository: String,
+        commit: String,
+        found: String,
+    },
+    /// A Hub listing names a commit, file name or blob id Rastai refuses; the listing is refused as a whole
+    /// (RRS-N3017, M2-19). `name` is the refused text, `reason` why.
+    HubAnswerRefused {
+        repository: String,
+        name: String,
+        reason: String,
+    },
     /// The Hub answered 401: the Hugging Face token is missing or it refused it (RRS-N3007). Never a busy or broken
     /// Hub, which is `HubUnavailable`.
     HfTokenRejected,
@@ -142,6 +159,8 @@ impl NodeError {
             NodeError::RedirectRefused { .. } => CODE_REDIRECT_REFUSED,
             NodeError::DownloadHashMismatch { .. } => CODE_DOWNLOAD_HASH_MISMATCH,
             NodeError::UnsafeHubPath { .. } => CODE_PATH_OUTSIDE_ALLOWED,
+            NodeError::HubCommitMismatch { .. } => CODE_HUB_COMMIT_MISMATCH,
+            NodeError::HubAnswerRefused { .. } => CODE_HUB_ANSWER_REFUSED,
             NodeError::HfTokenRejected => CODE_HF_TOKEN_REJECTED,
             NodeError::HubUnavailable { .. } => CODE_HUB_UNAVAILABLE,
             NodeError::HubApiRedirect { .. } => CODE_HUB_API_REDIRECT,
@@ -274,6 +293,22 @@ fn download_error_diagnostic(error: &NodeError) -> Diagnostic {
             diagnostic(CODE_REDIRECT_REFUSED, &[("file_name", file_name), ("reason", reason)])
         }
         NodeError::UnsafeHubPath { path } => diagnostic(CODE_PATH_OUTSIDE_ALLOWED, &[("path", path)]),
+        NodeError::HubCommitMismatch {
+            repository,
+            commit,
+            found,
+        } => diagnostic(
+            CODE_HUB_COMMIT_MISMATCH,
+            &[("repository", repository), ("commit", commit), ("found", found)],
+        ),
+        NodeError::HubAnswerRefused {
+            repository,
+            name,
+            reason,
+        } => diagnostic(
+            CODE_HUB_ANSWER_REFUSED,
+            &[("repository", repository), ("name", name), ("reason", reason)],
+        ),
         NodeError::HubUnavailable { request, reason } => {
             diagnostic(CODE_HUB_UNAVAILABLE, &[("request", request), ("reason", reason)])
         }

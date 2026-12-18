@@ -152,6 +152,9 @@ struct FakeState {
     forced_status: Mutex<Option<u16>>,
     /// When set, every request gets a 200 whose body is this many bytes.
     forced_body_bytes: Mutex<Option<usize>>,
+    /// When set, every listing names this commit as its `sha`, whatever revision was asked: a Hub that answers a
+    /// planned commit with another one (RRS-N3016).
+    listed_commit: Mutex<Option<String>>,
     /// This fake's own port, which a looping redirect names.
     port: u16,
     /// The port of the CDN fake that redirected files go to, when this fake redirects at all.
@@ -189,6 +192,7 @@ impl FakeHub {
             licenses: Mutex::new(Vec::new()),
             forced_status: Mutex::new(None),
             forced_body_bytes: Mutex::new(None),
+            listed_commit: Mutex::new(None),
             port: address.port(),
             cdn_port,
             requests: Mutex::new(Vec::new()),
@@ -246,6 +250,12 @@ impl FakeHub {
     #[allow(dead_code)]
     pub fn answer_every_request_with_body_of(&self, bytes: Option<usize>) {
         *self.state.forced_body_bytes.lock().unwrap() = bytes;
+    }
+
+    /// Every listing names `commit` as its `sha` from now on (None goes back to the repository's own commit).
+    #[allow(dead_code)]
+    pub fn list_every_repository_at(&self, commit: Option<&str>) {
+        *self.state.listed_commit.lock().unwrap() = commit.map(str::to_string);
     }
 
     /// Every request so far, in the order the fake received them.
@@ -391,7 +401,11 @@ fn listing_answer(listing: &str, request: &RecordedRequest, state: &FakeState) -
         return status_only(refused);
     }
     let license = find_license(state, repo_name);
-    let body = listing_json(repo, license.as_ref()).to_string().into_bytes();
+    let mut listing = listing_json(repo, license.as_ref());
+    if let Some(commit) = state.listed_commit.lock().unwrap().clone() {
+        listing["sha"] = json!(commit);
+    }
+    let body = listing.to_string().into_bytes();
     json_answer(body)
 }
 

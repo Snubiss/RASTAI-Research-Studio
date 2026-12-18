@@ -7,9 +7,11 @@
 //! `job_spec` and `hardware_profile` the worker decodes with protobuf's own `json_format` (python layout 7.3).
 //! `job_spec_from_json` (M1-45) reads the `job_spec` back when a restarted node reattaches the job, and the daemon
 //! reads it back from `run.json` when it launches a queued job (M1-47). `node_telemetry_to_json` (M1-47) is the
-//! `telemetry` field of `node.status`'s result (contracts 6.5).
-//! `hardware_profile_from_json` and `hardware_fingerprint_to_json` (M2-20) are the node's `hardware_profile.json`
-//! (contracts 4.4): the profile read back at the node's start, the self-test's fingerprint written beside it.
+//! `telemetry` field of `node.status`'s result (contracts 6.5). The `Diagnostic` and `DownloadFinished` pairs (M2-19)
+//! are a final download's `last_error` and `download_finished` in its `job.json`, which a restarted node lists
+//! (contracts 4.4, 8.4). `hardware_profile_from_json` and `hardware_fingerprint_to_json` (M2-20) are the node's
+//! `hardware_profile.json` (contracts 4.4): the profile read back at the node's start, the self-test's fingerprint
+//! written beside it.
 //! `tests/proto_json_golden.rs` checks them against the golden messages in `fixtures/proto-golden/`. The
 //! `SamplingSettings` pair joins with the first code that reads it.
 //!
@@ -25,6 +27,7 @@ use rastai_proto::common::v1::{
     Diagnostic, GpuInfo, GpuTelemetry, HardwareFingerprint, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram,
     ResourceRequest, SelfTestVerdict, Severity,
 };
+use rastai_proto::events::v1::DownloadFinished;
 use rastai_proto::node::v1::{JobKind, JobSpec};
 use serde_json::{Map, Value};
 
@@ -188,7 +191,7 @@ fn self_test_verdict_to_json(verdict: &SelfTestVerdict) -> Value {
 }
 
 /// A `Diagnostic` as protobuf JSON (contracts 4.1): the code, severity by name, and the texts.
-fn diagnostic_to_json(diagnostic: &Diagnostic) -> Value {
+pub fn diagnostic_to_json(diagnostic: &Diagnostic) -> Value {
     let Diagnostic {
         code,
         severity,
@@ -207,6 +210,65 @@ fn diagnostic_to_json(diagnostic: &Diagnostic) -> Value {
     put_text(&mut object, "fix_command_id", fix_command_id);
     put_text(&mut object, "fix_arguments_json", fix_arguments_json);
     Value::Object(object)
+}
+
+/// The `Diagnostic` a `diagnostic_to_json` object holds; None when the value isn't an object.
+pub fn diagnostic_from_json(value: &Value) -> Option<Diagnostic> {
+    let object = value.as_object()?;
+    Some(Diagnostic {
+        code: read_text(object, "code"),
+        severity: read_enum(object, "severity", severity_number),
+        message: read_text(object, "message"),
+        path: read_text(object, "path"),
+        fix_text: read_text(object, "fix_text"),
+        fix_command_id: read_text(object, "fix_command_id"),
+        fix_arguments_json: read_text(object, "fix_arguments_json"),
+    })
+}
+
+/// A `download.finished` payload as protobuf JSON: what a node keeps in a download's final `job.json`, so a restarted
+/// node can list the job with it (contracts 4.4, 8.4; M2-19).
+pub fn download_finished_to_json(finished: &DownloadFinished) -> Value {
+    let DownloadFinished {
+        model_ref,
+        revision,
+        ok,
+        model_hash,
+        size_bytes,
+        diagnostic,
+        license,
+        gated,
+        fetched_every_file,
+    } = finished;
+    let mut object = Map::new();
+    put_text(&mut object, "model_ref", model_ref);
+    put_text(&mut object, "revision", revision);
+    put_bool(&mut object, "ok", *ok);
+    put_text(&mut object, "model_hash", model_hash);
+    put_u64(&mut object, "size_bytes", *size_bytes);
+    if let Some(diagnostic) = diagnostic {
+        object.insert("diagnostic".to_string(), diagnostic_to_json(diagnostic));
+    }
+    put_text(&mut object, "license", license);
+    put_bool(&mut object, "gated", *gated);
+    put_bool(&mut object, "fetched_every_file", *fetched_every_file);
+    Value::Object(object)
+}
+
+/// The payload a `download_finished_to_json` object holds; None when the value isn't an object.
+pub fn download_finished_from_json(value: &Value) -> Option<DownloadFinished> {
+    let object = value.as_object()?;
+    Some(DownloadFinished {
+        model_ref: read_text(object, "model_ref"),
+        revision: read_text(object, "revision"),
+        ok: read_bool(object, "ok"),
+        model_hash: read_text(object, "model_hash"),
+        size_bytes: read_u64(object, "size_bytes"),
+        diagnostic: object.get("diagnostic").and_then(diagnostic_from_json),
+        license: read_text(object, "license"),
+        gated: read_bool(object, "gated"),
+        fetched_every_file: read_bool(object, "fetched_every_file"),
+    })
 }
 
 /// The name a `Severity` number has in the .proto, such as `SEVERITY_ERROR`; None for a number it doesn't have.
@@ -333,28 +395,11 @@ fn gpu_info_from_json(object: &JsonObject) -> GpuInfo {
 }
 
 fn self_test_verdict_from_json(object: &JsonObject) -> SelfTestVerdict {
-    let diagnostic = object.get("diagnostic").and_then(Value::as_object);
     SelfTestVerdict {
         gpu_index: read_u32(object, "gpu_index"),
         usable: object.get("usable").and_then(Value::as_bool).unwrap_or_default(),
-        diagnostic: diagnostic.map(diagnostic_from_json),
+        diagnostic: object.get("diagnostic").and_then(diagnostic_from_json),
     }
-}
-
-fn diagnostic_from_json(object: &JsonObject) -> Diagnostic {
-    Diagnostic {
-        code: read_text(object, "code"),
-        severity: read_enum(object, "severity", severity_number),
-        message: read_text(object, "message"),
-        path: read_text(object, "path"),
-        fix_text: read_text(object, "fix_text"),
-        fix_command_id: read_text(object, "fix_command_id"),
-        fix_arguments_json: read_text(object, "fix_arguments_json"),
-    }
-}
-
-fn severity_number(name: &str) -> Option<i32> {
-    Severity::from_str_name(name).map(|severity| severity as i32)
 }
 
 fn resource_request_from_json(object: &JsonObject) -> ResourceRequest {
@@ -385,6 +430,14 @@ fn job_kind_name(value: i32) -> Option<&'static str> {
 
 fn lease_class_name(value: i32) -> Option<&'static str> {
     LeaseClass::try_from(value).ok().map(|class| class.as_str_name())
+}
+
+fn severity_number(name: &str) -> Option<i32> {
+    Severity::from_str_name(name).map(|value| value as i32)
+}
+
+fn read_bool(object: &JsonObject, key: &str) -> bool {
+    object.get(key).and_then(Value::as_bool).unwrap_or_default()
 }
 
 fn job_kind_number(name: &str) -> Option<i32> {
