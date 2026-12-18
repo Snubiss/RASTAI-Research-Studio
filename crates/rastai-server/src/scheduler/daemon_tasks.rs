@@ -27,6 +27,7 @@
 //!   environment_holds.rs).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rastai_core::ids::{IdPrefix, new_id};
@@ -84,6 +85,9 @@ pub struct DaemonTasks {
     starts: mpsc::UnboundedSender<DaemonTaskStart>,
     /// Taken once by `run_daemon_tasks`.
     waiting_starts: Mutex<Option<mpsc::UnboundedReceiver<DaemonTaskStart>>>,
+    /// How many installs were handed to the loop since the daemon started: a ready plan's never is (6.6), which a
+    /// test reads without racing the node (`installs_handed_to_loop`).
+    handed_to_loop: AtomicU64,
     /// A tokio lock: `reserve_install` holds it across the new job's row write, so an id it answers always has a row.
     installs: tokio::sync::Mutex<HashMap<String, LiveInstall>>,
 }
@@ -93,6 +97,7 @@ pub fn new_daemon_tasks() -> DaemonTasks {
     DaemonTasks {
         starts,
         waiting_starts: Mutex::new(Some(waiting_starts)),
+        handed_to_loop: AtomicU64::new(0),
         installs: tokio::sync::Mutex::new(HashMap::new()),
     }
 }
@@ -124,14 +129,21 @@ pub async fn start_environment_install(
         request,
         cancelled,
     };
-    if server.scheduler.daemon_tasks.starts.send(start).is_err() {
+    let daemon_tasks = &server.scheduler.daemon_tasks;
+    if daemon_tasks.starts.send(start).is_err() {
         // The loop is gone only while the daemon stops; the row is swept at the next start (RRS-J3005).
         log_warn(
             "a daemon task couldn't start: the daemon is stopping",
             &[("job_id", &job_id)],
         );
     }
+    daemon_tasks.handed_to_loop.fetch_add(1, Ordering::Relaxed);
     Ok(job_id)
+}
+
+/// How many installs this daemon has handed to its loop, each one that may call `EnsureEnvironment`.
+pub fn installs_handed_to_loop(server: &Server) -> u64 {
+    server.scheduler.daemon_tasks.handed_to_loop.load(Ordering::Relaxed)
 }
 
 /// What `reserve_install` found: a live install of the same environment, or the id of a new one, now live with its
