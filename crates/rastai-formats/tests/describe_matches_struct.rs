@@ -931,6 +931,7 @@ fn every_decoder_op_attributes_type_matches_its_description() {
     let norm = RmsNormAttributes {
         size: 2048,
         scale_offset: true,
+        scale_after_cast: true,
         epsilon: 1e-6,
     };
     assert_description_matches(&norm, "RmsNormAttributes");

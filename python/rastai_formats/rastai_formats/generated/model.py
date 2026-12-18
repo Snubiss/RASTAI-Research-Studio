@@ -447,6 +447,8 @@ class RmsNormAttributes:
     size: int
     # Whether the learned scale is added to one (Gemma 3); false by default.
     scale_offset: bool | None = None
+    # Whether the normalized values are cast back to the input's dtype before the scale multiplies them, in that dtype (Llama); false by default: the scale multiplies in float32 and the result is cast once (Gemma 3).
+    scale_after_cast: bool | None = None
     # Added under the square root; 1e-6 by default.
     epsilon: float | None = None
 
@@ -456,6 +458,7 @@ def rms_norm_attributes_from_json(data: dict[str, Any]) -> RmsNormAttributes:
     return RmsNormAttributes(
         size=data["size"],
         scale_offset=None if "scale_offset" not in data else data["scale_offset"],
+        scale_after_cast=None if "scale_after_cast" not in data else data["scale_after_cast"],
         epsilon=None if "epsilon" not in data else data["epsilon"],
     )
 
@@ -466,6 +469,8 @@ def rms_norm_attributes_to_json(value: RmsNormAttributes) -> dict[str, Any]:
     data["size"] = value.size
     if value.scale_offset is not None:
         data["scale_offset"] = value.scale_offset
+    if value.scale_after_cast is not None:
+        data["scale_after_cast"] = value.scale_after_cast
     if value.epsilon is not None:
         data["epsilon"] = value.epsilon
     return data
@@ -515,7 +520,7 @@ class AttentionAttributes:
     head_count: int
     # Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide head_count.
     kv_head_count: int | None = None
-    # Size of each head; even when rope is set.
+    # Size of each head, at most 4096; even when rope is set.
     head_dim: int
     # Tokens a sliding layer looks back over; required for sliding and left out otherwise.
     window: int | None = None
@@ -868,21 +873,21 @@ def classifier_head_attributes_to_json(value: ClassifierHeadAttributes) -> dict[
 class RopeSettings:
     "Rotary position embedding of an attention op's queries and keys."
 
-    # Base frequency; 10000 by default.
+    # Base frequency, 1 or more (above 1 for yarn); 10000 by default.
     base: float | None = None
     # none (the default), linear, llama3 or yarn.
     scaling: Literal["none", "linear", "llama3", "yarn"] | None = None
-    # How far the context is extended; 1 by default.
+    # How far the context is extended, 1 or more; 1 by default.
     factor: float | None = None
     # Context length the model was trained on; required for llama3 and yarn.
     original_max_position: int | None = None
-    # llama3: the low frequency band's factor; 1 by default.
+    # llama3: the low frequency band's factor, below high_freq_factor, from 0.000001 to 1000000; 1 by default.
     low_freq_factor: float | None = None
-    # llama3: the high frequency band's factor; 4 by default.
+    # llama3: the high frequency band's factor, from 0.000001 to 1000000; 4 by default.
     high_freq_factor: float | None = None
-    # yarn: the fast rotation bound; 32 by default.
+    # yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.
     beta_fast: float | None = None
-    # yarn: the slow rotation bound; 1 by default.
+    # yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.
     beta_slow: float | None = None
 
 

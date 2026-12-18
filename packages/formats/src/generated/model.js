@@ -112,6 +112,7 @@
  * @typedef {object} RmsNormAttributes
  * @property {number} size Size of its last axis.
  * @property {boolean} [scale_offset] Whether the learned scale is added to one (Gemma 3); false by default.
+ * @property {boolean} [scale_after_cast] Whether the normalized values are cast back to the input's dtype before the scale multiplies them, in that dtype (Llama); false by default: the scale multiplies in float32 and the result is cast once (Gemma 3).
  * @property {number} [epsilon] Added under the square root; 1e-6 by default.
  */
 
@@ -130,7 +131,7 @@
  * @property {number} hidden_size Size of its input's last axis and of its output.
  * @property {number} head_count Query heads.
  * @property {number} [kv_head_count] Key and value heads; head_count when left out. Fewer than head_count for gqa; it must divide head_count.
- * @property {number} head_dim Size of each head; even when rope is set.
+ * @property {number} head_dim Size of each head, at most 4096; even when rope is set.
  * @property {number} [window] Tokens a sliding layer looks back over; required for sliding and left out otherwise.
  * @property {boolean} [qk_norm] Whether queries and keys are RMS-normalized per head before rotation; false by default.
  * @property {boolean} [qk_norm_scale_offset] With qk_norm, whether the query and key norms add their learned scale to one, as Gemma 3 stores it; false by default.
@@ -218,14 +219,14 @@
 /**
  * Rotary position embedding of an attention op's queries and keys.
  * @typedef {object} RopeSettings
- * @property {number} [base] Base frequency; 10000 by default.
+ * @property {number} [base] Base frequency, 1 or more (above 1 for yarn); 10000 by default.
  * @property {"none" | "linear" | "llama3" | "yarn"} [scaling] none (the default), linear, llama3 or yarn.
- * @property {number} [factor] How far the context is extended; 1 by default.
+ * @property {number} [factor] How far the context is extended, 1 or more; 1 by default.
  * @property {number} [original_max_position] Context length the model was trained on; required for llama3 and yarn.
- * @property {number} [low_freq_factor] llama3: the low frequency band's factor; 1 by default.
- * @property {number} [high_freq_factor] llama3: the high frequency band's factor; 4 by default.
- * @property {number} [beta_fast] yarn: the fast rotation bound; 32 by default.
- * @property {number} [beta_slow] yarn: the slow rotation bound; 1 by default.
+ * @property {number} [low_freq_factor] llama3: the low frequency band's factor, below high_freq_factor, from 0.000001 to 1000000; 1 by default.
+ * @property {number} [high_freq_factor] llama3: the high frequency band's factor, from 0.000001 to 1000000; 4 by default.
+ * @property {number} [beta_fast] yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.
+ * @property {number} [beta_slow] yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.
  */
 
 export {};
