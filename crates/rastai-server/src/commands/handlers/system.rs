@@ -1,12 +1,15 @@
 //! The `system` commands built so far (contracts 6.4): `system.status`, `system.shutdown` and `system.bundle` (6.7, its
-//! work in support_bundle.rs), and with them (layout 8.1) `secret.*` and `hf.*`. The others (`system.doctor`, `system.hardware`, `system.env.*`, updates, crash
-//! reports) answer their area's "not available yet" code from dispatch.rs until their milestones.
+//! work in support_bundle.rs), and with them (layout 8.1) `secret.*` and `hf.*`. The others (`system.doctor`,
+//! `system.hardware`, `system.env.*`, updates, crash reports) answer their area's "not available yet" code from
+//! dispatch.rs until their milestones.
 //!
 //! `secret.*` goes through secrets.rs, which keeps the stores' order (contracts 8.5). `hf.login` asks the Hub whose
 //! account the token is before it stores it, and `hf.license.check` reads the token back and asks the Hub
 //! (platform flow 1.4). Both Hub calls go through rastai-node's `hf_account.rs` with an egress tag, and each report
 //! the tag sends becomes an ephemeral `egress.active` event on the bus while the call runs. No value reaches a
 //! result, a diagnostic or the log: the journal redacts the `secret` fields (commands/journal.rs).
+
+use std::path::Path;
 
 use rastai_core::commands::output::CommandOutput;
 use rastai_core::paths::read_path_environment;
@@ -37,6 +40,7 @@ use rastai_proto::events::v1::{BusEvent, EgressActive, EventPayload};
 use rastai_store::index::runs::JobFilter;
 use rastai_transport::http_client::{EgressReport, EgressTag};
 use tokio::sync::mpsc;
+use tokio::task::spawn_blocking;
 
 use crate::commands::context::{CommandContext, sync_result};
 use crate::commands::handlers::job::read_jobs;
@@ -52,7 +56,8 @@ use crate::secrets::{
 use crate::server_state::Server;
 use crate::shutdown::request_shutdown;
 use crate::support_bundle::{
-    BundleInputs, BundleLimits, build_bundle, bundle_failed_jobs, check_bundle_path, write_bundle_file,
+    BUNDLE_FAILED_JOBS, BundleInputs, BundleLimits, build_bundle, bundle_failed_jobs, check_bundle_path,
+    write_bundle_file,
 };
 
 /// The job states of a job whose process runs on (contracts 9.1), which a daemon stop leaves running.
@@ -76,6 +81,8 @@ const HF_TOKEN_EXPECTED: &str = "a token of 1 to 1024 visible ASCII characters w
 const FAILED_JOB_STATE: &str = "failed";
 const CODE_ZIP_UNWRITABLE: &str = "RRS-E1008";
 const ZIP_FAILED_REASON: &str = "the support bundle's zip couldn't be built";
+const CODE_BUNDLE_WRITE_FAILED: &str = "RRS-S3005";
+const BUNDLE_TASK_FAILED_REASON: &str = "the support bundle's work stopped before it finished";
 
 /// The daemon's versions and its nodes, the embedded one first.
 pub(crate) async fn status(
@@ -365,21 +372,33 @@ pub(crate) async fn bundle(
 ) -> Result<CommandOutput, Vec<Diagnostic>> {
     let server = context.server;
     let target = check_bundle_path(&arguments.path, &server.paths).map_err(|refusal| vec![refusal])?;
+    let path = target.to_string_lossy().into_owned();
     if context.dry_run {
-        let result = SystemBundleResult {
-            path: arguments.path,
-            size_bytes: 0,
-        };
+        let result = SystemBundleResult { path, size_bytes: 0 };
         return Ok(sync_result(result_json(&result)));
     }
     let inputs = bundle_inputs(context).await?;
-    let built = build_bundle(&inputs, &BundleLimits::default()).map_err(|error| vec![zip_failure(&error)])?;
-    write_bundle_file(&target, &built.zip_bytes).map_err(|failure| vec![failure])?;
+    // Up to `BUNDLE_MAX_BYTES` of file reads and two fsyncs: on a blocking thread, not a runtime worker.
+    let written = spawn_blocking(move || write_bundle(&inputs, &target))
+        .await
+        .map_err(|_| {
+            vec![diagnostic(
+                CODE_BUNDLE_WRITE_FAILED,
+                &[("reason", BUNDLE_TASK_FAILED_REASON)],
+            )]
+        })?;
     let result = SystemBundleResult {
-        path: target.to_string_lossy().into_owned(),
-        size_bytes: built.zip_bytes.len() as u64,
+        path,
+        size_bytes: written?,
     };
     Ok(sync_result(result_json(&result)))
+}
+
+/// The bundle built and written to `target`; its size.
+fn write_bundle(inputs: &BundleInputs, target: &Path) -> Result<u64, Vec<Diagnostic>> {
+    let built = build_bundle(inputs, &BundleLimits::default()).map_err(|error| vec![zip_failure(&error)])?;
+    write_bundle_file(target, &built.zip_bytes).map_err(|failure| vec![failure])?;
+    Ok(built.zip_bytes.len() as u64)
 }
 
 /// The answers the bundle computes: `system.status`, `settings.get` of every key, the embedded node's `GetHardware`
@@ -390,8 +409,11 @@ async fn bundle_inputs(context: &CommandContext<'_>) -> Result<BundleInputs, Vec
     let settings = settings::get(context, SettingsGetArgs::default()).await?;
     let node_id = embedded_node_id(server);
     let hardware = get_hardware_on_node(server, &node_id).await;
+    // Only the newest failed jobs of the embedded node are read, not every failed job.
     let filter = JobFilter {
         state: FAILED_JOB_STATE.to_string(),
+        node_id: node_id.clone(),
+        limit: Some(BUNDLE_FAILED_JOBS as u32),
         ..JobFilter::default()
     };
     let failed_jobs = bundle_failed_jobs(read_jobs(server, &filter)?, &node_id);

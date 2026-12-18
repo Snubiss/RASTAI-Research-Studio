@@ -56,6 +56,7 @@ pub(crate) async fn list(
         run_id: arguments.run_id,
         state: arguments.state,
         node_id: String::new(),
+        limit: None,
     };
     let rows = read_jobs(context.server, &filter)?;
     let result = JobListResult {

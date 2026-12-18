@@ -283,19 +283,20 @@ fn clean_string(text: &str, home_folder: &str) -> String {
 
 // ---- Rule 4: shapes ----
 
-/// Every secret shape of rule 4 in `text` becomes `<redacted>`.
+/// Every secret shape of rule 4 in `text` becomes `<redacted>`. Shapes that touch (a key whose last characters are
+/// hex digits, then more hex) are hidden as one: a redaction runs on through any shape its end cuts in two.
 pub fn redact_shapes(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut output: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if let Some(end) = token_end(bytes, at).or_else(|| hex_run_end(bytes, at)) {
+        if let Some(end) = token_end(bytes, at).or_else(|| hex_run_end(bytes, at, &output)) {
             output.extend_from_slice(REDACTED.as_bytes());
-            at = end;
+            at = through_touching_shapes(bytes, at, end);
         } else if let Some((kept_end, end)) = auth_word(bytes, at).or_else(|| url_secrets(bytes, at, &output)) {
             output.extend_from_slice(&bytes[at..kept_end]);
             output.extend_from_slice(REDACTED.as_bytes());
-            at = end;
+            at = through_touching_shapes(bytes, kept_end, end);
         } else {
             output.push(bytes[at]);
             at += 1;
@@ -303,6 +304,53 @@ pub fn redact_shapes(text: &str) -> String {
     }
     // Only whole ASCII runs were replaced, each by ASCII, so the bytes are still UTF-8.
     String::from_utf8(output).unwrap_or_default()
+}
+
+/// Where a redaction of `start..end` really ends: past any token or `Bearer`/`Basic` word that starts inside its last
+/// characters and runs on, and past any run of hex digits its end cuts in two that is a shape as a whole. Repeated
+/// until nothing more touches the end.
+fn through_touching_shapes(bytes: &[u8], start: usize, end: usize) -> usize {
+    let longest_prefix = TOKEN_SHAPES
+        .iter()
+        .map(|shape| shape.prefix.len())
+        .chain(AUTH_SCHEMES.iter().map(|scheme| scheme.len()))
+        .max()
+        .unwrap_or(0);
+    let mut end = end;
+    loop {
+        let mut next_end = end;
+        for inside in end.saturating_sub(longest_prefix).max(start)..end {
+            if let Some(token_end) = token_end(bytes, inside) {
+                next_end = next_end.max(token_end);
+            }
+            if let Some((_, word_end)) = auth_word(bytes, inside) {
+                next_end = next_end.max(word_end);
+            }
+        }
+        if let Some(run_end) = hex_run_across(bytes, end) {
+            next_end = next_end.max(run_end);
+        }
+        if next_end == end {
+            return end;
+        }
+        end = next_end;
+    }
+}
+
+/// When hex digits sit on both sides of `at`, the end of the whole run they belong to, if that run is a shape.
+fn hex_run_across(bytes: &[u8], at: usize) -> Option<usize> {
+    if at == 0 || at >= bytes.len() || !bytes[at - 1].is_ascii_hexdigit() || !bytes[at].is_ascii_hexdigit() {
+        return None;
+    }
+    let mut run_start = at;
+    while run_start > 0 && bytes[run_start - 1].is_ascii_hexdigit() {
+        run_start -= 1;
+    }
+    if bytes[..run_start].ends_with(BLAKE3_PREFIX.as_bytes()) {
+        return None;
+    }
+    let run_end = run_end(bytes, at, |byte| byte.is_ascii_hexdigit());
+    (run_end - run_start >= MIN_HEX_RUN).then_some(run_end)
 }
 
 /// Where a prefixed token starting at `at` ends, when one does.
@@ -320,13 +368,14 @@ fn token_end(bytes: &[u8], at: usize) -> Option<usize> {
     None
 }
 
-/// Where a run of at least `MIN_HEX_RUN` hex digits starting at `at` ends. Only a run's first digit starts one, and a
-/// run right after `blake3:` is a content hash, which stays.
-fn hex_run_end(bytes: &[u8], at: usize) -> Option<usize> {
-    if at > 0 && bytes[at - 1].is_ascii_hexdigit() {
+/// Where a run of at least `MIN_HEX_RUN` hex digits starting at `at` ends. What was already written decides whether
+/// a run starts here: not right after a hex digit that was kept, and not right after `blake3:` (a content hash, which
+/// stays). A digit a redaction took doesn't count, so hex right after a hidden key still starts a run.
+fn hex_run_end(bytes: &[u8], at: usize, written: &[u8]) -> Option<usize> {
+    if written.last().is_some_and(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    if bytes[..at].ends_with(BLAKE3_PREFIX.as_bytes()) {
+    if written.ends_with(BLAKE3_PREFIX.as_bytes()) {
         return None;
     }
     let end = run_end(bytes, at, |byte| byte.is_ascii_hexdigit());
@@ -334,6 +383,38 @@ fn hex_run_end(bytes: &[u8], at: usize) -> Option<usize> {
         return Some(end);
     }
     None
+}
+
+/// Whether `text` still holds a rule 4 shape: a prefixed token, a run of `MIN_HEX_RUN` hex digits not right after
+/// `blake3:`, a `Bearer`/`Basic` word, a URL's user or query string. Written apart from `redact_shapes`, so the fuzz
+/// target and the tests can check its output with it.
+pub fn holds_a_secret_shape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).any(|at| {
+        token_end(bytes, at).is_some()
+            || starts_a_secret_hex_run(bytes, at)
+            || auth_word(bytes, at).is_some()
+            || starts_a_url_secret(bytes, at)
+    })
+}
+
+fn starts_a_secret_hex_run(bytes: &[u8], at: usize) -> bool {
+    let starts_a_run = at == 0 || !bytes[at - 1].is_ascii_hexdigit();
+    starts_a_run
+        && !bytes[..at].ends_with(BLAKE3_PREFIX.as_bytes())
+        && run_end(bytes, at, |byte| byte.is_ascii_hexdigit()) - at >= MIN_HEX_RUN
+}
+
+fn starts_a_url_secret(bytes: &[u8], at: usize) -> bool {
+    if bytes[at..].starts_with(URL_SCHEME_SEPARATOR.as_bytes()) {
+        let authority_start = at + URL_SCHEME_SEPARATOR.len();
+        let authority_end = run_end(bytes, authority_start, is_authority_character);
+        return bytes[authority_start..authority_end].contains(&b'@');
+    }
+    let query_follows = bytes
+        .get(at + 1)
+        .is_some_and(|byte| is_url_character(*byte) && *byte != b'#');
+    bytes[at] == b'?' && query_follows && inside_url(&bytes[..at])
 }
 
 /// `Bearer <word>` or `Basic <word>`: keeps the scheme, hides the word (everything up to the next space or quote).
@@ -443,12 +524,19 @@ pub fn replace_home_folder(text: &str, home_folder: &str) -> String {
     output
 }
 
-/// `/home/al` is the home folder in `/home/al/x` and `/home/al"`, never in `/home/alice`.
+/// `/home/al` is the home folder in `/home/al/x`, `/home/al"` and at a sentence's end (`/home/al.`), never in
+/// `/home/alice` or `/home/al.bak`.
 fn ends_a_path_part(after: &str) -> bool {
-    match after.bytes().next() {
+    let mut next = after.bytes();
+    match next.next() {
         None => true,
-        Some(byte) => !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+        Some(b'.') => !next.next().is_some_and(is_name_character),
+        Some(byte) => !is_name_character(byte),
     }
+}
+
+fn is_name_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
 }
 
 // ---- Rule 6: tracebacks ----
@@ -680,6 +768,19 @@ mod tests {
         assert_eq!(replace_home_folder("\"/home/alice\"", "/home/alice/"), "\"~\"");
         assert_eq!(replace_home_folder("/home/alicex/y", HOME), "/home/alicex/y");
         assert_eq!(replace_home_folder("/x", "/"), "/x");
+        // A sentence's full stop ends the path; a name's dot doesn't.
+        assert_eq!(
+            replace_home_folder("could not write /home/alice.", HOME),
+            "could not write ~."
+        );
+        assert_eq!(
+            replace_home_folder("/home/alice. Then /home/alice.\n", HOME),
+            "~. Then ~.\n"
+        );
+        assert_eq!(
+            replace_home_folder("/home/alice.bak and /home/alice..x", HOME),
+            "/home/alice.bak and /home/alice..x"
+        );
     }
 
     #[test]
@@ -695,6 +796,142 @@ mod tests {
         assert_eq!(back["path"], "~/data");
         assert_eq!(back["~/key"], REDACTED);
         assert!(!text.contains("alice"));
+    }
+
+    #[test]
+    fn rule_2_is_never_run_on_a_json_entry() {
+        let value = serde_json::json!({
+            "content": "a setting's value",
+            "nested": [{"text": "kept", "prompt": "kept too"}],
+        });
+        let back: Value = serde_json::from_str(&clean_json_entry(value.clone(), HOME)).unwrap();
+        assert_eq!(back, value);
+    }
+
+    /// Review round 1, B1: a key whose last characters are hex digits, then more hex. The run must be hidden whole,
+    /// whichever shape comes first.
+    #[test]
+    fn rule_4_hides_shapes_that_touch_as_one() {
+        let hex = "0123456789abcdef".repeat(4);
+        let cases = [
+            // The reviewer's case: an AWS key ending in a hex capital, then 64 lowercase hex.
+            format!("AKIAPROBE0123456789F{hex}"),
+            format!("ASIAPROBE0123456789F{hex}"),
+            // The key takes hex capitals that belong to a run going on in lowercase.
+            format!("AKIA0000000000000000ABCDEF{}", &hex[..60]),
+            // A run whose last digit is the start of a key.
+            format!("{}AKIAABCDEFGHIJKLMNOP", &hex[..63]),
+            format!("{}ASIAABCDEFGHIJKLMNOP", &hex[..63]),
+            // A run whose end takes the start of a `Bearer` word.
+            format!("{hex}Bearer abc"),
+            // A key, a token and a run back to back.
+            format!("hf_{}{hex}AKIA{}", "Z".repeat(30), "Q".repeat(16)),
+            format!("sk-{}AKIA{}{hex}", "a".repeat(20), "B".repeat(16)),
+            format!("ghp_{}_{hex}", "a".repeat(20)),
+            // A token that takes `blake3` leaves its hex without the exemption.
+            format!("hf_{}blake3:{hex}", "a".repeat(30)),
+        ];
+        for case in &cases {
+            let out = redact_shapes(case);
+            assert!(!out.contains("0123456789"), "{case} -> {out}");
+            assert!(
+                !out.contains("QQQQ") && !out.contains("BBBB") && !out.contains("ZZZZ"),
+                "{case} -> {out}"
+            );
+            assert!(!out.contains("abc") || !case.contains("Bearer"), "{case} -> {out}");
+            assert!(!holds_a_secret_shape(&out), "{case} -> {out}");
+            assert_eq!(redact_shapes(&out), out, "{case}");
+        }
+        assert_eq!(redact_shapes(&cases[0]), REDACTED);
+        // In a log line too.
+        let line = format!("{{\"msg\":\"key {}\"}}\n", cases[0]);
+        assert_eq!(clean_log(line.as_bytes(), HOME).text, "{\"msg\":\"key <redacted>\"}\n");
+        // A content hash still stays, also right after a key or a kept hex digit's neighbour.
+        assert_eq!(redact_shapes(&format!("blake3:{hex}")), format!("blake3:{hex}"));
+        assert_eq!(redact_shapes(&format!("x blake3:{hex} y")), format!("x blake3:{hex} y"));
+    }
+
+    /// Rule 4 against itself, over strings made of shape pieces: its output holds no shape and is a fixed point.
+    #[test]
+    fn rule_4_output_holds_no_shape_and_is_its_own_fixed_point() {
+        let pieces = [
+            "AKIA",
+            "ASIA",
+            "hf_",
+            "sk-",
+            "ghp_",
+            "github_pat_",
+            "Bearer ",
+            "Basic ",
+            "blake3:",
+            "://",
+            "@",
+            "?",
+            "#",
+            "/",
+            ":",
+            " ",
+            "\"",
+            "<",
+            ">",
+            "0123456789abcdef",
+            "ABCDEF",
+            "F",
+            "a",
+            "Z",
+            "Q9",
+            "_",
+            "-",
+            "user:pw",
+            "https://",
+            "\n",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..(state % 24) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let piece = pieces[(state % pieces.len() as u64) as usize];
+                let times = 1 + (state >> 40) % 9;
+                for _ in 0..times {
+                    text.push_str(piece);
+                }
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let out = redact_shapes(&text);
+            assert!(!holds_a_secret_shape(&out), "{text:?} -> {out:?}");
+            assert_eq!(redact_shapes(&out), out, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_shape_check_finds_each_shape_and_not_its_near_miss() {
+        let hex = "ab".repeat(32);
+        for shape in [
+            format!("x hf_{} y", "a".repeat(30)),
+            format!("AKIA{}", "A".repeat(16)),
+            format!("x{hex}"),
+            "Bearer abc".to_string(),
+            "https://u:p@h".to_string(),
+            "https://h/p?q=1".to_string(),
+        ] {
+            assert!(holds_a_secret_shape(&shape), "{shape}");
+        }
+        for near_miss in [
+            format!("hf_{}", "a".repeat(29)),
+            format!("blake3:{hex}"),
+            hex[..63].to_string(),
+            "Bearer <redacted>".to_string(),
+            "https://<redacted>@h/p?<redacted>".to_string(),
+            "https://h/p?#f".to_string(),
+            "a?b".to_string(),
+        ] {
+            assert!(!holds_a_secret_shape(&near_miss), "{near_miss}");
+        }
     }
 
     #[test]
@@ -781,13 +1018,31 @@ mod tests {
         }
         for line in log.text.lines() {
             let value: Value = serde_json::from_str(line).unwrap();
-            for field in DROPPED_LOG_FIELDS {
-                assert!(value.get(*field).is_none(), "{line}");
-            }
+            check_log_value(&value, line);
+        }
+        for text in stderr.text.lines().chain([shapes.as_str()]) {
+            assert!(!holds_a_secret_shape(text), "{text:?}");
+            assert_eq!(redact_shapes(text), text);
         }
         for text in [&log.text, &stderr.text, &shapes] {
             assert!(!text.chars().any(is_removed_character), "{text:?}");
             assert!(text.len() <= input.len() * 12 + REDACTED.len() * 4 + 64, "{text:?}");
+        }
+    }
+
+    /// Every depth of a cleaned log line: no dropped field, no string or name that holds a shape.
+    fn check_log_value(value: &Value, line: &str) {
+        match value {
+            Value::Object(object) => {
+                for (name, child) in object {
+                    assert!(!DROPPED_LOG_FIELDS.contains(&name.as_str()), "{line}");
+                    assert!(!holds_a_secret_shape(name), "{line}");
+                    check_log_value(child, line);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| check_log_value(item, line)),
+            Value::String(text) => assert!(!holds_a_secret_shape(text), "{line}"),
+            _ => {}
         }
     }
 }

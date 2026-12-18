@@ -354,6 +354,11 @@ fn jobs_are_listed_newest_first_by_run_state_and_node() {
         ..JobFilter::default()
     };
     assert_eq!(ids(queued_here), ["job_01A"]);
+    let newest_two = JobFilter {
+        limit: Some(2),
+        ..JobFilter::default()
+    };
+    assert_eq!(ids(newest_two), ["job_01C", "job_01B"]);
     assert_eq!(list_jobs(&reader, &JobFilter::default()).unwrap()[1], newer);
     drop(reader);
     runtime.block_on(close_store(store));
