@@ -768,8 +768,9 @@ def test_a_tensor_the_family_doesnt_know_is_refused_by_name(tmp_path, fixtures_f
         ({"rope_theta": 9.99e-7}, CONFIG_UNREADABLE_CODE),
         ({"rope_local_base_freq": 1e-12}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": "linear", "factor": 9.99e-7}}, CONFIG_UNREADABLE_CODE),
-        # A rope_scaling must name its kind once: none, a null or two that disagree is unreadable.
-        ({"rope_scaling": {"factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        # A rope_scaling names its kind at most once: a null or two that disagree is unreadable.
+        # A kind left out is the default kind, which Gemma 3's rope_scaling may not be (#343 review round 2).
+        ({"rope_scaling": {"factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": None, "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": "linear", "type": "dynamic", "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": None, "type": "linear", "factor": 8.0}}, CONFIG_UNREADABLE_CODE),
@@ -888,7 +889,8 @@ def test_a_rope_parameters_of_another_shape_gives_its_code(fixtures_folder, rope
 @pytest.mark.parametrize(
     ("layer_type", "changes", "code"),
     [
-        (FULL_ATTENTION, {"rope_type": None}, CONFIG_UNREADABLE_CODE),
+        # Kind left out: transformers' default, which has no factor; it would drop the full layers' scaling.
+        (FULL_ATTENTION, {"rope_type": None}, UNSUPPORTED_CODE),
         (FULL_ATTENTION, {"type": "default"}, CONFIG_UNREADABLE_CODE),
         (FULL_ATTENTION, {"factor": None}, CONFIG_UNREADABLE_CODE),
         (FULL_ATTENTION, {"factor": "8"}, CONFIG_UNREADABLE_CODE),
@@ -1074,6 +1076,44 @@ def test_an_older_rope_scaling_that_names_its_kind_by_type_alone_is_refused(fixt
     refusal = gemma3_refusal(changed_config(fixtures_folder, rope_scaling={"type": "linear", "factor": 8.0}))
     assert refusal.message == disagreement(
         "rope_scaling.type is 'linear'", "Gemma3TextConfig's default RoPE, which is 'default'"
+    )
+
+
+def test_an_empty_rope_scaling_is_absent(fixtures_folder) -> None:
+    """Ruling 2 of #362 round 2: transformers merges nothing from an empty rope_scaling."""
+    without = changed_config(fixtures_folder, rope_scaling=None)
+    with_empty = changed_config(fixtures_folder, rope_scaling={})
+    expected = model_spec_to_json(Gemma3Family().build_spec(without))
+    assert model_spec_to_json(Gemma3Family().build_spec(with_empty)) == expected
+    saved = saved_config(fixtures_folder)
+    saved_with_empty = saved_config(fixtures_folder, rope_scaling={})
+    assert model_spec_to_json(Gemma3Family().build_spec(saved_with_empty)) == model_spec_to_json(
+        Gemma3Family().build_spec(saved)
+    )
+
+
+@pytest.mark.parametrize("key", ["rope_theta", "rope_local_base_freq"])
+@pytest.mark.parametrize("layout", ["older", "saved"])
+def test_a_null_top_level_base_is_unreadable(fixtures_folder, key, layout) -> None:
+    """Ruling 3 of #362 round 2: refused in both layouts. transformers raises where the null is the base (the older
+    config) and ignores it beside an entry's own base (the saved one)."""
+    if layout == "older":
+        config = changed_config(fixtures_folder, **{key: None})
+    else:
+        config = saved_config(fixtures_folder, **{key: None})
+    refusal = gemma3_refusal(config)
+    assert refusal.message == f"The model configuration config.json can't be read: {key} is null."
+
+
+def test_an_entry_without_a_kind_is_the_default_kind(fixtures_folder) -> None:
+    """Ruling 1 of #362 round 2: an entry that names no kind is transformers' default kind."""
+    rope_parameters = saved_rope_entry(fixtures_folder, SLIDING_ATTENTION, rope_type=None)
+    spec = Gemma3Family().build_spec(saved_config(fixtures_folder, rope_parameters=rope_parameters))
+    assert node_attributes(spec, "sliding_layer", "attention")["rope"] == {"base": 10000.0}
+    empty = dict(saved_config(fixtures_folder)["rope_parameters"], sliding_attention={})
+    refusal = gemma3_refusal(saved_config(fixtures_folder, rope_parameters=empty, rope_local_base_freq=1e4))
+    assert refusal.message == (
+        "The model configuration config.json can't be read: rope_parameters.sliding_attention is empty."
     )
 
 

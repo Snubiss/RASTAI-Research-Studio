@@ -51,6 +51,9 @@ LLAMA3_SCALING = {
     "original_max_position_embeddings": 8192,
     "rope_type": "llama3",
 }
+LLAMA3_2_ROPE_WITHOUT_LENGTH = {
+    key: value for key, value in LLAMA3_SCALING.items() if key != "original_max_position_embeddings"
+}
 GEMMA3_FULL = {"factor": 8.0, "rope_theta": 1000000.0, "rope_type": "linear"}
 GEMMA3_SLIDING = {"rope_theta": 10000.0, "rope_type": "default"}
 
@@ -198,6 +201,53 @@ CASES = [
     ("P3 gemma3 + partial_rotary_factor 0.5", GEMMA3, {"partial_rotary_factor": 0.5}, UNSUPPORTED),
     ("P3 gemma3 saved + partial_rotary_factor 0.5", GEMMA3_SAVED, {"partial_rotary_factor": 0.5}, UNSUPPORTED),
     ("P3 gemma3 + partial_rotary_factor 1", GEMMA3, {"partial_rotary_factor": 1.0}, BUILDS),
+    # Review round 2, ruling 1: a kind left out is `default`, and llama3 without a trained length takes
+    # max_position_embeddings (131072 for the Llama 3.2 config), as transformers fills them.
+    ("llama2 saved, kind left out", LLAMA2_SAVED, {"rope_parameters": {"rope_theta": 20000.0}}, BUILDS),
+    (
+        "gemma3 saved, sliding kind left out",
+        GEMMA3_SAVED,
+        {"rope_parameters": {"full_attention": GEMMA3_FULL, "sliding_attention": {"rope_theta": 10000.0}}},
+        BUILDS,
+    ),
+    (
+        "gemma3 saved, full kind left out beside its factor",
+        GEMMA3_SAVED,
+        {
+            "rope_parameters": {
+                "full_attention": {"factor": 8.0, "rope_theta": 1e6},
+                "sliding_attention": GEMMA3_SLIDING,
+            }
+        },
+        UNSUPPORTED,
+    ),
+    (
+        "llama3_2 saved, no trained length",
+        LLAMA3_2_SAVED,
+        {"rope_parameters": dict(LLAMA3_2_ROPE_WITHOUT_LENGTH, rope_theta=500000.0)},
+        BUILDS,
+    ),
+    ("llama3_2, rope_scaling without trained length", LLAMA3_2, {"rope_scaling": LLAMA3_2_ROPE_WITHOUT_LENGTH}, BUILDS),
+    # Ruling 2: an empty rope_scaling is absent.
+    ("llama2 + rope_scaling {}", LLAMA2, {"rope_scaling": {}}, BUILDS),
+    ("llama3_2 saved + rope_scaling {}", LLAMA3_2_SAVED, {"rope_scaling": {}}, BUILDS),
+    ("gemma3 + rope_scaling {}", GEMMA3, {"rope_scaling": {}}, BUILDS),
+    ("gemma3 saved + rope_scaling {}", GEMMA3_SAVED, {"rope_scaling": {}}, BUILDS),
+    # Ruling 3: a top-level base of null is refused in every case. transformers raises when it needs it as a base
+    # (the first two) and ignores it beside an entry with a rope_theta of its own (the third).
+    ("llama2 + rope_theta null", LLAMA2, {"rope_theta": None}, CONFIG_UNREADABLE),
+    ("gemma3 + rope_local_base_freq null", GEMMA3, {"rope_local_base_freq": None}, CONFIG_UNREADABLE),
+    ("gemma3 saved + rope_theta null", GEMMA3_SAVED, {"rope_theta": None}, CONFIG_UNREADABLE),
+    # Ruling 4: Gemma 3's layout given to Llama beside a rope_scaling, which transformers runs in its place.
+    (
+        "llama2 saved, per-layer-type rope_parameters + rope_scaling",
+        LLAMA2_SAVED,
+        {
+            "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1e4}},
+            "rope_scaling": {"rope_type": "default"},
+        },
+        CONFIG_UNREADABLE,
+    ),
     # Found while fixing: an older Gemma 3 rope_scaling that names its kind by `type` alone is merged under the
     # default rope_type already there, so transformers runs no scaling; the family built it linear.
     (

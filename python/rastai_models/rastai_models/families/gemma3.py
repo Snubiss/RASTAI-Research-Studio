@@ -46,6 +46,7 @@ from rastai_models.families.family import (
     ResolvedRope,
     check_decoder_weight_sizes,
     check_full_rotation,
+    check_no_null_base,
     check_rope_object,
     check_written_rope_values,
     checked_head_dim,
@@ -65,6 +66,7 @@ from rastai_models.families.family import (
     read_optional_positive_number,
     read_positive_number,
     read_resolved_rope,
+    read_rope_scaling,
     read_spec_dtype,
     read_string,
     start_resolved_rope,
@@ -293,8 +295,10 @@ def read_gemma3_rope(config: dict, model_name: str) -> Gemma3Rope:
     factor other than one is refused wherever it is written: transformers copies the top-level one into both objects,
     and its linear full layers rotate only part of each head by it."""
     check_full_rotation(config.get(PARTIAL_ROTARY_FACTOR_KEY), PARTIAL_ROTARY_FACTOR_KEY, FAMILY_NAME, model_name)
+    check_no_null_base(config, ROPE_THETA_KEY)
+    check_no_null_base(config, SLIDING_ROPE_BASE_KEY)
     rope_parameters = config.get(ROPE_PARAMETERS_KEY)
-    rope_scaling = config.get(ROPE_SCALING_KEY)
+    rope_scaling = read_rope_scaling(config)
     entries = read_rope_parameters_entries(rope_parameters, model_name)
     if rope_scaling is not None:
         check_rope_object(rope_scaling, ROPE_SCALING_KEY, ROPE_SCALING_KINDS, FAMILY_NAME, model_name)

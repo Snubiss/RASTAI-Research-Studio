@@ -59,6 +59,7 @@ from rastai_models.families.family import (
     Family,
     ResolvedRope,
     check_decoder_weight_sizes,
+    check_no_null_base,
     check_rope_object,
     check_written_rope_values,
     checked_head_dim,
@@ -78,6 +79,7 @@ from rastai_models.families.family import (
     read_optional_bool,
     read_positive_number,
     read_resolved_rope,
+    read_rope_scaling,
     read_spec_dtype,
     read_string,
     resolved_kind,
@@ -97,6 +99,8 @@ DEFAULT_ROPE_THETA = 10000.0
 # How a message names the RoPE and the base transformers uses when the config gives none.
 DEFAULT_ROPE_FIELD = "LlamaConfig's default RoPE"
 DEFAULT_ROPE_THETA_FIELD = "LlamaConfig's default rope_theta"
+# The field transformers fills a llama3 object's missing trained length from (standardize_rope_params).
+MAX_POSITIONS_KEY = "max_position_embeddings"
 DEFAULT_TIE_WORD_EMBEDDINGS = False
 # The RoPE kinds the RopeSettings express exactly, in either layout. `default` is transformers' name for no scaling.
 LLAMA_ROPE_KINDS = (DEFAULT_ROPE_KIND, LINEAR_ROPE_KIND, LLAMA3_ROPE_KIND)
@@ -264,12 +268,13 @@ def read_rope(config: dict, model_name: str) -> dict:
     """The attention op's RopeSettings: every RoPE object the config writes checked on its own (check_rope_object),
     the one transformers 5.17.0 runs resolved from them (resolve_llama_rope) and read strictly, and every RoPE value
     written where the resolution overrides or drops it compared with the value it uses (RRS-M1004)."""
-    rope_scaling = config.get(ROPE_SCALING_KEY)
+    check_no_null_base(config, ROPE_THETA_KEY)
+    rope_scaling = read_rope_scaling(config)
     rope_parameters = config.get(ROPE_PARAMETERS_KEY)
     if rope_scaling is not None:
         check_rope_object(rope_scaling, ROPE_SCALING_KEY, LLAMA_ROPE_KINDS, FAMILY_NAME, model_name)
     if rope_parameters is not None:
-        check_one_rope_object(rope_parameters, model_name)
+        check_one_rope_object(rope_parameters, rope_scaling is not None, model_name)
         check_rope_object(rope_parameters, ROPE_PARAMETERS_KEY, LLAMA_ROPE_KINDS, FAMILY_NAME, model_name)
     resolved = resolve_llama_rope(config, rope_scaling, rope_parameters)
     written = written_rope_values(rope_scaling, ROPE_SCALING_KEY) + written_rope_values(
@@ -287,7 +292,8 @@ def resolve_llama_rope(config: dict, rope_scaling: dict | None, rope_parameters:
     """The RoPE object transformers 5.17.0 runs (convert_rope_params_to_dict, then standardize_rope_params, which
     runs again when the frequencies are built): rope_scaling, which replaces rope_parameters whole when the config has
     both, else rope_parameters, else no scaling; the top-level rope_theta fills a missing base, else LlamaConfig's
-    default; and for llama3 a top-level original_max_position_embeddings overrides the object's own."""
+    default; and for llama3 a top-level original_max_position_embeddings overrides the object's own, and
+    max_position_embeddings fills it when neither gives one."""
     if rope_scaling is not None:
         resolved = start_resolved_rope(rope_scaling, ROPE_SCALING_KEY)
     elif rope_parameters is not None:
@@ -302,16 +308,25 @@ def resolve_llama_rope(config: dict, rope_scaling: dict | None, rope_parameters:
     trained_length = config.get(ORIGINAL_MAX_POSITION_KEY)
     if resolved_kind(resolved) == LLAMA3_ROPE_KIND and trained_length is not None:
         override_rope_value(resolved, ORIGINAL_MAX_POSITION_KEY, trained_length, ORIGINAL_MAX_POSITION_KEY)
+    elif resolved_kind(resolved) == LLAMA3_ROPE_KIND and config.get(MAX_POSITIONS_KEY) is not None:
+        fill_rope_value(resolved, ORIGINAL_MAX_POSITION_KEY, config[MAX_POSITIONS_KEY], MAX_POSITIONS_KEY)
     return resolved
 
 
-def check_one_rope_object(rope_parameters: object, model_name: str) -> None:
-    """RRS-M1005 for a rope_parameters that holds one RoPE object per layer type (Gemma 3's layout) instead of naming
-    a kind: every Llama layer has the same RoPE, so it is a model this family doesn't build."""
+def check_one_rope_object(rope_parameters: object, has_rope_scaling: bool, model_name: str) -> None:
+    """A rope_parameters that holds one RoPE object per layer type (Gemma 3's layout) instead of naming a kind: every
+    Llama layer has the same RoPE, so it is a model this family doesn't build (RRS-M1005); beside a rope_scaling,
+    which transformers runs in its place, the config gives two RoPE layouts that disagree (RRS-M1004)."""
     if not isinstance(rope_parameters, dict) or any(key in rope_parameters for key in ROPE_TYPE_KEYS):
         return
-    if any(isinstance(value, dict) for value in rope_parameters.values()):
-        raise unsupported(f"one RoPE object per layer type in {ROPE_PARAMETERS_KEY}", model_name)
+    if not any(isinstance(value, dict) for value in rope_parameters.values()):
+        return
+    if has_rope_scaling:
+        raise config_unreadable(
+            f"{ROPE_PARAMETERS_KEY} holds one RoPE object per layer type but transformers uses {ROPE_SCALING_KEY} "
+            "in its place: the RoPE fields disagree, so keep only one of them"
+        )
+    raise unsupported(f"one RoPE object per layer type in {ROPE_PARAMETERS_KEY}", model_name)
 
 
 # ---- the ModelSpec ----
