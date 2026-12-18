@@ -175,7 +175,7 @@ python/rastai_models/
   CLAUDE.md                     parity rules, capture-safety rules, the point-name convention
   rastai_models/
     __init__.py                 public names (section 2.2)
-    errors.py                   ModelError with RRS-M codes; a safetensors rejection keeps the wheel's own RRS-E60xx code
+    errors.py                   ModelError with RRS-M codes; a safetensors rejection keeps the wheel's own RRS-E60xx code; shown_text
     observation.py              PointHook and DecodeReadout base classes; standard point names; capture modes
     forward_context.py          ForwardContext: per-pass inputs every op module reads
     attention_kernel.py         SDPA by default; math or eager pinned for exact replay; eager where maps are captured

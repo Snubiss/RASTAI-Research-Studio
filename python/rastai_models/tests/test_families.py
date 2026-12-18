@@ -736,10 +736,12 @@ def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fix
         "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
     }
     with pytest.raises(ModelError) as raised:
-        Gemma3Family().build_spec(config)
+        Gemma3Family().build_spec(config, "'tiny'")
     assert raised.value.code == UNSUPPORTED_CODE
-    assert "rope_parameters" in raised.value.message
-    assert "isn't supported yet" in raised.value.message
+    assert raised.value.message == (
+        "'tiny' is a gemma3 model with RoPE settings in the newer rope_parameters layout (transformers 5), "
+        "which Rastai's gemma3 family doesn't support."
+    )
 
 
 def test_the_largest_head_size_allowed_builds(fixtures_folder) -> None:

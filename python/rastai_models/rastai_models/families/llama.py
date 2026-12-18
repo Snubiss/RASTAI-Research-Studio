@@ -26,12 +26,13 @@ from dataclasses import dataclass
 
 from rastai_formats.generated.model import ModelSpec
 
-from rastai_models.errors import ModelError
+from rastai_models.errors import ModelError, shown_text
 from rastai_models.families import family
 from rastai_models.families.family import (
     EMBEDDING_NODE,
     FINAL_NORM_NODE,
     RESIDUAL_BRANCH_INPUT,
+    ROPE_PARAMETERS_FEATURE,
     ROPE_PARAMETERS_KEY,
     UNEMBED_NODE,
     UNNAMED_MODEL,
@@ -56,7 +57,6 @@ from rastai_models.families.family import (
     read_rope_type,
     read_spec_dtype,
     read_string,
-    shown_text,
     shown_value,
     validated_spec,
 )
@@ -171,10 +171,7 @@ def check_supported(config: dict, model_name: str) -> None:
     transformers 5 rope_parameters layout, and a pretraining_tp, partial rotary factor or attention dropout the ops
     don't express."""
     if config.get(ROPE_PARAMETERS_KEY) is not None:
-        raise unsupported(
-            f"its RoPE settings in the newer {ROPE_PARAMETERS_KEY} layout (transformers 5), which isn't supported yet",
-            model_name,
-        )
+        raise unsupported(ROPE_PARAMETERS_FEATURE, model_name)
     activation = read_string(config, "hidden_act")
     if activation != SUPPORTED_ACTIVATION:
         raise unsupported(f"the activation {shown_text(activation)}", model_name)

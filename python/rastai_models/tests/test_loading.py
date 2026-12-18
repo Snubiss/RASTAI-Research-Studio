@@ -23,6 +23,7 @@ from rastai_models.compiler import compiled_model
 from rastai_models.compiler.compile import META_DEVICE
 from rastai_models.compiler.weights import check_dtype_kind
 from rastai_models.io.weight_files import INDEX_FILE_NAME, SINGLE_FILE_NAME, is_plain_shard_name
+from rastai_models.loading import model_display_name
 
 import rastai_formats
 from rastai_models import (
@@ -395,6 +396,30 @@ def test_a_folder_whose_config_no_family_claims_has_no_family(sharded_folder) ->
 
 
 # ---- the sharded index ----
+
+
+def test_a_model_is_named_by_its_folder(tmp_path) -> None:
+    folder = tmp_path / "my-model"
+    folder.mkdir()
+    assert model_display_name(folder) == "'my-model'"
+    assert model_display_name(folder / "sub" / "..") == "'my-model'"
+
+
+def test_a_cache_snapshot_is_named_by_its_repository(tmp_path) -> None:
+    snapshot = tmp_path / "hub" / "models--google--gemma-3-1b-it" / "snapshots" / "0123abcd"
+    snapshot.mkdir(parents=True)
+    assert model_display_name(snapshot) == "'google/gemma-3-1b-it'"
+    unowned = tmp_path / "hub" / "models--gpt2" / "snapshots" / "4567"
+    unowned.mkdir(parents=True)
+    assert model_display_name(unowned) == "'gpt2'"
+
+
+def test_the_current_folder_is_named_never_empty(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "here"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    assert model_display_name(".") == "'here'"
+    assert model_display_name("") == "'here'"
 
 
 def test_an_index_naming_a_missing_shard_is_refused(sharded_folder, fixtures_folder) -> None:
