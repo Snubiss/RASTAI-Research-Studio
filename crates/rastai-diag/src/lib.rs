@@ -9,6 +9,7 @@ pub mod diagnostic;
 pub mod generated;
 pub mod logger;
 pub mod path;
+pub mod printable;
 pub mod render_basic;
 pub mod render_json;
 pub mod render_text;

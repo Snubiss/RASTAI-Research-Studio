@@ -432,6 +432,7 @@ crates/rastai-diag/
     lib.rs                    pub mod lines only
     diagnostic.rs             Severity, Diagnostic, diagnostic(), diagnostic_at(), has_errors()
     path.rs                   the Diagnostic.path grammar: build and split "<file>:<line>:<column>#<json pointer>"
+    printable.rs              printable_line(): untrusted text as one bounded printable line for a message
     catalog.rs                CatalogEntry, find_entry(), fill_placeholders(); RuntimeCatalog for third-party PLG- codes
     terms.rs                  TermEntry, find_term()
     render_text.rs            compiler-style text: code and title, location, source snippet with a caret, fix lines
@@ -473,6 +474,11 @@ pub fn has_errors(diagnostics: &[Diagnostic]) -> bool
 pub struct DiagnosticPath { pub file: String, pub line: u32, pub column: u32, pub json_pointer: String }
 pub fn format_path(path: &DiagnosticPath) -> String       // "designs/textcnn.rrsmodel:14:9#/inputs/1/range"
 pub fn parse_path(text: &str) -> DiagnosticPath
+
+// printable.rs (M2-19 follow-up: moved down from rastai-node so the safetensors header check cleans names too)
+pub const MESSAGE_MAX_CHARACTERS: usize = 200;
+pub fn printable_line(bytes: &[u8]) -> String               // escapes and bidi/zero-width dropped, controls as spaces
+pub fn is_hidden_character(character: char) -> bool
 
 // catalog.rs
 pub struct CatalogEntry {

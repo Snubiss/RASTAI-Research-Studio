@@ -8,8 +8,8 @@
 //!   `O_NONBLOCK` (Windows: a reparse point is refused) and must be a regular file by the open handle's metadata, so
 //!   nothing can be swapped between the check and the open, and a FIFO never blocks the open. Anything else is skipped
 //!   with its reason and counts 0 bytes.
-//! - **Folders are never links.** The repository folder, its `snapshots` folder, a commit folder and every folder a
-//!   snapshot file name passes through must be real folders by `symlink_metadata` (`is_real_folder`): a linked folder
+//! - **Folders are never links.** The repository folder, its `blobs` and `snapshots` folders, a commit folder and
+//!   every folder a snapshot file name passes through must be real folders by `symlink_metadata` (`is_real_folder`): a linked folder
 //!   is skipped by the scan and refused by `open_snapshot_file`, so no folder outside the cache is read as a snapshot.
 //! - **Inputs are bounded.** A repository id, a revision and a commit pass `is_repository_id`, `is_revision` and
 //!   `is_commit` before they become a path; a cache folder name becomes a repository id only through
@@ -198,6 +198,10 @@ pub fn open_cached_entry(repo_dir: &Path, entry: &Path) -> Result<File, String> 
     let metadata = fs::symlink_metadata(entry).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() {
         let blob = blob_of_link(repo_dir, entry).ok_or_else(|| NOT_A_BLOB_LINK_REASON.to_string())?;
+        // The link rule checks the target's text; a linked `blobs` folder would still lead the open outside the cache.
+        if !is_real_folder(&repo_dir.join(BLOBS_FOLDER)) {
+            return Err(LINKED_FOLDER_REASON.to_string());
+        }
         return open_regular_file(&blob);
     }
     open_regular_file(entry)
@@ -715,6 +719,28 @@ mod tests {
         write_blob(&outside, "abc123", b"outside");
         link_snapshot(&outside, COMMIT, "config.json", "abc123").unwrap();
         outside
+    }
+
+    // A linked `blobs` folder is refused: a link whose text names `../../blobs/<id>` would otherwise open a file
+    // outside the cache, and the scan sizes such an entry 0 bytes.
+    #[test]
+    fn a_linked_blobs_folder_is_never_read() {
+        let root = temporary_root("linked-blobs");
+        let hub = root.join("hub");
+        let repo = repo_dir(&hub, "acme/tiny");
+        let outside = root.join("outside-blobs");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"outside bytes").unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(BLOBS_FOLDER)).unwrap();
+        link_snapshot(&repo, COMMIT, "model.safetensors", "secret").unwrap();
+        let snapshot = repo.join("snapshots").join(COMMIT);
+        let refused = open_cached_entry(&repo, &snapshot.join("model.safetensors")).map(|_| ());
+        assert_eq!(refused, Err(LINKED_FOLDER_REASON.to_string()));
+        let scan = scan_cache(&hub);
+        assert_eq!(scan.snapshots.len(), 1);
+        assert_eq!(scan.snapshots[0].size_bytes, 0, "the outside file is never sized");
+        let _ = fs::remove_dir_all(&root);
     }
 
     // A linked repository folder, `snapshots` folder or commit folder is skipped by the scan: nothing outside the

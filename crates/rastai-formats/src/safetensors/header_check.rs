@@ -28,6 +28,7 @@
 
 use rastai_diag::diagnostic::{Diagnostic, diagnostic_at};
 use rastai_diag::path::{DiagnosticPath, format_path};
+use rastai_diag::printable::printable_line;
 use serde_json::{Map, Value};
 
 use crate::error::FormatsError;
@@ -385,18 +386,27 @@ pub(crate) fn offsets_outside_diagnostic(name: &str) -> Diagnostic {
     tensor_diagnostic(CODE_OFFSETS_OUTSIDE, name, &[], &tensor_pointer(name, OFFSETS_KEY))
 }
 
-/// `/<tensor name>` or `/<tensor name>/<key>`, the pointer a diagnostic names.
+/// `/<tensor name>` or `/<tensor name>/<key>`, the pointer a diagnostic names, with the name cleaned as in the
+/// message.
 fn tensor_pointer(name: &str, key: &str) -> String {
-    let tensor = join_pointer(ROOT_POINTER, name);
+    let tensor = join_pointer(ROOT_POINTER, &printable_line(name.as_bytes()));
     if key.is_empty() {
         return tensor;
     }
     join_pointer(&tensor, key)
 }
 
+/// A tensor's refusal (`RRS-E6007` to `RRS-E6014`). Its name and every other value come from the file, so each is
+/// cleaned here, once for every caller of the check: one printable line, bounded, without control or bidi characters.
 fn tensor_diagnostic(code: &str, name: &str, other_values: &[(&str, &str)], pointer: &str) -> Diagnostic {
-    let mut values = vec![("tensor_name", name)];
-    values.extend_from_slice(other_values);
+    let mut cleaned = vec![("tensor_name", printable_line(name.as_bytes()))];
+    for (placeholder, value) in other_values {
+        cleaned.push((*placeholder, printable_line(value.as_bytes())));
+    }
+    let mut values = Vec::new();
+    for (placeholder, value) in &cleaned {
+        values.push((*placeholder, value.as_str()));
+    }
     header_diagnostic(code, &values, pointer)
 }
 
@@ -522,6 +532,26 @@ mod tests {
         assert_eq!(refusal(bool_offset, 1), pair("RRS-E6010", "#/a/data_offsets"));
         let three = r#"{"a": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1, 1]}}"#;
         assert_eq!(refusal(three, 1), pair("RRS-E6010", "#/a/data_offsets"));
+    }
+
+    // A tensor name comes from the file: its message and path hold it as one bounded printable line, so no control,
+    // escape or bidi character and no 100,000-character name reaches whoever shows the refusal.
+    #[test]
+    fn a_tensor_name_reaches_the_message_and_path_cleaned_and_bounded() {
+        let name = format!("\\u001b[31mw\\u202Eeight{}", "x".repeat(100_000));
+        let header = format!(r#"{{"{name}": {{"dtype": "X\u202EX", "shape": [1], "data_offsets": [0, 1]}}}}"#);
+        let refused = check_safetensors_header(header.as_bytes(), 1).unwrap_err();
+        assert_eq!(refused.code, "RRS-E6008");
+        for text in [&refused.message, &refused.path] {
+            assert!(!text.contains('\u{1b}') && !text.contains('\u{202E}'), "{text}");
+            assert!(text.len() < 1000, "{} bytes", text.len());
+        }
+        assert!(refused.message.contains("weightxxx"), "{}", refused.message);
+        assert!(refused.message.contains("XX"), "{}", refused.message);
+        let overlap = r#"{"a\u202E": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}, "b": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}"#;
+        let refused = check_safetensors_header(overlap.as_bytes(), 1).unwrap_err();
+        assert_eq!(refused.code, "RRS-E6014");
+        assert!(!refused.message.contains('\u{202E}'), "{}", refused.message);
     }
 
     #[test]
