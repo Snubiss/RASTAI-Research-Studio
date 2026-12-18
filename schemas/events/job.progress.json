@@ -1,5 +1,5 @@
 {
-  "emitter": "worker",
+  "emitter": "worker, node",
   "event_class": "ephemeral",
   "event_type": "job.progress",
   "fields": [
