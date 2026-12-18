@@ -38,6 +38,10 @@ path = "../../rastai-core"
 [dependencies.rastai-proto]
 path = "../../rastai-proto"
 
+# bundle_text walks every value of a log line it gets back. The same exact version as the root Cargo.toml.
+[dependencies.serde_json]
+version = "=1.0.157"
+
 # An independent workspace for the fuzz targets.
 [workspace]
 members = ["."]

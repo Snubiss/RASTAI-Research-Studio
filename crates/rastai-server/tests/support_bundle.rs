@@ -171,13 +171,21 @@ async fn the_path_rules_and_the_dry_run() {
     }
 
     let target = outside.join("dry.zip");
-    let mut request = execute_request(BUNDLE_COMMAND, &json!({"path": target.to_string_lossy()}).to_string());
+    // Given as `<outside>/./dry.zip`: the dry run answers the path a real run would write (review round 1).
+    let given = format!("{}/./dry.zip", outside.display());
+    let canonical = fs::canonicalize(&outside).unwrap().join("dry.zip");
+    let mut request = execute_request(BUNDLE_COMMAND, &json!({"path": given}).to_string());
     request.dry_run = true;
     let dry = ok_result(&run_command(&running.server, &owner_principal(), request).await);
     assert_eq!(dry["size_bytes"], 0);
+    assert_eq!(dry["path"], canonical.to_string_lossy().as_ref());
     assert!(!target.exists());
     // Only taken.zip: the dry run wrote nothing.
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    let request = execute_request(BUNDLE_COMMAND, &json!({"path": given}).to_string());
+    let real = ok_result(&run_command(&running.server, &owner_principal(), request).await);
+    assert_eq!(real["path"], dry["path"]);
+    assert!(target.exists());
 
     stop_test_daemon(running).await;
     remove_test_folder(&paths);

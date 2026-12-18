@@ -786,6 +786,7 @@ dependencies = [
  "rastai-formats",
  "rastai-proto",
  "rastai-server",
+ "serde_json",
 ]
 
 [[package]]

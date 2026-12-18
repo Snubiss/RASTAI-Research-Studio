@@ -90,7 +90,7 @@ const SELECT_JOBS_BY_FILTER: &str = "SELECT job_id, run_id, node_id, kind, state
         error_code
     FROM jobs
     WHERE (?1 = '' OR run_id = ?1) AND (?2 = '' OR state = ?2) AND (?3 = '' OR node_id = ?3)
-    ORDER BY job_id DESC";
+    ORDER BY job_id DESC LIMIT ?4";
 
 /// One row of `runs`. Ids a run may lack (`project_id`, `parent_run_id`) are "".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,12 +156,13 @@ pub(crate) struct SavedCheckpoint<'a> {
     pub(crate) is_best: bool,
 }
 
-/// Which jobs `list_jobs` returns. An empty field matches every job.
+/// Which jobs `list_jobs` returns. An empty field matches every job; `limit` `None` returns them all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobFilter {
     pub run_id: String,
     pub state: String,
     pub node_id: String,
+    pub limit: Option<u32>,
 }
 
 /// Which runs `list_runs` returns. An empty field matches every run; `limit` `None` returns them all.
@@ -415,10 +416,15 @@ pub fn get_job(reader: &IndexReader, job_id: &str) -> Result<Option<JobRow>, Sto
 
 /// Jobs that match the filter, newest first.
 pub fn list_jobs(reader: &IndexReader, filter: &JobFilter) -> Result<Vec<JobRow>, StoreError> {
+    let limit = match filter.limit {
+        Some(limit) => i64::from(limit),
+        None => NO_LIMIT,
+    };
     let parameters = [
         text_value(&filter.run_id),
         text_value(&filter.state),
         text_value(&filter.node_id),
+        integer_value(limit),
     ];
     let rows = query_rows(&reader.connection, SELECT_JOBS_BY_FILTER, &parameters)?;
     let mut jobs = Vec::with_capacity(rows.len());

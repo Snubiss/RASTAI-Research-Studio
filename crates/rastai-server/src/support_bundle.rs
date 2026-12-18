@@ -237,16 +237,68 @@ pub fn build_bundle(inputs: &BundleInputs, limits: &BundleLimits) -> Result<Buil
         home,
     );
     add_stderr_entries(&mut collected, &inputs.paths, &inputs.failed_jobs, limits, home);
-    leave_out_over_total_cap(&mut collected, limits.max_bytes);
-    let manifest = manifest_bytes(inputs, &collected);
-    let mut files = vec![(MANIFEST_ENTRY.to_string(), manifest)];
-    for entry in collected.entries {
-        files.push((entry.name, entry.bytes));
-    }
+    let zip_bytes = zip_within_total_cap(inputs, &mut collected, limits.max_bytes)?;
     Ok(BuiltBundle {
-        zip_bytes: write_small_zip(&files)?,
+        zip_bytes,
         opened: collected.opened,
     })
+}
+
+/// The zip, with entries left out until the zip itself is within `max_bytes`: the cleaned text, not the bytes read,
+/// is what is written, and rule 1 can make it larger (an invalid byte becomes a 3-byte U+FFFD). The oldest rotated
+/// logs go first (`node.2`, `daemon.2`, then the `.1` files), then the stderr entries from the oldest job, the hardware
+/// profile and the current logs. The answers the daemon computes are always kept.
+fn zip_within_total_cap(
+    inputs: &BundleInputs,
+    collected: &mut Collected,
+    max_bytes: u64,
+) -> Result<Vec<u8>, FormatsError> {
+    loop {
+        let manifest = manifest_bytes(inputs, collected);
+        let mut files = vec![(MANIFEST_ENTRY.to_string(), manifest)];
+        for entry in &collected.entries {
+            files.push((entry.name.clone(), entry.bytes.clone()));
+        }
+        let zip_bytes = write_small_zip(&files)?;
+        if zip_bytes.len() as u64 <= max_bytes {
+            return Ok(zip_bytes);
+        }
+        let Some(position) = next_left_out(&collected.entries) else {
+            return Ok(zip_bytes);
+        };
+        let removed = collected.entries.remove(position);
+        skip(collected, &removed.source, SkipReason::OverTotalCap);
+    }
+}
+
+/// Which entry the total cap leaves out next, in the order of `zip_within_total_cap`.
+fn next_left_out(entries: &[BundleEntry]) -> Option<usize> {
+    let position_of = |name: &str| entries.iter().position(|entry| entry.name == name);
+    for rotation in (1..=BUNDLE_ROTATED_LOGS).rev() {
+        for log_name in LOG_NAMES.iter().rev() {
+            let name = format!("{LOGS_FOLDER}/{}", log_file_name(log_name, rotation));
+            if let Some(position) = position_of(&name) {
+                return Some(position);
+            }
+        }
+    }
+    let stderr_folder = format!("{STDERR_ENTRY_FOLDER}/");
+    let last_stderr = entries
+        .iter()
+        .rposition(|entry| entry.name.starts_with(&stderr_folder) && entry.name.ends_with(STDERR_ENTRY_SUFFIX));
+    if last_stderr.is_some() {
+        return last_stderr;
+    }
+    if let Some(position) = position_of(HARDWARE_PROFILE_ENTRY) {
+        return Some(position);
+    }
+    for log_name in LOG_NAMES.iter().rev() {
+        let name = format!("{LOGS_FOLDER}/{}", log_file_name(log_name, 0));
+        if let Some(position) = position_of(&name) {
+            return Some(position);
+        }
+    }
+    None
 }
 
 /// The jobs whose stderr goes in: the `BUNDLE_FAILED_JOBS` newest failed jobs of the embedded node with a well-formed
@@ -286,7 +338,7 @@ fn skip(collected: &mut Collected, source: &str, reason: SkipReason) {
 fn add_hardware_profile(collected: &mut Collected, paths: &DataPaths, limits: &BundleLimits, home: &str) {
     let path = hardware_profile_path(paths);
     let source = placeholder_source(paths, &path);
-    let read = match open_regular_file(&path, None) {
+    let read = match open_regular_file(&path, &[]) {
         Ok(opened) => {
             collected.opened.push(path.clone());
             read_head(opened, limits.hardware_profile_bytes)
@@ -314,7 +366,9 @@ fn add_logs(collected: &mut Collected, paths: &DataPaths, limits: &BundleLimits,
             // The logger rotates beside the current file (rastai-diag's logger.rs): same folder, numbered names.
             let path = current_path.with_file_name(&file_name);
             let source = placeholder_source(paths, &path);
-            let read = match open_regular_file(&path, None) {
+            // `<state>/logs` must be a real folder, so a link can't point the reads anywhere else.
+            let logs_folder = path.parent().unwrap_or(&paths.state);
+            let read = match open_regular_file(&path, &[logs_folder]) {
                 Ok(opened) => {
                     collected.opened.push(path.clone());
                     read_tail(opened, limits.log_tail_bytes)
@@ -367,7 +421,9 @@ fn add_stderr_entries(
         let folder = run_dir(paths, &job.run_id);
         let path = folder.join(STDERR_FILE);
         let source = placeholder_source(paths, &path);
-        let read = match open_regular_file(&path, Some(&folder)) {
+        // `<data>/runs` and the run folder must both be real folders.
+        let runs_folder = folder.parent().unwrap_or(&paths.data);
+        let read = match open_regular_file(&path, &[runs_folder, &folder]) {
             Ok(opened) => {
                 collected.opened.push(path.clone());
                 read_tail(opened, limits.stderr_tail_bytes)
@@ -396,26 +452,6 @@ fn push_text_entry(collected: &mut Collected, name: String, source: String, clea
         cut,
         lines_dropped: cleaned.lines_dropped,
     });
-}
-
-/// When the entries pass the total cap, the oldest rotated logs go first: `node.2`, `daemon.2`, then the `.1` files.
-fn leave_out_over_total_cap(collected: &mut Collected, max_bytes: u64) {
-    for rotation in (1..=BUNDLE_ROTATED_LOGS).rev() {
-        for log_name in LOG_NAMES.iter().rev() {
-            if total_bytes(collected) <= max_bytes {
-                return;
-            }
-            let name = format!("{LOGS_FOLDER}/{}", log_file_name(log_name, rotation));
-            if let Some(position) = collected.entries.iter().position(|entry| entry.name == name) {
-                let removed = collected.entries.remove(position);
-                skip(collected, &removed.source, SkipReason::OverTotalCap);
-            }
-        }
-    }
-}
-
-fn total_bytes(collected: &Collected) -> u64 {
-    collected.entries.iter().map(|entry| entry.bytes.len() as u64).sum()
 }
 
 /// The file's path with its root written as 8.1's placeholder (`<state>/logs/daemon.jsonl`).
@@ -530,12 +566,13 @@ fn environment_info_json(info: &EnvironmentInfo) -> Value {
 
 // ---- Opening a file safely ----
 
-/// Opens a file of the allowlist for reading, refusing anything but a regular file (contracts 6.7 "Opening a file
-/// safely"). `run_folder`, for a `stderr.log`, must be a real folder, not a symbolic link. Gives the file and its size
-/// when it was opened, which is all of it that is read.
-pub fn open_regular_file(path: &Path, run_folder: Option<&Path>) -> Result<(File, u64), SkipReason> {
-    if let Some(folder) = run_folder {
-        check_run_folder(folder)?;
+/// Opens a file of the allowlist for reading, refusing anything but a regular file with one name (contracts 6.7
+/// "Opening a file safely"). Each of `folders` (`<state>/logs` for a log; `<data>/runs` and the run folder for a
+/// `stderr.log`) must be a real folder, not a symbolic link. Gives the file and its size when it was opened, which is
+/// all of it that is read.
+pub fn open_regular_file(path: &Path, folders: &[&Path]) -> Result<(File, u64), SkipReason> {
+    for folder in folders {
+        check_real_folder(folder)?;
     }
     let checked = check_before_open(path)?;
     // A FIFO swapped in between the check above and this open still blocks it, and a run folder swapped for a link
@@ -548,7 +585,7 @@ pub fn open_regular_file(path: &Path, run_folder: Option<&Path>) -> Result<(File
     Ok((file, size_bytes))
 }
 
-fn check_run_folder(folder: &Path) -> Result<(), SkipReason> {
+fn check_real_folder(folder: &Path) -> Result<(), SkipReason> {
     let metadata = fs::symlink_metadata(folder).map_err(missing_or_unreadable)?;
     if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
         return Err(SkipReason::Symlink);
@@ -559,7 +596,7 @@ fn check_run_folder(folder: &Path) -> Result<(), SkipReason> {
     Ok(())
 }
 
-/// Step 1: the path itself, not what a link points at, must be a regular file.
+/// Step 1: the path itself, not what a link points at, must be a regular file, and one with no other name.
 pub(crate) fn check_before_open(path: &Path) -> Result<Metadata, SkipReason> {
     let metadata = fs::symlink_metadata(path).map_err(missing_or_unreadable)?;
     if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
@@ -567,6 +604,9 @@ pub(crate) fn check_before_open(path: &Path) -> Result<Metadata, SkipReason> {
     }
     if !metadata.is_file() {
         return Err(SkipReason::NotARegularFile);
+    }
+    if has_other_names(&metadata) {
+        return Err(SkipReason::Symlink);
     }
     Ok(metadata)
 }
@@ -577,10 +617,25 @@ pub(crate) fn check_opened(file: &File, checked: &Metadata) -> Result<u64, SkipR
     if !opened.is_file() {
         return Err(SkipReason::NotARegularFile);
     }
-    if !same_file(checked, &opened) {
+    if !same_file(checked, &opened) || has_other_names(&opened) {
         return Err(SkipReason::Symlink);
     }
     Ok(opened.len())
+}
+
+/// A hard link gives a file a second name, which could be one under `<config>/auth/`. The logs rotate by rename and
+/// the run files are written once, so a real one has exactly one name.
+#[cfg(unix)]
+fn has_other_names(metadata: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.nlink() != 1
+}
+
+/// Windows: std's link count isn't stable, so there is no hard-link check (contracts 6.7, tier 2).
+#[cfg(not(unix))]
+fn has_other_names(_metadata: &Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -736,7 +791,7 @@ pub fn write_bundle_file_with_link(
     link: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), Diagnostic> {
     let partial = partial_path(target)?;
-    write_new_file(&partial, bytes)?;
+    write_new_file(&partial, target, bytes)?;
     pause_at(PAUSE_BUNDLE_PARTIAL_WRITTEN);
     match link(&partial, target) {
         Ok(()) => {
@@ -751,7 +806,7 @@ pub fn write_bundle_file_with_link(
         // A filesystem without hard links (FAT, exFAT, many SMB mounts): the name is written directly.
         Err(_) => {
             let _ = fs::remove_file(&partial);
-            write_new_file(target, bytes)?;
+            write_new_file(target, target, bytes)?;
             sync_parent(target);
             Ok(())
         }
@@ -766,17 +821,29 @@ fn partial_path(target: &Path) -> Result<PathBuf, Diagnostic> {
     Ok(target.with_file_name(name))
 }
 
-/// Created new (never an existing file), mode 0600, written and synced; removed on any failure. An existing file is
-/// `RRS-C0002`, a full disk `RRS-S3002`, anything else `RRS-S3005`.
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
+/// Created new (never an existing file, never through a link), mode 0600, written and synced; removed on any failure.
+/// Anything already at `path` is `RRS-C0002` naming `target` (the path the user gave), a full disk `RRS-S3002`,
+/// anything else `RRS-S3005`.
+fn write_new_file(path: &Path, target: &Path, bytes: &[u8]) -> Result<(), Diagnostic> {
+    write_new_file_with(path, target, |file| {
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    })
+}
+
+/// `write_new_file` with the write step given, so a test can make it fail.
+fn write_new_file_with(
+    path: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), Diagnostic> {
     let mut file = match new_private_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return Err(invalid_path(&path.to_string_lossy(), EXPECTED_NEW));
+            return Err(invalid_path(&target.to_string_lossy(), EXPECTED_NEW));
         }
         Err(error) => return Err(write_error(&error)),
     };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = write(&mut file);
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(path);
@@ -918,20 +985,20 @@ mod tests {
         let root = test_root(&paths);
         let file = root.join("file.txt");
         write_file(&file, b"line\n");
-        assert!(open_regular_file(&file, None).is_ok());
+        assert!(open_regular_file(&file, &[]).is_ok());
         assert_eq!(
-            open_regular_file(&root.join("missing"), None).unwrap_err(),
+            open_regular_file(&root.join("missing"), &[]).unwrap_err(),
             SkipReason::Missing
         );
         assert_eq!(
-            open_regular_file(&root.join("outside"), None).unwrap_err(),
+            open_regular_file(&root.join("outside"), &[]).unwrap_err(),
             SkipReason::NotARegularFile
         );
         #[cfg(unix)]
         {
             let link = root.join("link.txt");
             std::os::unix::fs::symlink(&file, &link).unwrap();
-            assert_eq!(open_regular_file(&link, None).unwrap_err(), SkipReason::Symlink);
+            assert_eq!(open_regular_file(&link, &[]).unwrap_err(), SkipReason::Symlink);
         }
         remove_root(&paths);
     }
@@ -945,7 +1012,7 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(made.success());
         let started = Instant::now();
-        assert_eq!(open_regular_file(&fifo, None).unwrap_err(), SkipReason::NotARegularFile);
+        assert_eq!(open_regular_file(&fifo, &[]).unwrap_err(), SkipReason::NotARegularFile);
         // Through the whole bundle too: the log is listed as skipped and nothing waits.
         let built = build_bundle(&inputs(&paths, Vec::new()), &BundleLimits::default()).unwrap();
         assert!(started.elapsed() < FIFO_WAIT_LIMIT);
@@ -963,7 +1030,7 @@ mod tests {
         let run_folder = run_dir(&paths, RUN_A);
         fs::create_dir_all(run_folder.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real_folder, &run_folder).unwrap();
-        let refused = open_regular_file(&run_folder.join(STDERR_FILE), Some(&run_folder));
+        let refused = open_regular_file(&run_folder.join(STDERR_FILE), &[&run_folder]);
         assert_eq!(refused.unwrap_err(), SkipReason::Symlink);
         remove_root(&paths);
     }
@@ -986,6 +1053,57 @@ mod tests {
         remove_root(&paths);
     }
 
+    /// Review round 1: a second name (a hard link) could be one under `<config>/auth/`, so a file with one is
+    /// refused, the log and the hardware profile alike, and its bytes never reach the zip.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_hard_link_is_refused_and_never_read() {
+        let paths = test_paths("hard-link");
+        let secret = paths.config.join("auth").join("secrets.jsonl");
+        write_file(&secret, b"{\"msg\":\"MARKER-HARD-LINK\"}\n");
+        let rotated = paths.state.join(LOGS_FOLDER).join("daemon.1.jsonl");
+        fs::create_dir_all(rotated.parent().unwrap()).unwrap();
+        fs::hard_link(&secret, &rotated).unwrap();
+        fs::create_dir_all(hardware_profile_path(&paths).parent().unwrap()).unwrap();
+        fs::hard_link(&secret, hardware_profile_path(&paths)).unwrap();
+        assert_eq!(open_regular_file(&rotated, &[]).unwrap_err(), SkipReason::Symlink);
+        let built = build_bundle(&inputs(&paths, Vec::new()), &BundleLimits::default()).unwrap();
+        assert!(built.opened.is_empty(), "{:?}", built.opened);
+        assert!(!contains(&built.zip_bytes, b"MARKER-HARD-LINK"));
+        let skipped = skipped_with(&built.zip_bytes, "symlink");
+        assert_eq!(
+            skipped,
+            ["<data>/node/hardware_profile.json", "<state>/logs/daemon.1.jsonl"]
+        );
+        remove_root(&paths);
+    }
+
+    /// Review round 1: `<state>/logs` or `<data>/runs` as a link would point the reads at any folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_logs_or_runs_folder_that_is_a_link_is_refused() {
+        let paths = test_paths("folder-links");
+        let auth = paths.config.join("auth");
+        write_file(&auth.join("daemon.jsonl"), b"{\"msg\":\"MARKER-LOGS-LINK\"}\n");
+        std::os::unix::fs::symlink(&auth, paths.state.join(LOGS_FOLDER)).unwrap();
+        let elsewhere = test_root(&paths).join("outside").join("runs");
+        write_file(
+            &elsewhere.join(RUN_A).join(STDERR_FILE),
+            b"Traceback (most recent call last):\nMarkerRunsLinkError\n",
+        );
+        std::os::unix::fs::symlink(&elsewhere, paths.data.join("runs")).unwrap();
+        let jobs = vec![job("job_01JA2B3C4D5E6F7G8H9J0K1M2Q", RUN_A, NODE_ID, "failed")];
+        let built = build_bundle(&inputs(&paths, jobs), &BundleLimits::default()).unwrap();
+        assert!(built.opened.is_empty(), "{:?}", built.opened);
+        assert!(!contains(&built.zip_bytes, b"MARKER-LOGS-LINK"));
+        assert!(!contains(&built.zip_bytes, b"MarkerRunsLinkError"));
+        let skipped = skipped_with(&built.zip_bytes, "symlink");
+        assert_eq!(skipped.len(), 7, "{skipped:?}");
+        assert!(skipped.contains(&"<state>/logs/daemon.jsonl".to_string()));
+        assert!(skipped.contains(&"<data>/runs/run_01JA2B3C4D5E6F7G8H9J0K1M2A/stderr.log".to_string()));
+        remove_root(&paths);
+    }
+
     // ---- Reading ----
 
     #[test]
@@ -993,7 +1111,7 @@ mod tests {
         let paths = test_paths("grows");
         let path = test_root(&paths).join("growing.jsonl");
         write_file(&path, b"{\"a\":1}\n{\"b\":2}\n{\"half\":");
-        let opened = open_regular_file(&path, None).unwrap();
+        let opened = open_regular_file(&path, &[]).unwrap();
         let mut appender = OpenOptions::new().append(true).open(&path).unwrap();
         appender.write_all(b"3}\n{\"c\":4}\n").unwrap();
         let read = read_tail(opened, 1024).unwrap();
@@ -1008,10 +1126,10 @@ mod tests {
         let paths = test_paths("tail-cap");
         let path = test_root(&paths).join("log.jsonl");
         write_file(&path, b"first line\nsecond\nthird\n");
-        let read = read_tail(open_regular_file(&path, None).unwrap(), 10).unwrap();
+        let read = read_tail(open_regular_file(&path, &[]).unwrap(), 10).unwrap();
         assert_eq!(read.bytes, b"third\n");
         assert!(read.cut);
-        let head = read_head(open_regular_file(&path, None).unwrap(), 5).unwrap();
+        let head = read_head(open_regular_file(&path, &[]).unwrap(), 5).unwrap();
         assert_eq!(head.bytes, b"first");
         assert!(head.cut);
         remove_root(&paths);
@@ -1131,6 +1249,98 @@ mod tests {
         remove_root(&paths);
     }
 
+    /// Review round 1, B2: on a filesystem without hard links the name is written directly; a file or a link that
+    /// appeared there after the path check is never truncated or followed, and no `.partial` is left.
+    #[test]
+    fn without_hard_links_a_file_that_appeared_at_the_name_is_left_alone() {
+        let paths = test_paths("no-links-taken");
+        let outside = fs::canonicalize(test_root(&paths).join("outside")).unwrap();
+        let target = outside.join("bundle.zip");
+        let appears = |_: &Path, to: &Path| -> io::Result<()> {
+            fs::write(to, b"someone else's").unwrap();
+            Err(io::Error::new(ErrorKind::Unsupported, "no hard links here"))
+        };
+        let refusal = write_bundle_file_with_link(&target, b"zip bytes", appears).unwrap_err();
+        assert_eq!(refusal.code, CODE_INVALID_ARGUMENTS);
+        assert_eq!(refusal.path, PATH_ARGUMENT);
+        assert!(refusal.message.contains("bundle.zip") && !refusal.message.contains("partial"));
+        assert_eq!(fs::read(&target).unwrap(), b"someone else's");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        remove_root(&paths);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_hard_links_a_link_that_appeared_at_the_name_is_not_followed() {
+        let paths = test_paths("no-links-link");
+        let outside = fs::canonicalize(test_root(&paths).join("outside")).unwrap();
+        let target = outside.join("bundle.zip");
+        let victim = paths.config.join("victim");
+        let link_to_victim = victim.clone();
+        let appears = move |_: &Path, to: &Path| -> io::Result<()> {
+            std::os::unix::fs::symlink(&link_to_victim, to).unwrap();
+            Err(io::Error::new(ErrorKind::Unsupported, "no hard links here"))
+        };
+        let refusal = write_bundle_file_with_link(&target, b"zip bytes", appears).unwrap_err();
+        assert_eq!(refusal.code, CODE_INVALID_ARGUMENTS);
+        assert!(fs::symlink_metadata(&victim).is_err(), "the write followed the link");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        remove_root(&paths);
+    }
+
+    /// The `.partial` name is created new too: an existing file there is untouched, a link there isn't followed, and
+    /// the refusal names the path the user gave.
+    #[test]
+    fn a_partial_name_that_exists_is_never_opened() {
+        let paths = test_paths("early-name");
+        let outside = fs::canonicalize(test_root(&paths).join("outside")).unwrap();
+        let target = outside.join("bundle.zip");
+        let partial = outside.join("bundle.zip.AAAAAAAAAAAAAAAA.partial");
+        write_file(&partial, b"someone else's");
+        let refusal = write_new_file(&partial, &target, b"zip bytes").unwrap_err();
+        assert_eq!(refusal.code, CODE_INVALID_ARGUMENTS);
+        assert!(refusal.message.contains("bundle.zip") && !refusal.message.contains("partial"));
+        assert_eq!(fs::read(&partial).unwrap(), b"someone else's");
+        #[cfg(unix)]
+        {
+            let linked = outside.join("bundle.zip.BBBBBBBBBBBBBBBB.partial");
+            let victim = paths.config.join("victim");
+            std::os::unix::fs::symlink(&victim, &linked).unwrap();
+            let refusal = write_new_file(&linked, &target, b"zip bytes").unwrap_err();
+            assert_eq!(refusal.code, CODE_INVALID_ARGUMENTS);
+            assert!(fs::symlink_metadata(&victim).is_err(), "the write followed the link");
+        }
+        remove_root(&paths);
+    }
+
+    /// A full disk is `RRS-S3002`, any other write failure `RRS-S3005`, and the half-written file goes either way.
+    #[test]
+    fn a_failed_write_is_s3002_or_s3005_and_the_file_goes() {
+        let paths = test_paths("write-fails");
+        let outside = fs::canonicalize(test_root(&paths).join("outside")).unwrap();
+        let target = outside.join("bundle.zip");
+        assert_eq!(
+            write_error(&io::Error::from(ErrorKind::StorageFull)).code,
+            CODE_DISK_FULL
+        );
+        assert_eq!(write_error(&io::Error::from(ErrorKind::Other)).code, CODE_WRITE_FAILED);
+        for (kind, code) in [
+            (ErrorKind::StorageFull, CODE_DISK_FULL),
+            (ErrorKind::Other, CODE_WRITE_FAILED),
+        ] {
+            let failure = write_new_file_with(&target, &target, |file| {
+                file.write_all(b"half a zip")?;
+                Err(io::Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(failure.code, code);
+            assert!(fs::symlink_metadata(&target).is_err(), "the half-written file was left");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        remove_root(&paths);
+    }
+
     #[test]
     fn a_folder_that_cannot_be_written_is_s3005() {
         let paths = test_paths("unwritable");
@@ -1172,6 +1382,19 @@ mod tests {
         remove_root(&paths);
     }
 
+    /// The order the total cap leaves entries out in (contracts 6.7: the oldest rotated logs first).
+    const LEFT_OUT_ORDER: &[&str] = &[
+        "<state>/logs/node.2.jsonl",
+        "<state>/logs/daemon.2.jsonl",
+        "<state>/logs/node.1.jsonl",
+        "<state>/logs/daemon.1.jsonl",
+        "<data>/runs/run_01JA2B3C4D5E6F7G8H9J0K1M2B/stderr.log",
+        "<data>/runs/run_01JA2B3C4D5E6F7G8H9J0K1M2A/stderr.log",
+        "<data>/node/hardware_profile.json",
+        "<state>/logs/node.jsonl",
+        "<state>/logs/daemon.jsonl",
+    ];
+
     #[test]
     fn past_the_total_cap_the_oldest_rotated_logs_go_first() {
         let paths = test_paths("total-cap");
@@ -1183,35 +1406,66 @@ mod tests {
                 write_file(&path, log_bytes.as_bytes());
             }
         }
-        let small = BundleLimits {
-            max_bytes: 4_000,
+        write_file(&hardware_profile_path(&paths), b"{\"cpu_name\": \"x\"}");
+        for run_id in [RUN_A, RUN_B] {
+            let stderr = "Traceback (most recent call last):\nValueError\n".repeat(10);
+            write_file(&run_dir(&paths, run_id).join(STDERR_FILE), stderr.as_bytes());
+        }
+        let jobs = vec![
+            job("job_01JA2B3C4D5E6F7G8H9J0K1M2R", RUN_A, NODE_ID, "failed"),
+            job("job_01JA2B3C4D5E6F7G8H9J0K1M2Q", RUN_B, NODE_ID, "failed"),
+        ];
+        let whole = build_bundle(&inputs(&paths, jobs.clone()), &BundleLimits::default()).unwrap();
+        assert!(skipped_with(&whole.zip_bytes, "over_total_cap").is_empty());
+        let mut left_out_before = 0;
+        // Every cap from the whole zip down: the zip is within it, and what is left out is the start of the order.
+        for max_bytes in (1_000..whole.zip_bytes.len() as u64).rev().step_by(250) {
+            let limits = BundleLimits {
+                max_bytes,
+                ..BundleLimits::default()
+            };
+            let built = build_bundle(&inputs(&paths, jobs.clone()), &limits).unwrap();
+            let left_out = skipped_with(&built.zip_bytes, "over_total_cap");
+            assert_eq!(left_out, LEFT_OUT_ORDER[..left_out.len()], "{max_bytes}");
+            assert!(left_out.len() >= left_out_before);
+            left_out_before = left_out.len();
+            if left_out.len() < LEFT_OUT_ORDER.len() {
+                assert!(built.zip_bytes.len() as u64 <= max_bytes, "{max_bytes}");
+            }
+        }
+        // At the smallest cap every file entry is gone, and the answers the daemon computed stay.
+        assert_eq!(left_out_before, LEFT_OUT_ORDER.len());
+        remove_root(&paths);
+    }
+
+    /// Review round 1: rule 1 turns each invalid byte into a 3-byte U+FFFD, so the text written can be three times
+    /// what was read. The cap holds on the zip, not on the bytes read.
+    #[test]
+    fn the_total_cap_holds_on_the_zip_when_cleaning_makes_text_larger() {
+        let paths = test_paths("bad-bytes");
+        let mut line = b"{\"msg\":\"".to_vec();
+        line.extend(std::iter::repeat_n(0xFF_u8, 1_000));
+        line.extend(b"\"}\n");
+        let log_bytes = line.repeat(8);
+        write_file(&daemon_log_path(&paths), &log_bytes);
+        write_file(&node_log_path(&paths), &log_bytes);
+        let limits = BundleLimits {
+            max_bytes: 40_000,
+            log_tail_bytes: 10_000,
             ..BundleLimits::default()
         };
-        let built = build_bundle(&inputs(&paths, Vec::new()), &small).unwrap();
-        let names = entry_names(&built.zip_bytes);
-        // Six logs of about 1 KiB each and the small JSON entries: node.2, daemon.2 and node.1 must go.
-        for gone in ["logs/node.2.jsonl", "logs/daemon.2.jsonl", "logs/node.1.jsonl"] {
-            assert!(!names.contains(&gone.to_string()), "{gone}");
-        }
-        for kept in ["logs/daemon.1.jsonl", "logs/daemon.jsonl", "logs/node.jsonl"] {
-            assert!(names.contains(&kept.to_string()), "{kept}");
-        }
-        let manifest = manifest_of(&built.zip_bytes);
-        let skipped: Vec<&str> = manifest["skipped"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item["reason"] == "over_total_cap")
-            .map(|item| item["source"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            skipped,
-            [
-                "<state>/logs/node.2.jsonl",
-                "<state>/logs/daemon.2.jsonl",
-                "<state>/logs/node.1.jsonl"
-            ]
+        // About 8 KB read from each log, about 24 KB written for each: both can't fit in 40 KB.
+        let built = build_bundle(&inputs(&paths, Vec::new()), &limits).unwrap();
+        assert!(
+            built.zip_bytes.len() as u64 <= limits.max_bytes,
+            "{}",
+            built.zip_bytes.len()
         );
+        assert_eq!(
+            skipped_with(&built.zip_bytes, "over_total_cap"),
+            ["<state>/logs/node.jsonl"]
+        );
+        assert!(entry_text(&built.zip_bytes, "logs/daemon.jsonl").contains('\u{FFFD}'));
         remove_root(&paths);
     }
 
@@ -1346,5 +1600,20 @@ mod tests {
 
     fn manifest_of(zip: &[u8]) -> Value {
         serde_json::from_str(&entry_text(zip, MANIFEST_ENTRY)).unwrap()
+    }
+
+    /// The manifest's skipped sources with one reason, in its order.
+    fn skipped_with(zip: &[u8], reason: &str) -> Vec<String> {
+        manifest_of(zip)["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["reason"] == reason)
+            .map(|item| item["source"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
     }
 }
