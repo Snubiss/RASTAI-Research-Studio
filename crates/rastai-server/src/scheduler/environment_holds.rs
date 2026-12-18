@@ -130,8 +130,22 @@ async fn pass_hardware<'a>(
     node_id: &str,
     pass: &'a mut PassEnvironments,
 ) -> Option<&'a GetHardwareResponse> {
+    pass_answer(node_id, pass, || get_hardware_on_node(server, node_id)).await
+}
+
+/// `pass_hardware` with the call given, so a test can count the calls: `ask` runs only for a node the pass hasn't
+/// asked yet. A failed call is remembered too (as None, logged once), so the pass doesn't ask that node again.
+async fn pass_answer<'a, Ask, Answer>(
+    node_id: &str,
+    pass: &'a mut PassEnvironments,
+    ask: Ask,
+) -> Option<&'a GetHardwareResponse>
+where
+    Ask: FnOnce() -> Answer,
+    Answer: std::future::Future<Output = Result<GetHardwareResponse, Diagnostic>>,
+{
     if !pass.answers.contains_key(node_id) {
-        let answer = match get_hardware_on_node(server, node_id).await {
+        let answer = match ask().await {
             Ok(answer) => Some(answer),
             Err(problem) => {
                 log_warn(
@@ -233,6 +247,33 @@ mod tests {
         let mixed = answer("cuda13", &[("cpu", true), ("cuda13", false)]);
         assert_eq!(environment_look(&spec(""), &mixed), hold("cuda13"));
         assert_eq!(environment_look(&spec("cpu"), &mixed), EnvironmentLook::Launch);
+    }
+
+    // Review round 1 (M10): at most one GetHardware per node per pass, a failed one included.
+    #[tokio::test]
+    async fn a_pass_asks_each_node_once() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut pass = PassEnvironments::default();
+        let ask = || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(answer("cpu", &[("cpu", false)]))
+        };
+        for _ in 0..3 {
+            assert!(pass_answer("node_a", &mut pass, ask).await.is_some());
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let failing = || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(diagnostic("RRS-N2002", &[("node_id", "node_b")]))
+        };
+        for _ in 0..3 {
+            assert!(pass_answer("node_b", &mut pass, failing).await.is_none());
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a failed answer is kept too"
+        );
     }
 
     #[test]

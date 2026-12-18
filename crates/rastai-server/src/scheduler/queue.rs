@@ -21,6 +21,7 @@
 //! The job is the generated `JobSpec` (contracts 2.4 rule 3); there is no second job struct.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rastai_core::ids::{IdPrefix, new_id};
@@ -70,8 +71,11 @@ pub struct Scheduler {
     pub job_in_launch: std::sync::Mutex<String>,
     /// The queued jobs held for their environment (`RRS-H2006`), which `job.list` and `job.get` read.
     pub environment_holds: EnvironmentHolds,
-    /// The daemon's own `daemon_task` jobs: their loop's channel and their cancels.
+    /// The daemon's own `daemon_task` jobs: their loop's channel and their live installs.
     pub daemon_tasks: DaemonTasks,
+    /// Seconds between passes nobody woke: `SCHEDULER_TICK_SECONDS`, or a test's `DaemonOptions.scheduler_tick_seconds`
+    /// (a test that proves a wake sets it long, so only the wake can start the pass it waits for).
+    pub tick_seconds: AtomicU64,
 }
 
 pub fn new_scheduler() -> Scheduler {
@@ -84,6 +88,7 @@ pub fn new_scheduler() -> Scheduler {
         job_in_launch: std::sync::Mutex::new(String::new()),
         environment_holds: EnvironmentHolds::default(),
         daemon_tasks: new_daemon_tasks(),
+        tick_seconds: AtomicU64::new(SCHEDULER_TICK_SECONDS),
     }
 }
 
@@ -168,10 +173,14 @@ pub async fn run_scheduler(server: Arc<Server>) {
         launch_queued_jobs(&server).await;
         tokio::select! {
             () = server.scheduler.wake.notified() => {}
-            () = tokio::time::sleep(Duration::from_secs(SCHEDULER_TICK_SECONDS)) => {}
+            () = tokio::time::sleep(scheduler_tick(&server)) => {}
             () = wait_until_stopping(&mut shutdown) => return,
         }
     }
+}
+
+fn scheduler_tick(server: &Server) -> Duration {
+    Duration::from_secs(server.scheduler.tick_seconds.load(Ordering::Relaxed))
 }
 
 /// Every queued job whose node is connected and whose environment isn't held, oldest first. A job whose node isn't

@@ -1,5 +1,6 @@
 //! The daemon as a process of its own: the real `rastai serve --headless --port 0`, with `RASTAI_HOME` naming the
-//! scenario's folder (and `RASTAI_TEST_PAUSE_AT` when the row names a point). The row waits until it serves, and
+//! scenario's folder (and `RASTAI_TEST_PAUSE_AT` when the row names a point, `RASTAI_TEST_HF_HUB` for the fake Hub,
+//! `RASTAI_TEST_UV_BUNDLE` for a stand-in environment bundle). The row waits until it serves, and
 //! later waits for its pause, kills it or stops it cleanly with SIGTERM.
 //!
 //! The binary is the debug `rastai` next to this test binary's own folder, which `just test-crash` builds first; only
@@ -9,7 +10,7 @@
 //! it; the workers don't, which is what the scenario's own drop is for.
 
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::kill_matrix::commands::daemon_answers;
@@ -26,6 +27,9 @@ const HOME_VARIABLE: &str = "RASTAI_HOME";
 const PAUSE_VARIABLE: &str = "RASTAI_TEST_PAUSE_AT";
 /// The fake Hub's port, which a debug `rastai serve` sends every Hub request to (rastai-cli serve.rs; contracts 15.9).
 const HF_HUB_VARIABLE: &str = "RASTAI_TEST_HF_HUB";
+/// A folder with the environment bundle and a stand-in uv, which a debug `rastai serve`'s embedded node uses instead of
+/// the bundle beside the executable (rastai-cli serve.rs; contracts 15.9).
+const UV_BUNDLE_VARIABLE: &str = "RASTAI_TEST_UV_BUNDLE";
 const SET_FLAG: &str = "--set";
 const HF_CACHE_SETTING: &str = "hf.cache_dir";
 const KILL_TOOL: &str = "kill";
@@ -59,16 +63,32 @@ impl DaemonProcess {
     /// `start`, with `hub` (the fake Hub's port and the Hugging Face cache folder) sending every Hub request to the
     /// fake and every download into that folder.
     pub fn start_with_hub(scenario: &Scenario, pause_at: Option<&str>, hub: Option<&FakeHubTarget>) -> DaemonProcess {
-        let daemon = DaemonProcess::spawn(scenario, pause_at, hub);
-        let pid = daemon.process.id();
+        let daemon = DaemonProcess::spawn(scenario, pause_at, hub, None);
+        daemon.wait_until_serving(scenario);
+        daemon
+    }
+
+    /// `start`, with the embedded node's environment bundle and uv taken from `uv_bundle` (`envs/`, `uv-bin/uv`).
+    pub fn start_with_uv_bundle(scenario: &Scenario, uv_bundle: &Path) -> DaemonProcess {
+        let daemon = DaemonProcess::spawn(scenario, None, None, Some(uv_bundle));
+        daemon.wait_until_serving(scenario);
+        daemon
+    }
+
+    fn wait_until_serving(&self, scenario: &Scenario) {
+        let pid = self.process.id();
         scenario.wait_until("the daemon to serve daemon.sock", || {
             assert!(!has_exited(pid), "the daemon exited\n{}", scenario.describe());
             daemon_answers(&scenario.paths)
         });
-        daemon
     }
 
-    fn spawn(scenario: &Scenario, pause_at: Option<&str>, hub: Option<&FakeHubTarget>) -> DaemonProcess {
+    fn spawn(
+        scenario: &Scenario,
+        pause_at: Option<&str>,
+        hub: Option<&FakeHubTarget>,
+        uv_bundle: Option<&Path>,
+    ) -> DaemonProcess {
         let output = OpenOptions::new()
             .create(true)
             .append(true)
@@ -80,6 +100,7 @@ impl DaemonProcess {
             .env(HOME_VARIABLE, &scenario.folder)
             .env_remove(PAUSE_VARIABLE)
             .env_remove(HF_HUB_VARIABLE)
+            .env_remove(UV_BUNDLE_VARIABLE)
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
             .stderr(output);
@@ -91,6 +112,9 @@ impl DaemonProcess {
             command
                 .env(HF_HUB_VARIABLE, hub.port.to_string())
                 .args([SET_FLAG, &cache_setting]);
+        }
+        if let Some(folder) = uv_bundle {
+            command.env(UV_BUNDLE_VARIABLE, folder);
         }
         DaemonProcess {
             process: command.spawn().unwrap(),
