@@ -224,10 +224,10 @@ python/rastai_models/
       latent_cache.py           LatentCache for MLA layers
       cache_set.py              build_caches(): the right cache per layer from the model's traits
     families/
-      family.py                 Family base class
+      family.py                 Family base class, config field readers, the decoder spec parts families share
       registry.py               FAMILIES list and find_family(config)
       gemma3.py                 Gemma 3 text: config fields, (1 + weight) norms, embedding scale, softcap, names
-      llama.py                  Llama 2/3.x
+      llama.py                  Llama 2/3.x: one pre-norm decoder_layer body, GQA, llama3 RoPE scaling, (un)tied head
       qwen.py                   Qwen2, Qwen2.5, Qwen3 dense
       mistral.py
       gpt2.py                   transposed Conv1D weights converted at load
