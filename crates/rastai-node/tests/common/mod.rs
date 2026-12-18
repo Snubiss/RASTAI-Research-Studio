@@ -352,6 +352,8 @@ pub fn paired_daemon_handshake(folder: &Path, hub_socket_path: &Path) -> Handsha
 #[derive(Default)]
 struct SecretScript {
     answer: Option<SecretAnswer>,
+    /// The calls, counted from 0, that fail as unavailable whatever the answer.
+    failing_calls: Vec<usize>,
     requests: Vec<GetSecretRequest>,
 }
 
@@ -408,7 +410,11 @@ impl NodeHubService for FakeHubService {
 
     async fn get_secret(&self, request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
         let mut script = self.secrets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let call_number = script.requests.len();
         script.requests.push(request.into_inner());
+        if script.failing_calls.contains(&call_number) {
+            return Err(Status::unavailable("the test hub is busy"));
+        }
         let Some(answer) = script.answer.clone() else {
             return Err(Status::unimplemented("the test hub holds no secrets"));
         };
@@ -453,6 +459,15 @@ impl FakeHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .answer = Some(answer);
+    }
+
+    /// The `GetSecret` calls `call_numbers` (counted from 0) fail as unavailable.
+    #[allow(dead_code)]
+    pub fn fail_get_secret_calls(&self, call_numbers: &[usize]) {
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failing_calls = call_numbers.to_vec();
     }
 
     /// Every `GetSecret` request so far, oldest first.

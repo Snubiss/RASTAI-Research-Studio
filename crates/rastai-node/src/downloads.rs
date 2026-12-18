@@ -58,7 +58,7 @@ pub const HF_HUB_OFFLINE_VARIABLE: &str = "HF_HUB_OFFLINE";
 /// The words huggingface_hub accepts as "on" in HF_HUB_OFFLINE.
 const OFFLINE_WORDS: &[&str] = &["1", "on", "yes", "true"];
 /// The note of a file that waited for another program's lock (contracts 10.3).
-const WAITING_FOR_LOCK_CODE: &str = "RRS-N3010";
+pub(crate) const WAITING_FOR_LOCK_CODE: &str = "RRS-N3010";
 /// The most redirects one request follows. The Hub answers a file with one redirect to its CDN, so this is generous.
 pub(crate) const HF_REDIRECT_LIMIT: u32 = 5;
 /// Progress is published at the start, at the end, and once per this many bytes between them. One event per HTTP
