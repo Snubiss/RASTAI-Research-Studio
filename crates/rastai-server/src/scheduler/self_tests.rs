@@ -40,11 +40,13 @@ pub struct AutomaticSelfTests {
     jobs_by_node: Mutex<HashMap<String, String>>,
 }
 
-/// The self-test a submit answers with: the job and its run.
+/// The self-test a submit answers with: the job and its run, and whether this call submitted it (false when it is
+/// the node's live one, which another call made).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestJob {
     pub job_id: String,
     pub run_id: String,
+    pub submitted: bool,
 }
 
 /// The node's live self-test, or a new one submitted (see the top). `project_id` is the caller's project, empty
@@ -59,6 +61,7 @@ pub async fn submit_self_test(
         return Ok(SelfTestJob {
             job_id: live.job_id,
             run_id: live.run_id,
+            submitted: false,
         });
     }
     let run_id = new_id(IdPrefix::Run).map_err(|error| core_failure(&error))?;
@@ -74,11 +77,15 @@ pub async fn submit_self_test(
         seed: None,
     };
     let job_id = submit_job(server, spec, node_id, Some(run)).await?;
-    Ok(SelfTestJob { job_id, run_id })
+    Ok(SelfTestJob {
+        job_id,
+        run_id,
+        submitted: true,
+    })
 }
 
 /// The node's `doctor_selftest` row that isn't final, if any: the daemon's own view (contracts 6.7).
-fn live_self_test(server: &Server, node_id: &str) -> Result<Option<JobRow>, Vec<Diagnostic>> {
+pub fn live_self_test(server: &Server, node_id: &str) -> Result<Option<JobRow>, Vec<Diagnostic>> {
     let filter = JobFilter {
         node_id: node_id.to_string(),
         ..JobFilter::default()
@@ -124,6 +131,11 @@ async fn run_automatic_self_test(server: &Server, node_id: &str) -> Result<(), V
         return Ok(());
     }
     let submitted = submit_self_test(server, node_id, "").await?;
+    // Only a job this run submitted is the automatic one: a live `system.doctor` job the user started (and may cancel)
+    // never bounds the automatic run.
+    if !submitted.submitted {
+        return Ok(());
+    }
     remember_automatic_run(server, node_id, &submitted.job_id);
     log_info(
         "the automatic self-test was submitted",
@@ -141,7 +153,7 @@ pub fn has_untested_gpu(profile: &HardwareProfile) -> bool {
 }
 
 /// True once this daemon's automatic run for the node ended `failed` or `cancelled`.
-fn automatic_run_is_bounded(server: &Server, node_id: &str) -> Result<bool, Vec<Diagnostic>> {
+pub fn automatic_run_is_bounded(server: &Server, node_id: &str) -> Result<bool, Vec<Diagnostic>> {
     let Some(job_id) = automatic_job_of(server, node_id) else {
         return Ok(false);
     };
@@ -163,7 +175,7 @@ fn automatic_job_of(server: &Server, node_id: &str) -> Option<String> {
 }
 
 /// Notes the node's newest automatic run; the bound reads how it ended.
-fn remember_automatic_run(server: &Server, node_id: &str, job_id: &str) {
+pub fn remember_automatic_run(server: &Server, node_id: &str, job_id: &str) {
     let mut jobs = lock_automatic(server);
     jobs.insert(node_id.to_string(), job_id.to_string());
 }

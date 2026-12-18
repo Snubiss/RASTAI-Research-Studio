@@ -25,9 +25,14 @@ mod on_linux {
     use rastai_proto::commands::v1::ExecuteResponse;
     use rastai_server::daemon::RunningDaemon;
     use rastai_server::nodes::node_links::{embedded_node_id, get_hardware_on_node, link_is_connected};
+    use rastai_server::scheduler::self_tests::{
+        automatic_run_is_bounded, live_self_test, remember_automatic_run, submit_self_test,
+    };
     use rastai_server::server_state::StartJobPause;
-    use rastai_store::index::reads::open_index_reader;
+    use rastai_store::index::reads::{list_table_rows, open_index_reader};
     use rastai_store::index::runs::{JobRow, RunRow, get_job, get_run};
+    use rastai_store::index::writes::IndexWrite;
+    use rastai_store::writer_thread::write_index;
     use serde_json::{Value, json};
     use tokio::sync::oneshot;
 
@@ -199,6 +204,96 @@ mod on_linux {
             answered.diagnostics
         );
         wait_for_job_end(&running, &paths, &started.job_id, &run_id).await;
+        stop_test_daemon(running).await;
+        remove_test_folder(&paths);
+    }
+
+    // ---- Without the cpu environment: the daemon's own rules ----
+
+    /// A node id the daemon doesn't know, so the scheduler never launches its rows: they stay as the test writes
+    /// them.
+    const UNCONNECTED_NODE: &str = "node_not_connected";
+
+    async fn set_job_state(running: &RunningDaemon, job_id: &str, state: &str) {
+        let row = JobRow {
+            state: state.to_string(),
+            ..job_row(running, job_id)
+        };
+        write_index(&running.server.store.index, IndexWrite::UpsertJob(row))
+            .await
+            .unwrap();
+    }
+
+    // A dry run asks the node and writes nothing: no job and no run (contracts 6.7; the crate rule on dry runs).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dry_run_writes_no_job_and_no_run() {
+        let paths = test_paths("dj-dry");
+        let running = start_test_daemon(&paths).await;
+        wait_for_embedded_node(&running).await;
+        let dry = doctor(&running, json!({}), true).await;
+        assert!(dry.ok, "{:?}", dry.diagnostics);
+        assert!(dry.job_id.is_empty());
+        {
+            let reader = open_index_reader(&running.server.store.index_readers).unwrap();
+            assert!(list_table_rows(&reader, "jobs").unwrap().is_empty());
+            assert!(list_table_rows(&reader, "runs").unwrap().is_empty());
+        }
+        let runs_folder = run_dir(&paths, "");
+        let run_folders = std::fs::read_dir(&runs_folder).map_or(0, |entries| entries.count());
+        assert_eq!(run_folders, 0, "a dry run makes no run folder");
+        stop_test_daemon(running).await;
+        remove_test_folder(&paths);
+    }
+
+    // A queued doctor_selftest row is live (6.7: "a job still queued in the daemon ... included"): a second submit
+    // answers with it and submits nothing, and says it didn't submit it. A final row is not live.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_self_test_is_live_and_a_second_submit_answers_it() {
+        let paths = test_paths("dj-queued");
+        let running = start_test_daemon(&paths).await;
+        let first = submit_self_test(&running.server, UNCONNECTED_NODE, "").await.unwrap();
+        assert!(first.submitted);
+        assert_eq!(job_row(&running, &first.job_id).state, "queued");
+        let live = live_self_test(&running.server, UNCONNECTED_NODE).unwrap().unwrap();
+        assert_eq!(live.job_id, first.job_id);
+        let second = submit_self_test(&running.server, UNCONNECTED_NODE, "").await.unwrap();
+        assert_eq!(second.job_id, first.job_id);
+        assert_eq!(second.run_id, first.run_id);
+        assert!(!second.submitted);
+        set_job_state(&running, &first.job_id, "failed").await;
+        assert!(live_self_test(&running.server, UNCONNECTED_NODE).unwrap().is_none());
+        stop_test_daemon(running).await;
+        remove_test_folder(&paths);
+    }
+
+    // The automatic run's bound (4.4; 14 row 30): once the automatic run this daemon submitted for a node ends failed
+    // or cancelled, no further one until the daemon restarts; one that succeeded or is still live doesn't bound it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_automatic_runs_bound_holds_after_it_failed_or_was_cancelled() {
+        let paths = test_paths("dj-bound");
+        let running = start_test_daemon(&paths).await;
+        let server = &running.server;
+        assert!(
+            !automatic_run_is_bounded(server, UNCONNECTED_NODE).unwrap(),
+            "nothing remembered yet"
+        );
+        let job = submit_self_test(server, UNCONNECTED_NODE, "").await.unwrap();
+        remember_automatic_run(server, UNCONNECTED_NODE, &job.job_id);
+        let cases = [
+            ("queued", false),
+            ("running", false),
+            ("succeeded", false),
+            ("failed", true),
+            ("cancelled", true),
+        ];
+        for (state, bounded) in cases {
+            set_job_state(&running, &job.job_id, state).await;
+            assert_eq!(
+                automatic_run_is_bounded(server, UNCONNECTED_NODE).unwrap(),
+                bounded,
+                "{state}"
+            );
+        }
         stop_test_daemon(running).await;
         remove_test_folder(&paths);
     }
