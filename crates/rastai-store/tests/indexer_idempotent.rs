@@ -9,13 +9,13 @@
 
 use std::collections::BTreeMap;
 
-use rastai_proto::common::v1::{Diagnostic, EventClass, JobState, NodeState, PluginState, RunState};
+use rastai_proto::common::v1::{Diagnostic, EventClass, JobState, NodeState, PluginState, RunState, SelfTestVerdict};
 use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::run_state_changed::State;
 use rastai_proto::events::v1::{
     ArtifactCreated, ArtifactParent, CheckpointSaved, CommandFinished, DiagnosticReported, DocumentChanged,
-    EventPayload, EventRecord, JobStateChanged, NodeStateChanged, PinChanged, PluginEventPayload, PluginStateChanged,
-    RunMetrics, RunStateChanged, RunTagsChanged,
+    EventPayload, EventRecord, GpuSelfTestBegun, JobStateChanged, NodeStateChanged, PinChanged, PluginEventPayload,
+    PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
 };
 use rastai_store::index::documents::{DocumentRow, get_document};
 use rastai_store::index::journal::{JournalStartedRow, get_journal};
@@ -955,6 +955,82 @@ fn a_run_log_may_carry_a_diagnostic() {
 
     // No rows, but the ack moves past it.
     assert_eq!(run_acked_sequence(&store), 1);
+    let mut rows_after = every_row(&store);
+    let mut expected = rows_before;
+    for tables in [&mut rows_after, &mut expected] {
+        tables.retain(|(table_name, _)| table_name != "runs");
+    }
+    assert_eq!(rows_after, expected);
+    runtime.block_on(close_store(store));
+    remove_test_folder(&paths);
+}
+
+fn self_test_records() -> Vec<EventRecord> {
+    vec![
+        record(
+            1,
+            RUN_ID,
+            "hardware.self_test_started",
+            Payload::HardwareSelfTestStarted(SelfTestStarted::default()),
+        ),
+        record(
+            2,
+            RUN_ID,
+            "hardware.gpu_self_test_begun",
+            Payload::HardwareGpuSelfTestBegun(GpuSelfTestBegun { gpu_index: 0 }),
+        ),
+        record(
+            3,
+            RUN_ID,
+            "hardware.gpu_self_tested",
+            Payload::HardwareGpuSelfTested(SelfTestVerdict {
+                gpu_index: 0,
+                usable: true,
+                diagnostic: None,
+            }),
+        ),
+    ]
+}
+
+// Only a `doctor_selftest` run's log may carry the self-test's records (contracts 7.1); in a train run's log each
+// one is refused with RRS-S2004 and changes nothing.
+#[test]
+fn a_train_runs_log_can_not_carry_the_self_tests_records() {
+    let paths = test_paths("indexer-self-test-elsewhere");
+    let runtime = runtime();
+    let store = open_store(&paths).unwrap();
+    write_starting_rows(&runtime, &store);
+    for refused in self_test_records() {
+        let sequence = refused.sequence;
+        let mut batch: Vec<EventRecord> = (1..sequence)
+            .map(|earlier| run_state(earlier, RunState::Running))
+            .collect();
+        batch.push(refused);
+        assert_run_batch_refused(&runtime, &store, batch, sequence);
+    }
+    runtime.block_on(close_store(store));
+    remove_test_folder(&paths);
+}
+
+// In a doctor_selftest run's log they are taken, and nothing is indexed from them: only the ack moves.
+#[test]
+fn a_doctor_selftest_runs_log_carries_them_and_nothing_is_indexed() {
+    let paths = test_paths("indexer-self-test-own");
+    let runtime = runtime();
+    let store = open_store(&paths).unwrap();
+    write_starting_rows(&runtime, &store);
+    let doctor_run = RunRow {
+        kind: "doctor_selftest".to_string(),
+        ..get_run(&open_index_reader(&store.index_readers).unwrap(), RUN_ID)
+            .unwrap()
+            .unwrap()
+    };
+    runtime
+        .block_on(write_index(&store.index, IndexWrite::UpsertRun(doctor_run)))
+        .unwrap();
+    let rows_before = every_row(&store);
+    apply_run_batch(&runtime, &store, self_test_records());
+    assert_eq!(run_acked_sequence(&store), 3);
     let mut rows_after = every_row(&store);
     let mut expected = rows_before;
     for tables in [&mut rows_after, &mut expected] {

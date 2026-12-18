@@ -41,6 +41,7 @@ use crate::events::daemon_events::record_daemon_event;
 use crate::indexing::run_tail::{spawn_run_tail, start_run_tails};
 use crate::nodes::node_links::{list_jobs_on_node, run_event_source};
 use crate::scheduler::queue::wake_scheduler;
+use crate::scheduler::self_tests::start_automatic_self_test;
 use crate::server_state::Server;
 
 const JOB_STATE_CHANGED_EVENT: &str = "job.state_changed";
@@ -82,7 +83,11 @@ pub async fn reconcile_node(server: &Arc<Server>, node_id: &str) {
     let listed = list_jobs_on_node(server, node_id).await;
     tail_open_runs(server, node_id);
     match listed {
-        Ok(jobs) => apply_job_snapshot(server, node_id, &jobs, SnapshotScope::EveryJob).await,
+        Ok(jobs) => {
+            apply_job_snapshot(server, node_id, &jobs, SnapshotScope::EveryJob).await;
+            // Once per connection, once the node's job list is recorded (contracts 4.4, "The automatic run").
+            start_automatic_self_test(server, node_id);
+        }
         Err(problem) => log_warn(
             "a node's jobs couldn't be listed; the next heartbeat brings them",
             &[("node_id", node_id), ("code", &problem.code)],

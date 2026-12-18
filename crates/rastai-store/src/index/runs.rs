@@ -40,6 +40,7 @@ const NO_LIMIT: i64 = -1;
 // The ack only moves forward, like log_cursors: a late write for an older batch leaves it where it is.
 const SET_RUN_ACKED_SEQUENCE: &str = "UPDATE runs SET acked_sequence = MAX(acked_sequence, ?2) WHERE run_id = ?1";
 const SELECT_RUN_ACKED_SEQUENCE: &str = "SELECT acked_sequence FROM runs WHERE run_id = ?1";
+const SELECT_RUN_KIND: &str = "SELECT kind FROM runs WHERE run_id = ?1";
 const SET_RUN_STATE: &str = "UPDATE runs SET state = ?2, finished_unix_ms = ?3 WHERE run_id = ?1";
 const SET_RUN_PINNED: &str = "UPDATE runs SET pinned = ?2 WHERE run_id = ?1";
 // A job the daemon never recorded (a rebuild has no jobs rows to start from) gets the record's run and '' for the
@@ -211,6 +212,16 @@ pub(crate) fn read_run_acked_sequence(
     let rows = query_rows_in_transaction(transaction, SELECT_RUN_ACKED_SEQUENCE, &[text_value(run_id)])?;
     match rows.first() {
         Some(row) => Ok(Some(read_unsigned(row, 0)?)),
+        None => Ok(None),
+    }
+}
+
+/// The run's `kind` (`train`, `doctor_selftest`), None when there is no row: the indexer refuses the self-test's
+/// records in any other run's log (contracts 7.1).
+pub(crate) fn read_run_kind(transaction: &SqliteTransaction<'_>, run_id: &str) -> Result<Option<String>, StoreError> {
+    let rows = query_rows_in_transaction(transaction, SELECT_RUN_KIND, &[text_value(run_id)])?;
+    match rows.first() {
+        Some(row) => Ok(Some(read_text(row, 0)?)),
         None => Ok(None),
     }
 }

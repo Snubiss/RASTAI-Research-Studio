@@ -34,7 +34,7 @@ const CANCEL_SIGNAL_NAME: &str = "CANCEL";
 const JOB_ENDED_REASON: &str = "the job has already ended";
 /// The command that starts each job kind (contracts 6.4). Cancelling a job needs that command's scope too. A kind
 /// not listed here is one no command of this build starts, so only a caller with `system.admin` may cancel it.
-const STARTING_COMMANDS: &[(&str, &str)] = &[("train", "train.start")];
+const STARTING_COMMANDS: &[(&str, &str)] = &[("train", "train.start"), ("doctor_selftest", "system.doctor")];
 
 /// The jobs that match the filter, newest first.
 pub(crate) async fn list(
