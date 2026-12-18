@@ -46,6 +46,13 @@ UNNAMED_MODEL = "This model"
 # The largest real decoders have about a hundred layers (Gemma 3 27B 62, Llama 3.1 405B 126). A config asking for
 # thousands would build a spec of thousands of nodes before any weight is read, so the count is capped well above them.
 MAX_LAYER_COUNT = 1024
+# Real heads are 64 to 256 values wide. Compiling an attention op builds its RoPE frequencies, head_dim / 2 values, on
+# the CPU even for a model compiled on the meta device, so an unbounded head_dim from a hostile config would allocate
+# gigabytes before any weight is read; the size is capped far above every real model instead. Contracts 5.3 caps the
+# attention op's head_dim at the same number (MAX_HEAD_DIM in crates/rastai-formats/src/documents/model_ops.rs); no
+# constant reaches Python from there, so it is mirrored here to refuse the config field by name (RRS-M1004) before a
+# spec is built. tests/test_families.py checks the two agree.
+MAX_HEAD_DIM = 4096
 # A Hugging Face config names its weights' dtype under torch_dtype (or dtype, transformers 5); the spec's defaults
 # keep it as a number format. Anything else is bf16, the dtype the decoder families publish their weights in.
 CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
@@ -231,6 +238,16 @@ def read_layer_count(config: dict) -> int:
     if layer_count > MAX_LAYER_COUNT:
         raise config_unreadable(f"num_hidden_layers is {layer_count}, more than the {MAX_LAYER_COUNT} layers allowed")
     return layer_count
+
+
+def checked_head_dim(head_dim: int) -> int:
+    """A head size the attention op can rotate and the compiler can build cheaply: even (RoPE turns pairs of values,
+    and contracts 5.3 refuses an odd one in the spec too) and at most MAX_HEAD_DIM. RRS-M1004 otherwise."""
+    if head_dim % 2 != 0:
+        raise config_unreadable(f"the head size (head_dim) is {head_dim}, not an even number: RoPE rotates pairs")
+    if head_dim > MAX_HEAD_DIM:
+        raise config_unreadable(f"the head size (head_dim) is {head_dim}, more than the {MAX_HEAD_DIM} allowed")
+    return head_dim
 
 
 def read_rope_type(rope_scaling: dict) -> object:
