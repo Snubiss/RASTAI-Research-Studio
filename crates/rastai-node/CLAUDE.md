@@ -17,8 +17,11 @@ The node agent. It runs embedded in the daemon (its own tokio runtime, serving `
 - **uv runs only in `environments.rs`.** A fixed argument list, `env_clear` plus an allowlist, its own process group
   (killed when the `EnsureEnvironment` call is dropped, or by the next ensure from the sync record after a kill -9),
   untrusted output read a bounded line at a time, the disk check before uv and the `.rastai-ready` marker written
-  last. A folder without the marker is never a job's environment, and a uv-named folder (`<id>-<12 hex>`) is one only
-  with its own marker, whoever lists it (`is_usable_named_environment`, the one rule the daemon asks too). A sync
+  last. A folder without the marker is never a job's environment. Which folder runs an id's jobs is one rule for the
+  node and the daemon (contracts 4.4, M2-19): the uv folder of the bundle's current lock when its marker holds that
+  lock, else a developer-named folder (the first by name), else none (`environment_folder`); a uv-named folder
+  (`<id>-<12 hex>`) of any other lock is never used or listed, even with its own marker (`is_usable_named_environment`
+  is false for every uv-shaped name), and `GetHardware` lists exactly that folder per id (`list_environments`). A sync
   record's group is killed only when its pid is above 1, leads its group and isn't in the node's own group
   (`leads_own_group`, as `recorded_process`). The tests use a stand-in uv (`tests/environments.rs`).
 - **Locks are short.** Each table in `NodeState` has its own `std::sync::Mutex`, taken by a small function that

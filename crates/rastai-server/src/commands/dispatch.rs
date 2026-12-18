@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::commands::arguments::invalid_arguments;
 use crate::commands::context::CommandContext;
 use crate::commands::handlers::{
-    command, doctor, job, model, model_inspect, node, plugin, settings, system, token, train,
+    command, doctor, job, model, model_inspect, node, plugin, settings, system, system_env, token, train,
 };
 
 const CODE_UNKNOWN_COMMAND: &str = "RRS-C0001";
@@ -76,12 +76,13 @@ pub async fn dispatch(context: &CommandContext<'_>, arguments_json: &str) -> Res
         "plugin.list" => plugin::list(context, typed_arguments(command_id, arguments_json)?).await,
         // The M2 commands are honest L0 stubs until their handlers land (ADR-0017, plan M2-12).
         "system.doctor" => doctor::doctor(context, typed_arguments(command_id, arguments_json)?).await,
-        "system.hardware" | "system.env.list" | "system.env.install" | "system.bundle" => not_yet_available(context),
+        "system.bundle" => not_yet_available(context),
         _ => dispatch_secrets_jobs_and_nodes(context, arguments_json).await,
     }
 }
 
-/// The rest of `dispatch`: the secret and Hugging Face commands, then `dispatch_jobs_models_and_nodes`. Three matches
+/// The rest of `dispatch`: the secret, Hugging Face, hardware and environment commands, then
+/// `dispatch_jobs_models_and_nodes`. Three matches
 /// in a row, each id in one of them, because one match of every arm is past clippy's cognitive-complexity limit
 /// (ADR-0023).
 async fn dispatch_secrets_jobs_and_nodes(
@@ -95,6 +96,9 @@ async fn dispatch_secrets_jobs_and_nodes(
         "secret.list" => system::secret_list(context, typed_arguments(command_id, arguments_json)?).await,
         "hf.login" => system::hf_login(context, typed_arguments(command_id, arguments_json)?).await,
         "hf.license.check" => system::hf_license_check(context, typed_arguments(command_id, arguments_json)?).await,
+        "system.hardware" => system_env::hardware(context, typed_arguments(command_id, arguments_json)?).await,
+        "system.env.list" => system_env::env_list(context, typed_arguments(command_id, arguments_json)?).await,
+        "system.env.install" => system_env::env_install(context, typed_arguments(command_id, arguments_json)?).await,
         _ => dispatch_jobs_models_and_nodes(context, arguments_json).await,
     }
 }

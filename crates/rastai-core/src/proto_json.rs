@@ -11,7 +11,8 @@
 //! are a final download's `last_error` and `download_finished` in its `job.json`, which a restarted node lists
 //! (contracts 4.4, 8.4). `hardware_profile_from_json` and `hardware_fingerprint_to_json` (M2-20) are the node's
 //! `hardware_profile.json` (contracts 4.4): the profile read back at the node's start, the self-test's fingerprint
-//! written beside it.
+//! written beside it. `environment_info_to_json` (M2-19 part B) is each entry of `system.env.list`'s result
+//! (contracts 6.6).
 //! `tests/proto_json_golden.rs` checks them against the golden messages in `fixtures/proto-golden/`. The
 //! `SamplingSettings` pair joins with the first code that reads it.
 //!
@@ -28,7 +29,7 @@ use rastai_proto::common::v1::{
     ResourceRequest, SelfTestVerdict, Severity,
 };
 use rastai_proto::events::v1::DownloadFinished;
-use rastai_proto::node::v1::{JobKind, JobSpec};
+use rastai_proto::node::v1::{EnvironmentInfo, JobKind, JobSpec};
 use serde_json::{Map, Value};
 
 /// A protobuf JSON object, the decode side's view of one message.
@@ -274,6 +275,30 @@ pub fn download_finished_from_json(value: &Value) -> Option<DownloadFinished> {
 /// The name a `Severity` number has in the .proto, such as `SEVERITY_ERROR`; None for a number it doesn't have.
 fn severity_name(severity: i32) -> Option<&'static str> {
     Severity::try_from(severity).ok().map(|value| value.as_str_name())
+}
+
+/// A node's `EnvironmentInfo` as protobuf JSON: one entry of `system.env.list` (contracts 6.6).
+pub fn environment_info_to_json(info: &EnvironmentInfo) -> Value {
+    let EnvironmentInfo {
+        environment_id,
+        lock_hash,
+        path,
+        python_version,
+        torch_version,
+        size_bytes,
+        ready,
+        expected_download_bytes,
+    } = info;
+    let mut object = Map::new();
+    put_text(&mut object, "environment_id", environment_id);
+    put_text(&mut object, "lock_hash", lock_hash);
+    put_text(&mut object, "path", path);
+    put_text(&mut object, "python_version", python_version);
+    put_text(&mut object, "torch_version", torch_version);
+    put_u64(&mut object, "size_bytes", *size_bytes);
+    put_bool(&mut object, "ready", *ready);
+    put_u64(&mut object, "expected_download_bytes", *expected_download_bytes);
+    Value::Object(object)
 }
 
 /// A node's `NodeTelemetry` as protobuf JSON.

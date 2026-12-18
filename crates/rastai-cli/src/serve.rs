@@ -25,6 +25,7 @@ pub async fn run_serve(paths: &DataPaths, flags: &ServeFlags, set_flags: &[Strin
         set_flags: set_flags.to_vec(),
         open_browser: !flags.headless,
         hf_hub: test_hf_hub(),
+        uv_environments: None,
     };
     if options.open_browser {
         tokio::spawn(open_browser_when_healthy(paths.clone()));

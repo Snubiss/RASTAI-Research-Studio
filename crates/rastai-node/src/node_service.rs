@@ -22,7 +22,7 @@ use tonic::codegen::tokio_stream::StreamExt;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-use crate::environments::ensure_environment;
+use crate::environments::{ensure_environment, list_environments};
 use crate::error::{NodeError, node_error_diagnostic};
 use crate::handshake::answer_handshake;
 use crate::jobs::supervisor::{list_jobs, signal_job, start_job};
@@ -58,8 +58,8 @@ impl NodeService for NodeServiceHandler {
         let response = GetHardwareResponse {
             hardware: Some(current_hardware(&self.state)),
             telemetry: Some(current_telemetry(&self.state)),
-            // The node's environments join with M2-19's code (contracts 4.4); none are listed until then.
-            environments: Vec::new(),
+            // One entry per environment id, the folder its jobs would run in (contracts 4.4, M2-19).
+            environments: list_environments(&self.state).await,
         };
         Ok(Response::new(response))
     }

@@ -12,14 +12,14 @@ use std::path::Path;
 
 use rastai_core::proto_json::{
     diagnostic_from_json, diagnostic_to_json, download_finished_from_json, download_finished_to_json,
-    hardware_fingerprint_to_json, hardware_profile_from_json, hardware_profile_to_json, job_spec_from_json,
-    job_spec_to_json, node_telemetry_to_json,
+    environment_info_to_json, hardware_fingerprint_to_json, hardware_profile_from_json, hardware_profile_to_json,
+    job_spec_from_json, job_spec_to_json, node_telemetry_to_json,
 };
 use rastai_proto::common::v1::{
     Diagnostic, GpuInfo, GpuTelemetry, HardwareFingerprint, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram,
     ResourceRequest, SelfTestVerdict, Severity,
 };
-use rastai_proto::node::v1::{JobKind, JobSpec};
+use rastai_proto::node::v1::{EnvironmentInfo, JobKind, JobSpec};
 use serde_json::{Value, json};
 
 const JOB_SPEC_GOLDEN: &str = "fixtures/proto-golden/node/JobSpec.json";
@@ -29,6 +29,7 @@ const HARDWARE_FINGERPRINT_GOLDEN: &str = "fixtures/proto-golden/common/Hardware
 const DRIVER: &str = "580.82.09";
 const DIAGNOSTIC_GOLDEN: &str = "fixtures/proto-golden/common/Diagnostic.json";
 const DOWNLOAD_FINISHED_GOLDEN: &str = "fixtures/proto-golden/events/DownloadFinished.json";
+const ENVIRONMENT_INFO_GOLDEN: &str = "fixtures/proto-golden/node/EnvironmentInfo.json";
 
 fn golden_json(golden: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(golden);
@@ -314,4 +315,30 @@ fn the_diagnostic_and_download_finished_goldens_read_and_write_back() {
     assert_eq!(finished.diagnostic.as_ref().unwrap().code, "RRS-N3010");
     assert_eq!(download_finished_to_json(&finished), finished_golden);
     assert!(download_finished_from_json(&json!("not an object")).is_none());
+}
+
+// `system.env.list` writes each entry in the mapping (M2-19 part B): the golden message writes its golden, and an
+// entry that isn't ready leaves its empty fields and `ready` out.
+#[test]
+fn the_environment_info_golden_writes_its_json_golden() {
+    let info = EnvironmentInfo {
+        environment_id: "cuda13".to_string(),
+        lock_hash: "blake3:a76c73298caa55e868782537caf9ea82e9b405937d255601e006956bb886b133".to_string(),
+        path: "/home/user/.local/share/rastai/envs/cuda13-a76c73298caa/".to_string(),
+        python_version: "3.12.11".to_string(),
+        torch_version: "2.8.0+cu130".to_string(),
+        size_bytes: 5_584_123_904,
+        ready: true,
+        expected_download_bytes: 5_529_563_136,
+    };
+    assert_eq!(environment_info_to_json(&info), golden_json(ENVIRONMENT_INFO_GOLDEN));
+    let missing = EnvironmentInfo {
+        environment_id: "cpu".to_string(),
+        expected_download_bytes: 7,
+        ..EnvironmentInfo::default()
+    };
+    assert_eq!(
+        environment_info_to_json(&missing),
+        json!({"environment_id": "cpu", "expected_download_bytes": "7"})
+    );
 }

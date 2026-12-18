@@ -36,7 +36,7 @@ use rastai_core::settings::{
 };
 use rastai_diag::diagnostic::Diagnostic;
 use rastai_diag::logger::{LogLevel, LoggerSettings, init_logger, log_diagnostic, log_info, log_warn};
-use rastai_node::environments::is_usable_named_environment;
+use rastai_node::environments::{EnvironmentOptions, is_usable_named_environment};
 use rastai_node::error::node_error_diagnostic;
 use rastai_node::handshake::pin_daemon_key;
 use rastai_node::hardware::system_hardware_sources;
@@ -66,6 +66,7 @@ use crate::nodes::node_links::{
 use crate::plugin_host::discovery::discover_plugins;
 use crate::plugin_host::lifecycle::revoke_tokens_of_gone_plugins;
 use crate::plugin_host::load::load_all_plugins;
+use crate::scheduler::daemon_tasks::{fail_leftover_daemon_tasks, run_daemon_tasks};
 use crate::scheduler::queue::run_scheduler;
 use crate::server_state::{Server, ServerParts, build_server};
 use crate::shutdown::{stop_on_signals, wait_for_shutdown};
@@ -119,6 +120,10 @@ pub struct DaemonOptions {
     /// Where the daemon and its embedded node reach the Hugging Face Hub; None is huggingface.co. Only tests set it,
     /// to the fake Hub (`fixtures/hf-server/fake_hub.rs`); no flag or setting does.
     pub hf_hub: Option<HttpTarget>,
+    /// Where the embedded node finds the bundle's environment projects and uv; None is the product's, beside the
+    /// executable. Only tests set it, to a bundle with a stand-in uv (`tests/system_commands.rs`); no flag or setting
+    /// does.
+    pub uv_environments: Option<EnvironmentOptions>,
 }
 
 /// A started daemon: serving, and holding the lock until `wait_for_shutdown` releases it.
@@ -164,7 +169,7 @@ pub async fn start_daemon(paths: DataPaths, options: &DaemonOptions) -> Result<R
     let owner_token_hash = ensure_owner_token(&paths)?; // RRS-C1008, RRS-C1010: before any database or listener
     let store = open_store(&paths)?; // migrations, writer thread
     let identity = load_or_create_identity(&daemon_key_path(&paths))?; // RRS-N0006
-    let embedded_node = start_embedded_node(&paths, &settings.resolved, &identity, options.hf_hub.as_ref())?;
+    let embedded_node = start_embedded_node(&paths, &settings.resolved, &identity, options)?;
     let auth = new_auth_state(owner_token_hash, &daemon_id_prefix(&identity));
     load_scoped_tokens(&store, &auth)?;
     let preferred_port = preferred_port(options, &settings.resolved);
@@ -182,6 +187,7 @@ pub async fn start_daemon(paths: DataPaths, options: &DaemonOptions) -> Result<R
     use_hub_of_options(&server, options);
     replay_daemon_log(&server).await?; // index the daemon-log records after the cursor, before anything is served
     close_interrupted_commands(&server.store).await?; // RRS-C0005 on the rows a crash left unfinished
+    fail_leftover_daemon_tasks(&server).await; // RRS-J3005: before the scheduler's first pass (contracts 4.4)
     discover_plugins(&server)?; // manifests and saved states only; nothing starts
     let mut serve_tasks = vec![serve_node_hub(&server)?]; // node-hub.sock, which the handshake names
     connect_to_node(&server).await; // handshake, ListJobs, the run tails; the watch retries a failure
@@ -207,7 +213,7 @@ fn start_embedded_node(
     paths: &DataPaths,
     settings: &ResolvedSettings,
     identity: &NodeIdentity,
-    hf_hub: Option<&HttpTarget>,
+    daemon_options: &DaemonOptions,
 ) -> Result<EmbeddedNode, ServerError> {
     let node_identity = load_or_create_identity(&node_key_path(paths))?;
     let node_id = node_id_from_public_key(&public_key_bytes(&node_identity));
@@ -218,7 +224,7 @@ fn start_embedded_node(
         paths: paths.clone(),
         settings: node_settings(settings),
         hardware_sources: system_hardware_sources(),
-        jobs: job_options_with_hub(local_environments(paths), hf_hub),
+        jobs: embedded_job_options(local_environments(paths), daemon_options),
     };
     let (stop, stopped) = oneshot::channel();
     let thread = spawn_node_thread(options, stopped);
@@ -227,6 +233,16 @@ fn start_embedded_node(
         stop: Some(stop),
         thread,
     })
+}
+
+/// The embedded node's job options, with the Hub of `DaemonOptions.hf_hub` and the bundle of
+/// `DaemonOptions.uv_environments` when a test named them.
+fn embedded_job_options(environments: Vec<JobEnvironment>, daemon_options: &DaemonOptions) -> JobOptions {
+    let mut options = job_options_with_hub(environments, daemon_options.hf_hub.as_ref());
+    if let Some(uv_environments) = &daemon_options.uv_environments {
+        options.uv_environments = uv_environments.clone();
+    }
+    options
 }
 
 /// The embedded node's job options, with the Hub of `DaemonOptions.hf_hub` when a test named one.
@@ -268,9 +284,11 @@ pub async fn stop_embedded_node(mut node: EmbeddedNode) {
 }
 
 /// Named environments for the embedded node, one per id from the folders of `<data>/envs/`: how a developer links the
-/// cpu environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`). A folder is listed only when the node would use it
-/// (`is_usable_named_environment`, the node's one rule): a uv-named folder without its own marker isn't an environment,
-/// so it never hides a developer's folder of the same id. The node still prefers its own ready uv environment.
+/// cpu environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`), the first by name. A folder is listed only when the
+/// node would use it (`is_usable_named_environment`, the node's one rule of contracts 4.4, "Which folder runs an id's
+/// jobs"): only a developer-named folder is, never a uv-shaped `<id>-<12 hex>` one, marked or not, so neither a folder
+/// a sync left nor an older lock's hides a developer's folder or runs a job. The node finds its own uv folder of the
+/// bundle's current lock itself and prefers it.
 fn local_environments(paths: &DataPaths) -> Vec<JobEnvironment> {
     let Ok(entries) = std::fs::read_dir(environments_dir(paths)) else {
         return Vec::new();
@@ -367,11 +385,12 @@ async fn connect_to_node(server: &Arc<Server>) {
     }
 }
 
-/// The tasks that run while the daemon serves: the scheduler and the node links' watch. Each ends on the shutdown
-/// flag.
+/// The tasks that run while the daemon serves: the scheduler, the daemon tasks' loop and the node links' watch. Each
+/// ends on the shutdown flag.
 fn start_background_tasks(server: &Arc<Server>) -> Vec<JoinHandle<()>> {
     vec![
         tokio::spawn(run_scheduler(server.clone())),
+        tokio::spawn(run_daemon_tasks(server.clone())),
         tokio::spawn(watch_node_links(server.clone())),
     ]
 }
@@ -584,9 +603,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    // `<data>/envs/<environment_id>-<lock_hash12>/` (contracts 8.1): one environment per id, the first folder of it the
-    // node would use. A uv-named folder counts only with its own marker, so an unmarked `cpu-<hash12>` that sorts first
-    // doesn't hide the developer's `cpu-dev`.
+    // `<data>/envs/<environment_id>-<lock_hash12>/` (contracts 8.1): one environment per id, the first developer-named
+    // folder of it. A uv-named folder never counts (contracts 4.4, M2-19 part B; M2-16 counted one with its own
+    // marker), so an unmarked `cpu-<hash12>` that sorts first doesn't hide the developer's `cpu-dev`, and an older
+    // lock's marked `cuda13-<hash12>` isn't listed: the node lists its own uv folder of the current lock itself.
     #[test]
     fn each_environment_folder_names_its_environment() {
         let folder = temporary_folder("envs");
@@ -619,9 +639,8 @@ mod tests {
         std::fs::write(other_lock.join(READY_MARKER_FILE), marker("0123456789ab")).unwrap_or_default();
         let environments = local_environments(&paths);
         let ids: Vec<&str> = environments.iter().map(|known| known.environment_id.as_str()).collect();
-        assert_eq!(ids, ["cpu", "cuda13"]);
+        assert_eq!(ids, ["cpu"]);
         assert!(environments[0].folder.ends_with("cpu-dev"));
-        assert!(environments[1].folder.ends_with("cuda13-0123456789ab"));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

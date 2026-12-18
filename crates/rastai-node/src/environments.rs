@@ -19,6 +19,10 @@
 //! - **Untrusted text.** uv's stderr and the check's output are untrusted: lines are read with a length cap, cut to
 //!   printable characters before they reach a progress message or a diagnostic, and the check line must have exactly
 //!   its keys. `check_environment_output` is the fuzz target's entry (ADR-0037).
+//! - **Which folder runs an id's jobs** (M2-19, contracts 4.4): the uv folder of the bundle's current lock when its
+//!   marker holds that lock, else a developer-named folder (the first by name), else none (`environment_folder`).
+//!   `GetHardware` lists exactly that folder per id, or the id `ready` false with its lock and expected download
+//!   (`list_environments`). A uv-shaped folder of any other lock is never used and never listed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -48,6 +52,7 @@ use crate::jobs::signals::{
     signal_name, signal_process_group,
 };
 use crate::jobs::spawn::environment_python;
+use crate::jobs::supervisor::JobEnvironment;
 use crate::node::{NodeState, current_hardware};
 
 // ---- Environment ids and hardware rules (layout 7.6) ----
@@ -614,22 +619,78 @@ pub async fn ensure_environment(
     Ok(environment_info(&plan, &marker).await)
 }
 
-/// Every environment of the bundle that is ready on this node, for `system.env.list`.
+/// `GetHardwareResponse.environments` (contracts 4.4, "`EnsureEnvironment` from the daemon"): one entry per id, the
+/// folder `environment_folder` would run its jobs in. First each environment the bundle ships with a lock for a
+/// backend this hardware can use, by id: its ready uv folder, else its developer-named folder (`ready`, no lock
+/// hash), else `ready` false with its lock hash and expected download. Then, by id, each developer-named folder of an
+/// id not listed yet, `ready` true.
 pub async fn list_environments(state: &NodeState) -> Vec<EnvironmentInfo> {
-    let options = &state.job_options.uv_environments;
-    let Ok(catalog) = read_catalog(&options.projects_folder) else {
+    let mut listed = bundle_environments(state).await;
+    let mut named_ids: Vec<&String> = state
+        .job_options
+        .environments
+        .iter()
+        .map(|environment| &environment.environment_id)
+        .collect();
+    named_ids.sort();
+    named_ids.dedup();
+    for environment_id in named_ids {
+        if listed.iter().any(|info| &info.environment_id == environment_id) {
+            continue;
+        }
+        if let Some(folder) = developer_folder(&state.job_options.environments, environment_id) {
+            listed.push(named_environment_info(environment_id, &folder, 0));
+        }
+    }
+    listed
+}
+
+/// The entries of the bundle's environments this hardware can use, by id (see `list_environments`).
+async fn bundle_environments(state: &NodeState) -> Vec<EnvironmentInfo> {
+    let Ok(catalog) = read_catalog(&state.job_options.uv_environments.projects_folder) else {
         return Vec::new();
     };
-    let mut ready = Vec::new();
-    for environment_id in catalog.environments.keys() {
+    let usable = usable_environment_ids(&node_environment_choice(state));
+    let mut listed = Vec::new();
+    for environment_id in catalog.environments.keys().filter(|id| usable.contains(*id)) {
         let Ok(plan) = plan_for(state, &catalog, environment_id) else {
             continue;
         };
         if let Some(marker) = read_ready_marker(&plan.folder, &plan.lock_hash) {
-            ready.push(environment_info(&plan, &marker).await);
+            listed.push(environment_info(&plan, &marker).await);
+        } else if let Some(folder) = developer_folder(&state.job_options.environments, environment_id) {
+            listed.push(named_environment_info(
+                environment_id,
+                &folder,
+                plan.expected_download_bytes,
+            ));
+        } else {
+            listed.push(missing_environment_info(&plan));
         }
     }
-    ready
+    listed
+}
+
+/// A developer-named folder: ready as it is, with no lock of the bundle's.
+fn named_environment_info(environment_id: &str, folder: &Path, expected_download_bytes: u64) -> EnvironmentInfo {
+    EnvironmentInfo {
+        environment_id: environment_id.to_string(),
+        path: path_text(folder),
+        ready: true,
+        expected_download_bytes,
+        ..EnvironmentInfo::default()
+    }
+}
+
+/// An environment the bundle ships that no folder serves yet: what `system.env.install` would sync.
+fn missing_environment_info(plan: &EnvironmentPlan) -> EnvironmentInfo {
+    EnvironmentInfo {
+        environment_id: plan.environment_id.clone(),
+        lock_hash: plan.lock_hash.clone(),
+        ready: false,
+        expected_download_bytes: plan.expected_download_bytes,
+        ..EnvironmentInfo::default()
+    }
 }
 
 /// The folder of a ready environment with this id and the bundle's lock; None when there is none. The job supervisor
@@ -647,18 +708,42 @@ pub fn ready_environment(state: &NodeState, environment_id: &str) -> Option<(Pat
 }
 
 /// Whether a named environment folder (the daemon's list of `<data>/envs/`, the tests' folders) may run jobs: the one
-/// rule for both the node and the daemon (contracts 8.1). A folder named like a uv folder, `<environment id>-<12
-/// hex>`, is an environment only when its own marker holds a lock hash whose first 12 hex digits are its name's: a
-/// folder a killed or failed sync left, under this bundle's lock or an older one, never is. Any other name is a
-/// developer's folder (`cpu-dev`, linked to `.dev/envs/cpu`) and is taken as it is.
+/// rule for both the node and the daemon (contracts 4.4, "Which folder runs an id's jobs", M2-19). Only a developer's
+/// folder is: one whose name isn't uv-shaped (`cpu-dev`, linked to `.dev/envs/cpu`), taken as it is. A folder named
+/// like a uv folder, `<environment id>-<12 hex>`, never is, even with its own complete marker: the node's own uv
+/// folder of the bundle's current lock is found by `ready_environment_folder`, and any other is a folder a killed or
+/// failed sync left or one of an older bundle's lock, whose packages a job must not run on.
 pub fn is_usable_named_environment(folder: &Path) -> bool {
-    let Some(name_hash12) = uv_folder_hash12(folder) else {
-        return true;
-    };
-    let Some(marker) = read_marker_file(folder) else {
-        return false;
-    };
-    lock_hash12(&marker.lock_hash).as_deref() == Some(name_hash12.as_str())
+    uv_folder_hash12(folder).is_none()
+}
+
+/// The folder a job of this id runs in (contracts 4.4, "Which folder runs an id's jobs"): the node's uv folder of the
+/// bundle's current lock when its marker holds that lock; else a developer-named folder of the id, the first in byte
+/// order of the names when the starter named several; else None. `GetHardware` lists the same folder per id.
+pub fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
+    if let Some(folder) = ready_environment_folder(state, environment_id) {
+        return Some(folder);
+    }
+    developer_folder(&state.job_options.environments, environment_id)
+}
+
+/// The developer-named folder of an id that runs its jobs: the first by name, as bytes, among the usable ones.
+fn developer_folder(environments: &[JobEnvironment], environment_id: &str) -> Option<PathBuf> {
+    let mut folders: Vec<&PathBuf> = environments
+        .iter()
+        .filter(|environment| environment.environment_id == environment_id)
+        .map(|environment| &environment.folder)
+        .filter(|folder| is_usable_named_environment(folder))
+        .collect();
+    folders.sort_by(|left, right| folder_name_bytes(left).cmp(folder_name_bytes(right)));
+    folders.first().map(|folder| (*folder).clone())
+}
+
+fn folder_name_bytes(folder: &Path) -> &[u8] {
+    folder
+        .file_name()
+        .map(|name| name.as_encoded_bytes())
+        .unwrap_or_default()
 }
 
 /// The 12 hex digits of a folder named `<environment id>-<12 lowercase hex>`; None for any other name.
@@ -1479,8 +1564,7 @@ async fn environment_info(plan: &EnvironmentPlan, marker: &ReadyMarker) -> Envir
         torch_version: marker.torch_version.clone(),
         size_bytes,
         ready: true,
-        // The expected download joins with M2-19's code (contracts 4.4); 0 until then.
-        expected_download_bytes: 0,
+        expected_download_bytes: plan.expected_download_bytes,
     }
 }
 
@@ -1897,10 +1981,12 @@ mod tests {
         )
     }
 
-    // B2 (review round 1): a uv-named folder is an environment only with its own marker, whose lock matches its name;
-    // a developer's folder is taken as it is.
+    // B2 (review round 1), changed by M2-19 part B (contracts 4.4, "Which folder runs an id's jobs"): a uv-named folder
+    // is never a named environment, not even with its own complete marker, since the node's own uv folder of the
+    // bundle's current lock is found by `ready_environment_folder` and any other holds an older bundle's packages. A
+    // developer's folder is taken as it is.
     #[test]
-    fn a_uv_named_folder_is_an_environment_only_with_its_own_marker() {
+    fn a_uv_named_folder_is_never_a_named_environment_even_with_its_own_marker() {
         let envs = temporary_folder("named");
         let folder = |name: &str| {
             let path = envs.join(name);
@@ -1912,11 +1998,18 @@ mod tests {
             is_usable_named_environment(&folder("cpu-0123456789abc")),
             "13 digits: not a uv name"
         );
+        assert!(
+            is_usable_named_environment(&folder("cpu-0123456789AB")),
+            "upper-case hex: not a uv name"
+        );
         let unmarked = folder("cpu-aaaaaaaaaaaa");
         assert!(!is_usable_named_environment(&unmarked));
         let marked = folder("cpu-0123456789ab");
         std::fs::write(marked.join(READY_MARKER_FILE), marker_text("0123456789ab")).unwrap();
-        assert!(is_usable_named_environment(&marked));
+        assert!(
+            !is_usable_named_environment(&marked),
+            "an older lock's uv folder never runs a job"
+        );
         let other_lock = folder("cuda13-ffffffffffff");
         std::fs::write(other_lock.join(READY_MARKER_FILE), marker_text("0123456789ab")).unwrap();
         assert!(!is_usable_named_environment(&other_lock));
@@ -1924,6 +2017,31 @@ mod tests {
         std::fs::write(damaged.join(READY_MARKER_FILE), "not json").unwrap();
         assert!(!is_usable_named_environment(&damaged));
         let _ = std::fs::remove_dir_all(&envs);
+    }
+
+    // M2-19 part B (contracts 4.4): of several developer-named folders of one id, the first by name as bytes runs its
+    // jobs, whatever order the starter named them in; a uv-shaped one and another id's are never picked.
+    #[test]
+    fn the_first_developer_folder_by_name_runs_an_ids_jobs() {
+        let named = |id: &str, path: &str| JobEnvironment {
+            environment_id: id.to_string(),
+            folder: PathBuf::from(path),
+        };
+        let environments = vec![
+            named("cpu", "/data/envs/cpu-zeta"),
+            named("cpu", "/data/envs/cpu-0123456789ab"),
+            named("cpu", "/other/cpu-Dev"),
+            named("cpu", "/data/envs/cpu-dev"),
+            named("rocm", "/data/envs/cpu-alpha"),
+        ];
+        assert_eq!(
+            developer_folder(&environments, "cpu"),
+            Some(PathBuf::from("/other/cpu-Dev")),
+            "'D' sorts before 'd' and 'z'; the folder's parent doesn't count"
+        );
+        assert_eq!(developer_folder(&environments, "cuda13"), None);
+        let only_uv = vec![named("cpu", "/data/envs/cpu-0123456789ab")];
+        assert_eq!(developer_folder(&only_uv, "cpu"), None);
     }
 
     // N14 (review round 1): a link left at the temporary marker's name is removed, never followed.

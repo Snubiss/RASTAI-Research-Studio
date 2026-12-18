@@ -6,8 +6,11 @@
 //!   spec back from `run.json` (launch.rs), so a job queued before a restart starts after it the same way.
 //! - **One loop** launches every queued job whose node is ready: connected, with its `ListJobs` snapshot recorded
 //!   after the connect (a pass asks again for a node whose snapshot failed). Before it launches, the pass resends
-//!   the downloads a node restart lost (downloads.rs, M2-19). It wakes on a submit, a connect and a job's end
-//!   (`wake_scheduler`), and every `SCHEDULER_TICK_SECONDS` in case a wake was missed.
+//!   the downloads a node restart lost (downloads.rs, M2-19), and a Python job whose environment the node lists
+//!   `ready` false stays queued, held with `RRS-H2006` (environment_holds.rs, M2-19). It wakes on a submit, a connect,
+//!   a job's end and a daemon task's end (`wake_scheduler`), and every `SCHEDULER_TICK_SECONDS` in case a wake was
+//!   missed. `daemon_task` rows are never in its queue: the daemon code that holds the task moves them
+//!   (daemon_tasks.rs).
 //! - **The job lock** (`Scheduler.job_state_lock`) is held while job states are compared and recorded and while a
 //!   run's end is settled (nodes/reconcile.rs), so a heartbeat, a launch and a settle never record one move twice.
 //!   It is never held across a node call, so a heartbeat never waits on a `StartJob` that takes long.
@@ -35,7 +38,9 @@ use tokio::sync::Notify;
 
 use crate::commands::context::{core_failure, store_failure};
 use crate::nodes::reconcile::list_jobs_of_waiting_nodes;
+use crate::scheduler::daemon_tasks::{DAEMON_TASK_KIND, DaemonTasks, new_daemon_tasks};
 use crate::scheduler::downloads::{DownloadPlans, resubmit_lost_downloads};
+use crate::scheduler::environment_holds::{EnvironmentHolds, PassEnvironments, keep_holds_of, may_launch};
 use crate::scheduler::launch::{RunStart, launch_job, write_run_record};
 use crate::scheduler::placement::node_is_ready;
 use crate::scheduler::self_tests::AutomaticSelfTests;
@@ -63,6 +68,10 @@ pub struct Scheduler {
     /// The job whose `StartJob` is in flight, empty when none: one at a time, under `launch_lock`. Its row is still
     /// `queued` until the answer is recorded, but the node already runs it (`job_is_in_launch`).
     pub job_in_launch: std::sync::Mutex<String>,
+    /// The queued jobs held for their environment (`RRS-H2006`), which `job.list` and `job.get` read.
+    pub environment_holds: EnvironmentHolds,
+    /// The daemon's own `daemon_task` jobs: their loop's channel and their cancels.
+    pub daemon_tasks: DaemonTasks,
 }
 
 pub fn new_scheduler() -> Scheduler {
@@ -73,6 +82,8 @@ pub fn new_scheduler() -> Scheduler {
         automatic_self_tests: AutomaticSelfTests::default(),
         downloads: DownloadPlans::default(),
         job_in_launch: std::sync::Mutex::new(String::new()),
+        environment_holds: EnvironmentHolds::default(),
+        daemon_tasks: new_daemon_tasks(),
     }
 }
 
@@ -163,7 +174,8 @@ pub async fn run_scheduler(server: Arc<Server>) {
     }
 }
 
-/// Every queued job whose node is connected, oldest first. A job whose node isn't stays queued for the next pass.
+/// Every queued job whose node is connected and whose environment isn't held, oldest first. A job whose node isn't
+/// ready stays queued for the next pass; one whose environment the node lists `ready` false is held (`RRS-H2006`).
 async fn launch_queued_jobs(server: &Arc<Server>) {
     let queued = match queued_jobs(server) {
         Ok(queued) => queued,
@@ -172,11 +184,13 @@ async fn launch_queued_jobs(server: &Arc<Server>) {
             return;
         }
     };
+    keep_holds_of(server, &queued);
+    let mut pass = PassEnvironments::default();
     for job in queued {
         if *server.shutdown.borrow() {
             return;
         }
-        if node_is_ready(server, &job.node_id) {
+        if node_is_ready(server, &job.node_id) && may_launch(server, &job, &mut pass).await {
             launch_job(server, &job).await;
         }
     }
@@ -191,6 +205,8 @@ fn queued_jobs(server: &Server) -> Result<Vec<JobRow>, Diagnostic> {
         ..JobFilter::default()
     };
     let mut jobs = list_jobs(&reader, &filter).map_err(|error| first(store_failure(&error)))?;
+    // A daemon task is written `starting` and is never the queue's (daemon_tasks.rs); the filter keeps it so.
+    jobs.retain(|job| job.kind != DAEMON_TASK_KIND);
     jobs.reverse();
     Ok(jobs)
 }

@@ -43,8 +43,8 @@ use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::{EventPayload, EventRecord, NodeStateChanged};
 use rastai_proto::node::v1::node_service_client::NodeServiceClient;
 use rastai_proto::node::v1::{
-    GetHardwareRequest, GetHardwareResponse, HandshakeRequest, HandshakeResponse, JobInfo, JobSignal, JobSpec,
-    ListJobsRequest, SignalJobRequest, WatchRunEventsRequest,
+    EnsureEnvironmentEvent, EnsureEnvironmentRequest, GetHardwareRequest, GetHardwareResponse, HandshakeRequest,
+    HandshakeResponse, JobInfo, JobSignal, JobSpec, ListJobsRequest, SignalJobRequest, WatchRunEventsRequest,
 };
 use rastai_store::index::kept_tables::{NodeRow, get_node};
 use rastai_store::index::reads::open_index_reader;
@@ -72,6 +72,8 @@ const RECONNECT_MAX_BACKOFF_SECONDS: u64 = 30;
 const WATCH_TICK_MS: u64 = 500;
 /// How many records a run-event stream holds before the forwarding task waits for the tail to take them.
 const RUN_EVENT_CHANNEL_CAPACITY: usize = 64;
+/// How many `EnsureEnvironment` items the forwarding task holds before it waits for the install task to take them.
+const ENVIRONMENT_EVENT_CHANNEL_CAPACITY: usize = 64;
 const HEARTBEAT_SECONDS_SETTING: &str = "nodes.heartbeat_seconds";
 const MISSED_HEARTBEATS_SETTING: &str = "nodes.missed_heartbeats_unreachable";
 const NODE_ID_PREFIX: &str = "node_";
@@ -362,6 +364,48 @@ pub async fn list_jobs_on_node(server: &Server, node_id: &str) -> Result<Vec<Job
     let answered = timed(channel.client.list_jobs(request)).await;
     let response = call_result(answered, node_id)?;
     Ok(response.jobs)
+}
+
+/// `NodeService.EnsureEnvironment` (contracts 4.4, "`EnsureEnvironment` from the daemon"): returns once the node has
+/// opened the stream, with a receiver of its items; an `Err` item says the stream broke (`RRS-N2002`), and the channel
+/// closes when the node ends it. Dropping the receiver drops the stream, which stops the node's uv: that is how
+/// `job.cancel` stops an install. A node that can't be reached or doesn't open the stream in time is the link's code.
+pub async fn ensure_environment_on_node(
+    server: &Server,
+    node_id: &str,
+    request: EnsureEnvironmentRequest,
+) -> Result<mpsc::Receiver<Result<EnsureEnvironmentEvent, Diagnostic>>, Diagnostic> {
+    let mut channel = current_channel(server, node_id)?;
+    let request = session_request(request, &channel, node_id)?;
+    let answered = timed(channel.client.ensure_environment(request)).await;
+    let stream = call_result(answered, node_id)?;
+    let (sender, receiver) = mpsc::channel(ENVIRONMENT_EVENT_CHANNEL_CAPACITY);
+    tokio::spawn(forward_environment_events(node_id.to_string(), stream, sender));
+    Ok(receiver)
+}
+
+/// Hands the stream's items to the install task until the node ends the stream or the task lets go of the receiver;
+/// the stream is dropped either way.
+async fn forward_environment_events(
+    node_id: String,
+    mut stream: tonic::Streaming<EnsureEnvironmentEvent>,
+    sender: mpsc::Sender<Result<EnsureEnvironmentEvent, Diagnostic>>,
+) {
+    loop {
+        let next = tokio::select! {
+            next = stream.message() => next,
+            () = sender.closed() => return,
+        };
+        let item = match next {
+            Ok(Some(event)) => Ok(event),
+            Ok(None) => return,
+            Err(_) => Err(connection_dropped(&node_id)),
+        };
+        let broke = item.is_err();
+        if sender.send(item).await.is_err() || broke {
+            return;
+        }
+    }
 }
 
 /// Until the daemon stops: marks a node unreachable once its heartbeats stop, and connects again when a retry is
