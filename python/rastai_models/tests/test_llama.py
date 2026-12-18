@@ -1088,7 +1088,7 @@ def test_an_unknown_rope_parameters_key_is_named_and_refused_as_a_variant(fixtur
         LlamaFamily().build_spec(saved_config(fixtures_folder, LLAMA3_2, rope_parameters=rope_parameters), "'tiny'")
     assert raised.value.code == UNSUPPORTED_CODE
     assert raised.value.message == (
-        "'tiny' is a llama model with the key 'beta_fast' in rope_parameters, which a llama3 RoPE doesn't have, "
+        "'tiny' is a llama model with the key 'beta_fast' in rope_parameters, a key a llama3 RoPE doesn't have, "
         "which Rastai's llama family doesn't support."
     )
 
@@ -1125,44 +1125,159 @@ def test_both_layouts_that_agree_build_the_same_spec(fixtures_folder, config_nam
     assert model_spec_to_json(LlamaFamily().build_spec(both)) == model_spec_to_json(LlamaFamily().build_spec(older))
 
 
+def disagreement(written: str, used: str) -> str:
+    """The RRS-M1004 message for a RoPE value written where transformers uses another (#343, review round 1)."""
+    return (
+        f"The model configuration config.json can't be read: {written} but transformers uses {used}: the RoPE fields "
+        "disagree, so keep only one of them."
+    )
+
+
+def llama_refusal(config: dict, model_name: str = "This model") -> ModelError:
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(config, model_name)
+    return raised.value
+
+
+# transformers 5.17.0 resolves a Llama config's RoPE as: a rope_scaling replaces rope_parameters whole, the top-level
+# rope_theta (else 10000) fills a missing base, and a top-level original_max_position_embeddings overrides llama3's.
+# Each case writes a value that resolution overrides or drops with another: refused, naming both.
 @pytest.mark.parametrize(
-    ("config_name", "older_fields", "message"),
+    ("config_name", "changes", "written", "used"),
     [
-        (
-            LLAMA2,
-            {"rope_theta": 20000.0},
-            "rope_theta is 20000.0 but rope_parameters.rope_theta is 10000.0",
-        ),
+        (LLAMA2, {"rope_theta": 20000.0}, "rope_theta is 20000.0", "rope_parameters.rope_theta, which is 10000.0"),
         (
             LLAMA2,
             {"rope_scaling": {"rope_type": "linear", "factor": 4.0}},
-            "rope_scaling.rope_type is 'linear' but rope_parameters.rope_type is 'default'",
+            "rope_parameters.rope_type is 'default'",
+            "rope_scaling.rope_type, which is 'linear'",
         ),
         (
             LLAMA3_2,
             {"rope_scaling": dict(LLAMA3_SCALING, factor=8.0)},
-            "rope_scaling.factor is 8.0 but rope_parameters.factor is 32.0",
+            "rope_parameters.factor is 32.0",
+            "rope_scaling.factor, which is 8.0",
         ),
         (
             LLAMA3_2,
             {"rope_scaling": dict(LLAMA3_SCALING, original_max_position_embeddings=4096)},
-            "rope_scaling.original_max_position_embeddings is 4096 but "
             "rope_parameters.original_max_position_embeddings is 8192",
+            "rope_scaling.original_max_position_embeddings, which is 4096",
         ),
         (
             LLAMA3_2,
             {"rope_scaling": {"rope_type": "default"}},
-            "rope_scaling.rope_type is 'default' but rope_parameters.rope_type is 'llama3'",
+            "rope_parameters.factor is 32.0",
+            None,
+        ),
+        # Review B1: rope_scaling replaces rope_parameters whole, so its rope_theta is lost and the base is
+        # LlamaConfig's default.
+        (
+            LLAMA3_2,
+            {"rope_scaling": dict(LLAMA3_SCALING)},
+            "rope_parameters.rope_theta is 500000.0",
+            "LlamaConfig's default rope_theta, which is 10000.0",
+        ),
+        (
+            LLAMA2,
+            {
+                "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
+                "rope_scaling": {"rope_type": "default"},
+            },
+            "rope_parameters.rope_theta is 500000.0",
+            "LlamaConfig's default rope_theta, which is 10000.0",
+        ),
+        # Review B2: a rope_theta inside rope_scaling is the base transformers uses.
+        (
+            LLAMA3_2,
+            {"rope_scaling": dict(LLAMA3_SCALING, rope_theta=10.0)},
+            "rope_parameters.rope_theta is 500000.0",
+            "rope_scaling.rope_theta, which is 10.0",
+        ),
+        # Review P2: a top-level original_max_position_embeddings overrides llama3's own.
+        (
+            LLAMA3_2,
+            {"original_max_position_embeddings": 4096},
+            "rope_parameters.original_max_position_embeddings is 8192",
+            "original_max_position_embeddings, which is 4096",
         ),
     ],
 )
-def test_both_layouts_that_disagree_are_refused_naming_both_fields(fixtures_folder, config_name, older_fields, message):
-    with pytest.raises(ModelError) as raised:
-        LlamaFamily().build_spec(saved_config(fixtures_folder, config_name, **older_fields))
-    assert raised.value.code == CONFIG_UNREADABLE_CODE
-    assert raised.value.message == (
-        f"The model configuration config.json can't be read: {message}: the older and the newer RoPE layout "
-        "disagree, so keep only one of them."
+def test_a_rope_value_transformers_overrides_with_another_is_refused(
+    fixtures_folder, config_name, changes, written, used
+):
+    refusal = llama_refusal(saved_config(fixtures_folder, config_name, **changes))
+    assert refusal.code == CONFIG_UNREADABLE_CODE
+    if used is None:
+        assert refusal.message == (
+            f"The model configuration config.json can't be read: {written} but transformers drops it, as it uses "
+            "rope_scaling: the RoPE fields disagree, so keep only one of them."
+        )
+    else:
+        assert refusal.message == disagreement(written, used)
+
+
+@pytest.mark.parametrize(
+    ("changes", "written", "used"),
+    [
+        # Review P1: in the older layout too, a rope_theta inside rope_scaling is the one transformers uses.
+        (
+            {"rope_scaling": dict(LLAMA3_SCALING, rope_theta=10.0)},
+            "rope_theta is 500000.0",
+            "rope_scaling.rope_theta, which is 10.0",
+        ),
+        # Review P2, older layout.
+        (
+            {"original_max_position_embeddings": 4096},
+            "rope_scaling.original_max_position_embeddings is 8192",
+            "original_max_position_embeddings, which is 4096",
+        ),
+    ],
+)
+def test_an_older_rope_value_transformers_overrides_with_another_is_refused(fixtures_folder, changes, written, used):
+    refusal = llama_refusal(changed_config(fixtures_folder, LLAMA3_2, **changes))
+    assert refusal.message == disagreement(written, used)
+
+
+def test_values_given_twice_alike_and_values_only_transformers_reads_build_its_rope(fixtures_folder) -> None:
+    """What transformers would build from them: a rope_theta inside rope_scaling alone (review P1), a top-level
+    trained length equal to llama3's or the only one given (review P2)."""
+    without_base = changed_config(fixtures_folder, LLAMA3_2, rope_scaling=dict(LLAMA3_SCALING, rope_theta=10.0))
+    del without_base["rope_theta"]
+    assert spec_rope(LlamaFamily().build_spec(without_base))["base"] == 10.0
+    same_length = changed_config(fixtures_folder, LLAMA3_2, original_max_position_embeddings=8192)
+    older = LlamaFamily().build_spec(tiny_config(fixtures_folder, LLAMA3_2))
+    assert model_spec_to_json(LlamaFamily().build_spec(same_length)) == model_spec_to_json(older)
+    rope_parameters = saved_rope_parameters(fixtures_folder, LLAMA3_2, original_max_position_embeddings=None)
+    length_on_top = saved_config(
+        fixtures_folder, LLAMA3_2, rope_parameters=rope_parameters, original_max_position_embeddings=4096
+    )
+    assert spec_rope(LlamaFamily().build_spec(length_on_top))["original_max_position"] == 4096
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_a_partial_rotary_factor_inside_rope_scaling_is_a_variant(fixtures_folder, config_name) -> None:
+    """Review P1: transformers rotates only part of each head by it."""
+    rope_scaling = tiny_config(fixtures_folder, config_name)["rope_scaling"] or {"rope_type": "default"}
+    config = changed_config(fixtures_folder, config_name, rope_scaling=dict(rope_scaling, partial_rotary_factor=0.5))
+    assert llama_refusal(config).code == UNSUPPORTED_CODE
+
+
+def test_a_null_rope_theta_inside_rope_parameters_is_unreadable(fixtures_folder) -> None:
+    """Review N1: transformers raises on it; the family used to fall back on another base."""
+    rope_parameters = {"rope_type": "default", "rope_theta": None}
+    refusal = llama_refusal(saved_config(fixtures_folder, LLAMA2, rope_parameters=rope_parameters, rope_theta=1e4))
+    assert refusal.message == "The model configuration config.json can't be read: it has no rope_parameters.rope_theta."
+
+
+def test_gemma3s_layout_given_to_llama_is_named(fixtures_folder) -> None:
+    """Review N2: one object per layer type, without a kind of its own."""
+    rope_parameters = {"full_attention": {"rope_type": "default", "rope_theta": 10000.0}}
+    refusal = llama_refusal(saved_config(fixtures_folder, LLAMA2, rope_parameters=rope_parameters), "'tiny'")
+    assert refusal.code == UNSUPPORTED_CODE
+    assert refusal.message == (
+        "'tiny' is a llama model with one RoPE object per layer type in rope_parameters, which Rastai's llama family "
+        "doesn't support."
     )
 
 
