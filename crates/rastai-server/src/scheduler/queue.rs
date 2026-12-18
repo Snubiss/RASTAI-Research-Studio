@@ -86,6 +86,25 @@ pub fn set_job_in_launch(server: &Server, job_id: &str) {
     job_id.clone_into(&mut in_launch);
 }
 
+/// The mark of the job whose `StartJob` is in flight: made by `mark_job_in_launch`, cleared when dropped, so a launch
+/// that fails, returns early, panics or whose future is dropped never leaves a job marked (a marked queued download
+/// gets its token from `GetSecret`).
+pub struct JobInLaunch<'a> {
+    server: &'a Server,
+}
+
+/// Marks the job as in launch until the returned mark is dropped.
+pub fn mark_job_in_launch<'a>(server: &'a Server, job_id: &str) -> JobInLaunch<'a> {
+    set_job_in_launch(server, job_id);
+    JobInLaunch { server }
+}
+
+impl Drop for JobInLaunch<'_> {
+    fn drop(&mut self) {
+        set_job_in_launch(self.server, "");
+    }
+}
+
 /// True while the daemon has sent this job's `StartJob` and not yet recorded the answer: the node may already run it.
 /// A node-native download asks `GetSecret` at once, inside that window (contracts 4.9: a starting job gets the token).
 pub fn job_is_in_launch(server: &Server, job_id: &str) -> bool {

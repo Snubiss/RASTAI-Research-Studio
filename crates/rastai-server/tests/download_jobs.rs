@@ -15,7 +15,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rastai_core::paths::{DataPaths, daemon_events_log_path};
+use rastai_core::paths::{DataPaths, daemon_events_log_path, run_job_spec_path};
 use rastai_proto::common::v1::{Diagnostic, JobState};
 use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::{DownloadFinished, EventRecord};
@@ -26,9 +26,10 @@ use rastai_server::nodes::reconcile::{
     record_download_stopping,
 };
 use rastai_server::scheduler::downloads::{
-    PlannedDownload, read_download_spec, record_download_finished, resubmit_lost_downloads, submit_download,
-    write_download_spec,
+    PlannedDownload, plan_of_run, read_download_spec, record_download_finished, resubmit_lost_downloads,
+    submit_download, write_download_spec,
 };
+use rastai_server::scheduler::placement::node_is_ready;
 use rastai_server::scheduler::queue::wake_scheduler;
 use rastai_server::server_state::Server;
 use rastai_store::event_log::reader::{FrameRead, open_event_log, read_next_frame};
@@ -187,6 +188,14 @@ async fn write_download_row(server: &Server, spec: &JobSpec, node_id: &str, stat
     write_index(&server.store.index, IndexWrite::UpsertJob(row))
         .await
         .unwrap();
+}
+
+/// Keeps the scheduler loop's passes off while a test writes rows that are only meaningful together. Every pass
+/// (`resubmit_lost_downloads` and the launches) takes `Scheduler.launch_lock` first, and the loop runs one right after
+/// it lists a node's jobs, the moment `wait_for_ready_node` returns; a pass between two of a test's writes would act
+/// on half a scenario (a run with one of its four lost jobs is under the limit, and is sent again).
+async fn hold_scheduler_passes(server: &Server) -> tokio::sync::MutexGuard<'_, ()> {
+    server.scheduler.launch_lock.lock().await
 }
 
 async fn wait_for_ready_node(server: &Arc<Server>, node_id: &str) {
@@ -396,7 +405,9 @@ async fn a_lost_download_is_sent_again_with_a_note() {
         job_id: job_id('A'),
         ..download_spec(&run_id('G'), &["a"])
     };
+    let passes_held = hold_scheduler_passes(&server).await;
     write_download_row(&server, &lost, &node_id, "failed", "RRS-J3007").await;
+    drop(passes_held);
     resubmit_lost_downloads(&server).await;
 
     let spec = read_download_spec(&server.paths, &run_id('G')).unwrap();
@@ -425,6 +436,7 @@ async fn a_lost_download_waits_or_stays_failed_when_the_rules_say_so() {
     let server = running.server.clone();
     let node_id = running.embedded_node.node_id.clone();
     wait_for_ready_node(&server, &node_id).await;
+    let passes_held = hold_scheduler_passes(&server).await;
     for letter in LIMIT_JOB_LETTERS {
         let spec = JobSpec {
             job_id: job_id(letter),
@@ -449,6 +461,7 @@ async fn a_lost_download_waits_or_stays_failed_when_the_rules_say_so() {
         ..download_spec(&run_id('M'), &["c"])
     };
     write_download_row(&server, &unlisted, ELSEWHERE_NODE_ID, "failed", "RRS-J3007").await;
+    drop(passes_held);
     resubmit_lost_downloads(&server).await;
 
     assert_eq!(run_jobs(&server, &run_id('H')).len(), 4, "past the limit");
@@ -481,12 +494,14 @@ async fn a_resend_cut_after_its_spec_is_finished_by_the_next_pass() {
         job_id: job_id('E'),
         ..download_spec(&run_id('N'), &["a"])
     };
+    let passes_held = hold_scheduler_passes(&server).await;
     write_download_row(&server, &lost, &node_id, "failed", "RRS-J3007").await;
     let rewritten = JobSpec {
         job_id: job_id('F'),
         ..lost
     };
     write_download_spec(&server.paths, &rewritten).unwrap();
+    drop(passes_held);
     resubmit_lost_downloads(&server).await;
     let jobs = run_jobs(&server, &run_id('N'));
     assert_eq!(jobs.len(), 2);
@@ -509,7 +524,9 @@ async fn an_overlapping_download_is_held_until_the_active_one_ends() {
         job_id: job_id('G'),
         ..download_spec(&run_id('P'), &["shared.safetensors", "a.json"])
     };
+    let passes_held = hold_scheduler_passes(&server).await;
     write_download_row(&server, &holder, &node_id, "running", "").await;
+    drop(passes_held);
     let held = submit_download(
         &server,
         download_spec(&run_id('Q'), &["shared.safetensors"]),
@@ -562,13 +579,115 @@ async fn a_node_takes_launches_only_after_its_jobs_are_listed() {
     let server = running.server.clone();
     let node_id = running.embedded_node.node_id.clone();
     wait_for_ready_node(&server, &node_id).await;
+    // Held, so the loop's own pass doesn't list the node between the reset and the checks.
+    let passes_held = hold_scheduler_passes(&server).await;
     {
         let mut links = server.nodes.links.lock().unwrap();
         links[0].jobs_listed = false;
     }
     assert!(!link_is_ready_for_launches(&server, &node_id));
+    // The launches and the resends ask placement, which must hold the same gate, not only "connected".
+    assert!(!node_is_ready(&server, &node_id));
     list_jobs_of_waiting_nodes(&server).await;
     assert!(link_is_ready_for_launches(&server, &node_id));
+    assert!(node_is_ready(&server, &node_id));
+    drop(passes_held);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// The plan is the run's: a resent job keeps its run's plan, and the plan goes once the run is over (contracts 4.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_keeps_its_plan_across_a_resend_and_drops_it_at_its_end() {
+    let paths = test_paths("dl-plan");
+    let running = start_test_daemon(&paths).await;
+    let server = running.server.clone();
+    let node_id = running.embedded_node.node_id.clone();
+    wait_for_ready_node(&server, &node_id).await;
+    let passes_held = hold_scheduler_passes(&server).await;
+    let first = submit_download(&server, download_spec(&run_id('S'), &["a"]), &node_id, FULL_PLAN)
+        .await
+        .unwrap();
+    // The first job is lost with its node before it ever launched.
+    let lost = read_download_spec(&server.paths, &run_id('S')).unwrap();
+    write_download_row(&server, &lost, &node_id, "failed", "RRS-J3007").await;
+    drop(passes_held);
+    resubmit_lost_downloads(&server).await;
+    let resent = read_download_spec(&server.paths, &run_id('S')).unwrap().job_id;
+    assert_ne!(resent, first);
+    assert_eq!(plan_of_run(&server, &run_id('S')), Some(FULL_PLAN));
+    // The resent job runs and fails with RRS-N0004: the run is over, and the next pass forgets its plan.
+    let ended_server = server.clone();
+    let resent_id = resent.clone();
+    wait_until(END_WAIT, "the resent job's end", move || {
+        job_row(&ended_server, &resent_id).state == "failed"
+    })
+    .await;
+    resubmit_lost_downloads(&server).await;
+    assert_eq!(plan_of_run(&server, &run_id('S')), None);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// A queued download whose job_spec.json names another job, or that has no job_spec.json, is failed with RRS-C0002
+// and never sent to its node (a sent one would end RRS-N0004).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_whose_spec_is_another_jobs_or_missing_is_never_sent() {
+    let paths = test_paths("dl-spec-other");
+    let running = start_test_daemon(&paths).await;
+    let server = running.server.clone();
+    let node_id = running.embedded_node.node_id.clone();
+    wait_for_ready_node(&server, &node_id).await;
+    let passes_held = hold_scheduler_passes(&server).await;
+    let renamed = submit_download(&server, download_spec(&run_id('T'), &["a"]), &node_id, FULL_PLAN)
+        .await
+        .unwrap();
+    let other = JobSpec {
+        job_id: job_id('T'),
+        ..read_download_spec(&server.paths, &run_id('T')).unwrap()
+    };
+    write_download_spec(&server.paths, &other).unwrap();
+    let unspecified = submit_download(&server, download_spec(&run_id('U'), &["b"]), &node_id, FULL_PLAN)
+        .await
+        .unwrap();
+    std::fs::remove_file(run_job_spec_path(&server.paths, &run_id('U'))).unwrap();
+    drop(passes_held);
+    wake_scheduler(&server);
+    for job in [renamed, unspecified] {
+        let ended_server = server.clone();
+        let ended_id = job.clone();
+        wait_until(END_WAIT, "the unlaunchable job's end", move || {
+            job_row(&ended_server, &ended_id).state == "failed"
+        })
+        .await;
+        assert_eq!(job_row(&server, &job).error_code, "RRS-C0002", "{job}");
+    }
+    // Nothing more comes of either run: the other job named by the spec gets no row.
+    resubmit_lost_downloads(&server).await;
+    assert_eq!(run_jobs(&server, &run_id('T')).len(), 1);
+    assert_eq!(run_jobs(&server, &run_id('U')).len(), 1);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// A job_spec.json without any row of its run is never sent: the resubmission pass starts from rows, never from specs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_without_a_row_is_never_sent() {
+    let paths = test_paths("dl-spec-alone");
+    let running = start_test_daemon(&paths).await;
+    let server = running.server.clone();
+    let node_id = running.embedded_node.node_id.clone();
+    wait_for_ready_node(&server, &node_id).await;
+    let alone = JobSpec {
+        job_id: job_id('V'),
+        ..download_spec(&run_id('V'), &["a"])
+    };
+    write_download_spec(&server.paths, &alone).unwrap();
+    resubmit_lost_downloads(&server).await;
+    wake_scheduler(&server);
+    tokio::time::sleep(HELD_WATCH).await;
+    assert!(run_jobs(&server, &run_id('V')).is_empty());
+    assert!(logged_types_of(&paths, &job_id('V')).is_empty());
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
