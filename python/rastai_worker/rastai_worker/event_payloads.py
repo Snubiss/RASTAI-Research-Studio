@@ -35,6 +35,10 @@ WORKER_EVENT_PAYLOAD_FIELDS = {
     "checkpoint.saved": "checkpoint_saved",
     "artifact.created": "artifact_created",
     "diagnostic.reported": "diagnostic_reported",
+    # The doctor_selftest job's (M2-20, contracts 4.4 and 7.3).
+    "hardware.self_test_started": "hardware_self_test_started",
+    "hardware.gpu_self_test_begun": "hardware_gpu_self_test_begun",
+    "hardware.gpu_self_tested": "hardware_gpu_self_tested",
 }
 
 # The protobuf wire types: the low 3 bits of a field key.

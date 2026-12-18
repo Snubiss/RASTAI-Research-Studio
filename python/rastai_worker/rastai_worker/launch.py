@@ -29,7 +29,7 @@ from rastai_worker.diagnostics import (
     print_diagnostic_line,
     run_entry_with_diagnostics,
 )
-from rastai_worker.dispatch import find_job_entry
+from rastai_worker.dispatch import find_job_entry, run_launch_check
 from rastai_worker.errors import WorkerError
 from rastai_worker.event_log import EventLogWriter
 from rastai_worker.exit_codes import EXIT_BAD_LAUNCH, EXIT_EVENT_LOG_LOCKED, EXIT_EVENT_LOG_UNWRITABLE
@@ -37,6 +37,7 @@ from rastai_worker.host_connection import HostWatcher, connect_to_host
 from rastai_worker.job_events import WorkerJobEvents
 from rastai_worker.job_file import WorkerLaunch, read_job_file
 from rastai_worker.live_stream import LiveStream
+from rastai_worker.vram import apply_vram_lease, check_vram_leases
 from rastai_worker.worker_server import start_worker_server, stop_worker_server
 
 DIAGNOSTIC_REPORTED = "diagnostic.reported"
@@ -51,9 +52,11 @@ def run_job_process(job_file: Path) -> int:
     try:
         launch = read_job_file(job_file)
         entry = find_job_entry(launch.job_spec)
+        run_launch_check(launch.job_spec)
+        check_vram_leases(launch)
     except WorkerError as error:
         return report_start_failure(error, EXIT_BAD_LAUNCH)
-    return run_launched_job(launch, entry, control)
+    return run_launched_job(launch, with_vram_lease(entry, launch), control)
 
 
 def run_launched_job(launch: WorkerLaunch, entry: JobEntry, control: JobControl) -> int:
@@ -109,6 +112,17 @@ def run_registered(
         return run_entry_with_diagnostics(entry, launch, host, events, control)
     finally:
         watcher.stop()
+
+
+def with_vram_lease(entry: JobEntry, launch: WorkerLaunch) -> JobEntry:
+    """The entry, preceded by the job's VRAM lease (vram.py): under the edge, so a cap that can't be set fails the
+    job with RRS-H3008 (exit 1) before its first GPU allocation (contracts 8.4)."""
+
+    def run_with_lease(job_spec, host, events, control) -> None:
+        apply_vram_lease(launch)
+        entry(job_spec, host, events, control)
+
+    return run_with_lease
 
 
 def job_token_from_environment(launch: WorkerLaunch) -> str:

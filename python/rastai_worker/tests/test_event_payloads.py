@@ -49,6 +49,35 @@ SAMPLE_PAYLOADS = {
         "diagnostic": {"code": "RRS-S2001", "severity": "SEVERITY_INFO", "message": "torn tail cut"},
         "subject_id": "run_01JA2B3C4D5E6F7G8H9J0K1M2S",
     },
+    "hardware.self_test_started": {
+        "gpu_indices": [0, 1],
+        "fingerprint": {
+            "environment_hash": "blake3:" + "ef" * 32,
+            "gpus": [
+                {
+                    "index": 0,
+                    "name": "NVIDIA GeForce RTX 3090",
+                    "architecture": "sm_86",
+                    "vram_bytes": 25769803776,
+                    "vendor": "nvidia",
+                    "driver_version": "560.35.03",
+                }
+            ],
+            "driver_version": "560.35.03",
+            "backend_version": "12.8",
+            "torch_version": "2.14.1+cu128",
+            "dtype": "float32",
+            "attention_kernel": "eager",
+            "seed": 20,
+            "deterministic": True,
+        },
+    },
+    "hardware.gpu_self_test_begun": {"gpu_index": 1},
+    "hardware.gpu_self_tested": {
+        "gpu_index": 1,
+        "usable": False,
+        "diagnostic": {"code": "RRS-H1001", "severity": "SEVERITY_ERROR", "message": "GPU 1 gave results that differ"},
+    },
 }
 
 

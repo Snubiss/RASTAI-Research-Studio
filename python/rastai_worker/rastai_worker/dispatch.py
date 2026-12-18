@@ -38,6 +38,12 @@ JOB_ENTRIES = {
     "export": "rastai_worker.jobs.export:run_job",
     "doctor_selftest": "rastai_worker.jobs.doctor_selftest:run_job",
 }
+# Kinds whose module also refuses a launch before the event log opens (exit 2, nothing written): kind -> the
+# `<module>:<function>` that takes the JobSpec and raises RRS-J2001. The doctor self-test refuses arguments and
+# HSA_OVERRIDE_GFX_VERSION this way (contracts 4.4).
+LAUNCH_CHECKS = {
+    "doctor_selftest": "rastai_worker.jobs.doctor_selftest:check_launch",
+}
 # Kinds that run a plugin's job function through jobs/plugin_entry.py: their JobSpec must name it in `entry`.
 PLUGIN_ENTRY_KINDS = ("eval", "lens")
 PLUGIN_MODULE_KIND = "plugin_module"
@@ -81,6 +87,17 @@ def find_job_entry(job_spec: JobSpec) -> JobEntry:
     if not callable(entry):
         raise dispatch_error(job_spec, f"{module_name} has no function {function_name}")
     return entry
+
+
+def run_launch_check(job_spec: JobSpec) -> None:
+    """The kind's own refusals of a launch (LAUNCH_CHECKS), run after find_job_entry imported its module. A kind
+    without one has nothing to check."""
+    name = LAUNCH_CHECKS.get(job_kind_name(job_spec))
+    if name is None:
+        return
+    module_name, function_name = split_entry_name(job_spec, name)
+    check = getattr(importlib.import_module(module_name), function_name)
+    check(job_spec)
 
 
 def split_entry_name(job_spec: JobSpec, name: str) -> tuple[str, str]:
