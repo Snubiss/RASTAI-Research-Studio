@@ -57,6 +57,9 @@ M2_EVENT_TYPES = [
     "download.progress",
     "download.finished",
     "egress.active",
+    "hardware.self_test_started",
+    "hardware.gpu_self_tested",
+    "hardware.gpu_self_test_begun",
 ]
 
 
