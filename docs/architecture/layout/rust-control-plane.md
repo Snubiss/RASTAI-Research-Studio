@@ -2901,6 +2901,8 @@ crates/rastai-cli/
     verbs.rs                  run_verb(): words to command, arguments, Execute, then print, follow or stream
     verb_arguments.rs         flags to arguments JSON from the command's schema (kinds, positionals, lists, maps)
     follow.rs                 follow a job or a stream through EventService.Subscribe until it ends
+    doctor_follow.rs          `rastai doctor` while it waits (contracts 6.7): the hold while queued, each GPU's
+                              begun and verdict records, then each GPU's verdict from system.hardware
     command_cache.rs          <cache>/commands-<app version>.json: the last ListCommands, for help when the daemon is down
     help.rs                   help text from descriptors and schemas; control characters dropped from descriptor text
     completion.rs             bash, zsh and fish completion scripts from the cached command list
@@ -2910,6 +2912,8 @@ crates/rastai-cli/
     arguments.rs              the parser table
     verbs.rs                  every CLI line in fixtures/command-golden/copy-as.json parses to its command id and arguments
     exit_codes.rs             each outcome kind maps to its exit code, against a fake daemon on a temp socket
+    doctor_follow.rs          `rastai doctor`'s hold, GPU and verdict lines and exit codes, against a fake daemon
+    doctor_real_daemon.rs     `rastai doctor` against the real daemon and the CPU environment (ignored; test-daemon-jobs)
     follow_real_daemon.rs     a job that ended before its follower subscribed is read with the real daemon's job.get
     local_commands.rs         `rastai validate` gives the corpus codes; rebuild-index refuses while a daemon holds the lock
     rebuild_index.rs          the real daemon indexes a data folder, rebuild-index rebuilds it, every rebuildable table

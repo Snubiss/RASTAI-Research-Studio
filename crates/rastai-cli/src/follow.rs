@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::daemon_client::{
     DaemonClient, diagnostic_from_json, execute, open_event_stream, refusal_error, transport_diagnostic,
 };
+use crate::doctor_follow::print_self_test_event;
 use crate::error::CliError;
 use crate::output::{OutputSettings, print_line};
 use crate::verbs::VerbOutcome;
@@ -65,6 +66,8 @@ pub struct EventStream {
     last_bus_sequence: u64,
     /// How long one chunk may take before the subscription is reopened (`CHUNK_TIMEOUT_MS`; tests use less).
     chunk_timeout_ms: u64,
+    /// The event types subscribed to: the job's, and for `rastai doctor` the self-test's records too.
+    event_types: Vec<String>,
 }
 
 /// What the stream gave next.
@@ -82,20 +85,43 @@ enum StreamItem {
 /// Subscribes to the job event types; open it before `Execute`, so none of the job's events is missed. A chunk that
 /// doesn't come within `chunk_timeout_ms` reopens it.
 pub async fn open_job_events(client: &DaemonClient, chunk_timeout_ms: u64) -> Result<EventStream, CliError> {
-    let stream = open_event_stream(client, &job_subscription(NEW_STREAM), chunk_timeout_ms).await?;
+    open_events(client, chunk_timeout_ms, &[]).await
+}
+
+/// Subscribes to the job event types and `extra_event_types` (doctor_follow.rs: the self-test's records), the same
+/// way as `open_job_events`.
+pub async fn open_events(
+    client: &DaemonClient,
+    chunk_timeout_ms: u64,
+    extra_event_types: &[&str],
+) -> Result<EventStream, CliError> {
+    let mut event_types: Vec<String> = JOB_EVENT_TYPES
+        .iter()
+        .map(|event_type| event_type.to_string())
+        .collect();
+    event_types.extend(extra_event_types.iter().map(|event_type| event_type.to_string()));
+    let request = job_subscription(NEW_STREAM, &event_types);
+    let stream = open_event_stream(client, &request, chunk_timeout_ms).await?;
     Ok(EventStream {
         client: client.clone(),
         stream,
         pending: Vec::new(),
         last_bus_sequence: NEW_STREAM,
         chunk_timeout_ms,
+        event_types,
     })
 }
 
 /// Prints the job's events until it reaches a terminal state. A stream that ends first lost its daemon.
-pub async fn follow_job(
+pub async fn follow_job(events: EventStream, job_id: &str, settings: OutputSettings) -> Result<VerbOutcome, CliError> {
+    follow_job_and_self_test(events, job_id, None, settings).await
+}
+
+/// `follow_job`, also printing the self-test's records of `self_test_run_id` as they arrive (doctor_follow.rs).
+pub async fn follow_job_and_self_test(
     mut events: EventStream,
     job_id: &str,
+    self_test_run_id: Option<&str>,
     settings: OutputSettings,
 ) -> Result<VerbOutcome, CliError> {
     let mut last_state = JobState::Queued;
@@ -110,6 +136,11 @@ pub async fn follow_job(
                 continue;
             }
         };
+        if let Some(run_id) = self_test_run_id
+            && print_self_test_event(&event, run_id, settings)
+        {
+            continue;
+        }
         if !is_about_job(&event, job_id) {
             continue;
         }
@@ -182,7 +213,7 @@ fn row_diagnostics(job: &JobSummary) -> Vec<Diagnostic> {
     vec![failure]
 }
 
-fn job_get_request(job_id: &str) -> ExecuteRequest {
+pub(crate) fn job_get_request(job_id: &str) -> ExecuteRequest {
     let arguments = JobGetArgs {
         job_id: job_id.to_string(),
     };
@@ -195,7 +226,7 @@ fn job_get_request(job_id: &str) -> ExecuteRequest {
 }
 
 /// The job row of a `job.get` result, or None when the result isn't one.
-fn job_of_result(result_json: &str) -> Option<JobSummary> {
+pub(crate) fn job_of_result(result_json: &str) -> Option<JobSummary> {
     match serde_json::from_str::<JobGetResult>(result_json) {
         Ok(result) => Some(result.job),
         Err(_) => None,
@@ -290,7 +321,7 @@ async fn next_event(events: &mut EventStream) -> Result<StreamItem, CliError> {
 }
 
 async fn reopen(events: &mut EventStream) -> Result<(), CliError> {
-    let request = job_subscription(events.last_bus_sequence);
+    let request = job_subscription(events.last_bus_sequence, &events.event_types);
     events.stream = open_event_stream(&events.client, &request, events.chunk_timeout_ms).await?;
     events.pending.clear();
     Ok(())
@@ -350,13 +381,10 @@ fn end_of_stream(message: &[u8], socket_path: &Path) -> Result<StreamItem, CliEr
     }
 }
 
-fn job_subscription(after_bus_sequence: u64) -> SubscribeRequest {
+fn job_subscription(after_bus_sequence: u64, event_types: &[String]) -> SubscribeRequest {
     SubscribeRequest {
         after_bus_sequence,
-        event_types: JOB_EVENT_TYPES
-            .iter()
-            .map(|event_type| event_type.to_string())
-            .collect(),
+        event_types: event_types.to_vec(),
         // Not filtered by subject: a job's log events name its run as their subject, so is_about_job decides.
         subject_ids: Vec::new(),
     }

@@ -21,9 +21,10 @@ use serde_json::{Value, json};
 use crate::arguments::ParsedArguments;
 use crate::command_cache::save_command_cache;
 use crate::daemon_client::{DaemonClient, execute, list_commands};
+use crate::doctor_follow::{DOCTOR_COMMAND_ID, SELF_TEST_EVENT_TYPES, follow_doctor};
 use crate::error::CliError;
 use crate::exit_codes::{EXIT_OK, exit_code_for_failure, exit_code_for_job};
-use crate::follow::{CHUNK_TIMEOUT_MS, EventStream, follow_job, open_job_events};
+use crate::follow::{CHUNK_TIMEOUT_MS, EventStream, follow_job, open_events};
 use crate::output::{OutputSettings, output_settings, print_line, print_result};
 use crate::verb_arguments::build_arguments_json;
 
@@ -74,13 +75,16 @@ pub async fn run_verb(
     let command = find_verb(&registry, words)?;
     let request = execute_request(command, arguments)?;
     // Subscribed before Execute, so no event of the job can fall between its start and the subscription.
+    let doctor = command.command_id == DOCTOR_COMMAND_ID;
     let events = if follows_job(command, arguments) {
-        Some(open_job_events(client, CHUNK_TIMEOUT_MS).await?)
+        // `rastai doctor` also prints the self-test's records as they arrive (doctor_follow.rs).
+        let extra_event_types = if doctor { SELF_TEST_EVENT_TYPES } else { &[] };
+        Some(open_events(client, CHUNK_TIMEOUT_MS, extra_event_types).await?)
     } else {
         None
     };
     let response = execute(client, &request).await?;
-    finish_verb(response, events, settings).await
+    finish_verb(client, response, events, doctor, settings).await
 }
 
 /// The command the leading words name. An unknown verb is `RRS-C0001`, with the closest verbs as its fix.
@@ -118,8 +122,10 @@ fn follows_job(command: &CommandDescriptor, arguments: &ParsedArguments) -> bool
 }
 
 async fn finish_verb(
+    client: &DaemonClient,
     response: ExecuteResponse,
     events: Option<EventStream>,
+    doctor: bool,
     settings: OutputSettings,
 ) -> Result<VerbOutcome, CliError> {
     if !response.ok || response.job_id.is_empty() {
@@ -132,6 +138,9 @@ async fn finish_verb(
     let Some(events) = events else {
         return Ok(VerbOutcome::Detached { job_id });
     };
+    if doctor {
+        return follow_doctor(client, events, &response, settings).await;
+    }
     follow_job(events, &job_id, settings).await
 }
 

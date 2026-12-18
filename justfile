@@ -114,7 +114,8 @@ test-node-jobs: env-cpu
 test-daemon-jobs: env-cpu
     RASTAI_TEST_WORKER_THREADS={{test_worker_threads}} cargo test --locked -p rastai-server --test train_jobs \
         --test doctor_jobs -- --ignored
-    RASTAI_TEST_WORKER_THREADS={{test_worker_threads}} cargo test --locked -p rastai-cli --test rebuild_index -- --ignored
+    RASTAI_TEST_WORKER_THREADS={{test_worker_threads}} cargo test --locked -p rastai-cli --test rebuild_index \
+        --test doctor_real_daemon -- --ignored
 
 # The kill -9 matrix of flows/platform.md 6.5 (plan M1-48): rastai-crash-tests' rows kill real daemon and worker
 # processes at named points (RASTAI_TEST_PAUSE_AT), restart and check them; they run the real worker in the cpu
