@@ -93,7 +93,7 @@ struct WhoamiJson {
 
 #[derive(Deserialize)]
 struct ModelInfoJson {
-    /// `false`, or the gating mode ("auto", "manual") of a gated repository.
+    /// `false`, or the gating mode ("auto", "manual") of a gated repository; anything but `false` is gated.
     #[serde(default)]
     gated: Value,
     #[serde(default, rename = "cardData")]
@@ -394,14 +394,11 @@ fn probe_file(siblings: &[SiblingJson]) -> String {
     }
 }
 
-/// Whether a Hub answer's `gated` says the repository is gated: `true` or a gating mode ("auto", "manual"). `false`,
-/// and an answer without the field, is not.
+/// Whether a Hub answer's `gated` says the repository is gated: anything but `false` (contracts 4.4), so an answer
+/// without the field, `null`, `true` or a gating mode ("auto", "manual") is gated. It fails closed: a gated reading
+/// sends the user through the license step, which the Hub enforces anyway.
 pub fn gated_from_answer(gated: &Value) -> bool {
-    match gated {
-        Value::Bool(gated) => *gated,
-        Value::String(_) => true,
-        _ => false,
-    }
+    !matches!(gated, Value::Bool(false))
 }
 
 /// A model card's `license` as text: an id, or a list of them joined with ", ", cleaned by `clean_license`.
@@ -455,9 +452,25 @@ mod tests {
         assert!(cut.chars().all(|character| character == 'é'));
         let listed = serde_json::json!(["mit", "apache-2.0"]);
         assert_eq!(license_from_answer(&listed), "mit, apache-2.0");
-        assert!(gated_from_answer(&serde_json::json!("manual")));
+    }
+
+    #[test]
+    fn gated_is_anything_but_false() {
         assert!(!gated_from_answer(&serde_json::json!(false)));
-        assert!(!gated_from_answer(&Value::Null));
+        for gated in [
+            Value::Null,
+            serde_json::json!(true),
+            serde_json::json!("manual"),
+            serde_json::json!("auto"),
+            serde_json::json!(""),
+            serde_json::json!(0),
+            serde_json::json!({}),
+        ] {
+            assert!(gated_from_answer(&gated), "{gated}");
+        }
+        // An answer without the field reads as null, so it is gated too.
+        let absent: ModelInfoJson = serde_json::from_slice(br#"{"cardData": {"license": "mit"}}"#).unwrap();
+        assert!(gated_from_answer(&absent.gated));
     }
 
     #[test]
