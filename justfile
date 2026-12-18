@@ -104,7 +104,8 @@ test-rust:
 # --test downloads runs the Hugging Face cache-layout check too: it runs tests/support/hf_tools_read.py with the cpu
 # environment's Python, which needs only the standard library (no Hugging Face package), so it adds no dependency.
 test-node-jobs: env-cpu
-    cargo test --locked -p rastai-node --test jobs --test reattach --test train_job --test downloads -- --ignored
+    cargo test --locked -p rastai-node --test jobs --test reattach --test train_job --test downloads --test self_test \
+        -- --ignored
 
 # The real TextCNN train job through the daemon: train.start, the embedded node, the run tail, job.cancel and a
 # restart mid-run (plan M1-47), and `rastai storage rebuild-index` after a trained run, compared row by row with the

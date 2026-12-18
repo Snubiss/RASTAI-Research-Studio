@@ -64,6 +64,7 @@ use crate::environments::{
 };
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
+use crate::hardware_profile::gpu_refusal_reason;
 use crate::heartbeat::request_heartbeat;
 use crate::jobs::download_job::{
     DownloadJobOptions, DownloadStop, launch_download_job, production_download_job_options,
@@ -76,6 +77,10 @@ use crate::jobs::exit_cause::{
 use crate::jobs::job_file::{JobFile, job_file_path, read_job_file, recorded_process, write_job_file};
 use crate::jobs::log_lines::{JobLogs, STDERR_LOG_FILE, STDOUT_LOG_FILE, follow_job_logs, read_log_tail};
 use crate::jobs::reattach::HOST_RECONNECT_TIMEOUT_SECONDS;
+use crate::jobs::self_test::{
+    SelfTestJob, SelfTestSignal, SelfTestTimes, apply_vanished_self_test, default_self_test_times,
+    forget_self_test_cancel, launch_self_test_job, self_test_signal, self_test_spec_refusal,
+};
 use crate::jobs::signals::{GroupSignal, ProcessIdentity, is_running_process, send_control, signal_process_group};
 use crate::jobs::spawn::{
     REDACTED_TOKEN, SpawnedWorker, WorkerLaunch, WorkerVariableInputs, node_variables, prepare_job_socket_folder,
@@ -131,6 +136,8 @@ pub struct JobOptions {
     pub downloads: DownloadJobOptions,
     /// Where the node finds the bundle's environment projects and uv, for EnsureEnvironment (environments.rs).
     pub uv_environments: EnvironmentOptions,
+    /// The `doctor_selftest` watchdog's two clocks (self_test.rs; contracts 4.4).
+    pub self_test: SelfTestTimes,
 }
 
 /// One environment a job can run in: its id (`cpu`, `cuda13`, contracts 8.6) and its folder (`bin/python` inside).
@@ -178,6 +185,9 @@ pub struct JobRecord {
     /// A `download` job's stop request (download_job.rs), made with the record so a signal is honoured from the
     /// moment the job is listed; taken away once the job's outcome is fixed.
     pub download_stop: Option<Arc<DownloadStop>>,
+    /// A `doctor_selftest` job's launches (self_test.rs): its first GPU list, its environment, the GPUs with a
+    /// verdict so far and a cancel taken between launches. None for every other kind.
+    pub self_test: Option<SelfTestJob>,
 }
 
 /// The node's line to a registered worker. Debug is hand-written: it never prints the token (spawn.rs,
@@ -236,6 +246,7 @@ pub fn default_job_options(environments: Vec<JobEnvironment>) -> JobOptions {
         environments,
         downloads: production_download_job_options(),
         uv_environments: production_environment_options(),
+        self_test: default_self_test_times(),
     }
 }
 
@@ -245,6 +256,7 @@ pub async fn start_job(state: &Arc<NodeState>, spec: JobSpec) -> JobInfo {
     match admit_job(state, &spec) {
         Admission::AlreadyKnown(info) | Admission::Refused(info) => info,
         Admission::Admitted if spec.kind() == JobKind::Download => launch_download_job(state, spec).await,
+        Admission::Admitted if spec.kind() == JobKind::DoctorSelftest => launch_self_test_job(state, spec).await,
         Admission::Admitted => launch_job(state, spec).await,
     }
 }
@@ -296,6 +308,23 @@ pub async fn signal_job(state: &Arc<NodeState>, job_id: &str, signal: JobSignal)
     if job_info(state, job_id).is_some_and(|info| info.kind() == JobKind::Download) {
         return signal_download_job(state, job_id, signal);
     }
+    match self_test_signal(state, job_id, signal) {
+        SelfTestSignal::NotSelfTest => {}
+        SelfTestSignal::Refused(reason) => return Some(not_delivered(job_id, signal, reason)),
+        SelfTestSignal::TakenBetweenLaunches => return None,
+        SelfTestSignal::Deliver => {
+            let refusal = deliver_signal(state, job_id, signal).await;
+            if refusal.is_some() {
+                forget_self_test_cancel(state, job_id);
+            }
+            return refusal;
+        }
+    }
+    deliver_signal(state, job_id, signal).await
+}
+
+/// Sends the signal to the job's worker or group (contracts 4.4's `JobSignal` table).
+async fn deliver_signal(state: &Arc<NodeState>, job_id: &str, signal: JobSignal) -> Option<ProtoDiagnostic> {
     let target = match signal_target(state, job_id) {
         Ok(target) => target,
         Err(reason) => return Some(not_delivered(job_id, signal, &reason)),
@@ -415,8 +444,28 @@ fn spec_refusal(state: &NodeState, spec: &JobSpec) -> Option<Diagnostic> {
     if !PYTHON_JOB_KINDS.contains(&kind) {
         return Some(lacks(format!("job kind {}", job_kind_text(kind))));
     }
+    if kind == JobKind::DoctorSelftest {
+        return self_test_spec_refusal(state, spec);
+    }
+    if let Some(refused) = unusable_gpu_refusal(state, spec) {
+        return Some(refused);
+    }
     if environment_folder(state, &spec.environment_id).is_none() {
         return Some(lacks(format!("environment {}", spec.environment_id)));
+    }
+    None
+}
+
+/// `RRS-H1005` for a job that names a GPU without a usable self-test verdict in the node's profile (contracts 4.4,
+/// "How the result is used"). A job with no GPUs runs on the CPU.
+fn unusable_gpu_refusal(state: &NodeState, spec: &JobSpec) -> Option<Diagnostic> {
+    let resources = spec.resources.as_ref()?;
+    let profile = current_hardware(state);
+    for gpu_index in &resources.gpu_indices {
+        if let Some(reason) = gpu_refusal_reason(&profile, *gpu_index) {
+            let index = gpu_index.to_string();
+            return Some(diagnostic("RRS-H1005", &[("gpu_index", &index), ("reason", reason)]));
+        }
     }
     None
 }
@@ -489,6 +538,7 @@ fn new_record(state: &NodeState, spec: &JobSpec) -> JobRecord {
         start_refusal: None,
         holds_run: false,
         download_stop: new_download_stop(spec),
+        self_test: None,
     }
 }
 
@@ -550,7 +600,7 @@ async fn spawn_job_worker(state: &Arc<NodeState>, spec: &JobSpec) -> Result<Chil
 /// is killed with its group and waited on before the error returns: no exit watcher or register timer exists yet, and
 /// the failed job releases its run, so a worker left running would hold the run's event log behind the next job's
 /// back (layout 7.4 step 1: nothing is half-started).
-async fn record_spawned_worker(
+pub(crate) async fn record_spawned_worker(
     state: &NodeState,
     job_id: &str,
     run_folder: &Path,
@@ -593,7 +643,7 @@ async fn stop_unwatched_worker(job_id: &str, identity: &ProcessIdentity, child: 
 }
 
 /// `job.json` before the spawn: everything but the process.
-fn first_job_file(state: &NodeState, spec: &JobSpec, token_hash: &str) -> JobFile {
+pub(crate) fn first_job_file(state: &NodeState, spec: &JobSpec, token_hash: &str) -> JobFile {
     JobFile {
         job_id: spec.job_id.clone(),
         run_id: spec.run_id.clone(),
@@ -618,6 +668,17 @@ fn worker_launch(
 ) -> Result<WorkerLaunch, String> {
     let environment_folder = environment_folder(state, &spec.environment_id)
         .ok_or_else(|| format!("the environment {} is gone", spec.environment_id))?;
+    Ok(worker_launch_in(state, spec, job_token, job_file, environment_folder))
+}
+
+/// The launch of a worker in a known environment folder: its variables and paths.
+pub(crate) fn worker_launch_in(
+    state: &NodeState,
+    spec: &JobSpec,
+    job_token: &str,
+    job_file: &JobFile,
+    environment_folder: PathBuf,
+) -> WorkerLaunch {
     let plugin_data_folder = if spec.plugin_id.is_empty() {
         None
     } else {
@@ -640,12 +701,12 @@ fn worker_launch(
         log_diagnostic(&diagnostic("RRS-H4002", &[("job_id", &spec.job_id)]), &[]);
     }
     let run_folder = PathBuf::from(&job_file.run_folder);
-    Ok(WorkerLaunch {
+    WorkerLaunch {
         environment_folder,
         job_file: job_file_path(&run_folder),
         run_folder,
         variables: variables.variables,
-    })
+    }
 }
 
 /// A box with both vendors computes on NVIDIA (platform flow 1.2), so AMD only when no NVIDIA GPU is there.
@@ -655,7 +716,7 @@ fn computes_on_amd(state: &NodeState) -> bool {
     has_vendor(AMD_VENDOR) && !has_vendor(NVIDIA_VENDOR)
 }
 
-fn new_job_token() -> Result<String, String> {
+pub(crate) fn new_job_token() -> Result<String, String> {
     let bytes = random_bytes(JOB_TOKEN_BYTES).map_err(|error| format!("no job token could be made: {error:?}"))?;
     let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(hex.concat())
@@ -664,7 +725,7 @@ fn new_job_token() -> Result<String, String> {
 /// A ready uv environment's folder (one whose `.rastai-ready` holds the bundle's lock), else the first named folder
 /// of this id that is an environment at all: a folder named like a uv folder only with its own marker
 /// (`is_usable_named_environment`), so a folder a failed or killed sync left is never a job's environment.
-fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
+pub(crate) fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
     if let Some(folder) = ready_environment_folder(state, environment_id) {
         return Some(folder);
     }
@@ -721,7 +782,7 @@ fn watch_job(state: &Arc<NodeState>, job_id: &str, mut child: Child) {
 }
 
 /// Follows the job's stdout.log and stderr.log onto the live queues (log_lines.rs), from where its own output starts.
-fn start_log_follower(state: &Arc<NodeState>, job_id: &str) {
+pub(crate) fn start_log_follower(state: &Arc<NodeState>, job_id: &str) {
     let found = {
         let table = lock_jobs(state);
         find_record(&table, job_id).map(|record| JobLogs {
@@ -746,7 +807,7 @@ fn finish_after_exit(state: &NodeState, job_id: &str, exit: ProcessExit) {
 }
 
 /// What `classify_exit` decides from: the record's own facts, the run's log for this job, stderr's tail, free space.
-fn exit_facts(state: &NodeState, job_id: &str, exit: ProcessExit) -> Option<ExitFacts> {
+pub(crate) fn exit_facts(state: &NodeState, job_id: &str, exit: ProcessExit) -> Option<ExitFacts> {
     let (record_facts, run_id, run_folder, oom_watch, stderr_start_offset) = {
         let table = lock_jobs(state);
         let record = find_record(&table, job_id)?;
@@ -856,6 +917,8 @@ pub(crate) fn finish_vanished_job(state: &NodeState, job_id: &str) {
     let Some(facts) = vanished_facts(state, job_id) else {
         return;
     };
+    // A self-test's verdicts reach the profile before its final state (contracts 4.4, "A node killed mid-job").
+    apply_vanished_self_test(state, job_id, facts.node_kill);
     finish_job(state, job_id, classify_vanished(&facts), None);
 }
 
@@ -1297,20 +1360,20 @@ pub(crate) fn job_has_ended(state: &NodeState, job_id: &str) -> bool {
 
 // ---- Small table helpers ----
 
-fn lock_jobs(state: &NodeState) -> MutexGuard<'_, JobTable> {
+pub(crate) fn lock_jobs(state: &NodeState) -> MutexGuard<'_, JobTable> {
     // A panic while the lock was held leaves plain data that is still whole, so the poison flag is ignored.
     state.jobs.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn find_record<'a>(table: &'a JobTable, job_id: &str) -> Option<&'a JobRecord> {
+pub(crate) fn find_record<'a>(table: &'a JobTable, job_id: &str) -> Option<&'a JobRecord> {
     table.records.iter().find(|record| record.info.job_id == job_id)
 }
 
-fn find_record_mut<'a>(table: &'a mut JobTable, job_id: &str) -> Option<&'a mut JobRecord> {
+pub(crate) fn find_record_mut<'a>(table: &'a mut JobTable, job_id: &str) -> Option<&'a mut JobRecord> {
     table.records.iter_mut().find(|record| record.info.job_id == job_id)
 }
 
-fn job_info(state: &NodeState, job_id: &str) -> Option<JobInfo> {
+pub(crate) fn job_info(state: &NodeState, job_id: &str) -> Option<JobInfo> {
     let table = lock_jobs(state);
     find_record(&table, job_id).map(|record| record.info.clone())
 }
@@ -1348,7 +1411,7 @@ pub(crate) fn job_may_ask_for_secret(state: &NodeState, job_id: &str, purpose: &
     find_record(&table, job_id).is_some_and(|record| may_ask_for_secret(&record.permissions, purpose))
 }
 
-fn record_token_hash(state: &NodeState, job_id: &str, token_hash: &str) {
+pub(crate) fn record_token_hash(state: &NodeState, job_id: &str, token_hash: &str) {
     let mut table = lock_jobs(state);
     if let Some(record) = find_record_mut(&mut table, job_id) {
         record.token_hash = token_hash.to_string();
@@ -1404,7 +1467,7 @@ fn attach_worker(state: &NodeState, job_id: &str, link: WorkerLink) {
     }
 }
 
-fn failed_outcome(found: Diagnostic) -> JobOutcome {
+pub(crate) fn failed_outcome(found: Diagnostic) -> JobOutcome {
     JobOutcome {
         state: JobState::Failed,
         reason: String::new(),
@@ -1501,6 +1564,58 @@ exec sleep 60
         std::fs::create_dir_all(&record.run_folder).unwrap();
         lock_jobs(state).records.push(record);
         spec.job_id
+    }
+
+    /// A running `doctor_selftest` job between two launches: no process, its self-test part entered.
+    fn self_test_between_launches(state: &NodeState) -> String {
+        let job_id = new_id(IdPrefix::Job).unwrap();
+        let spec = JobSpec {
+            job_id: job_id.clone(),
+            run_id: new_id(IdPrefix::Run).unwrap(),
+            kind: JobKind::DoctorSelftest as i32,
+            ..JobSpec::default()
+        };
+        let mut record = new_record(state, &spec);
+        record.info.state = JobState::Running as i32;
+        record.holds_run = true;
+        record.self_test = Some(SelfTestJob {
+            first_gpu_indices: vec![0, 1],
+            decided_gpu_indices: vec![0],
+            ..SelfTestJob::default()
+        });
+        lock_jobs(state).records.push(record);
+        job_id
+    }
+
+    // contracts 4.4 and layout 7.4, "A cancel between launches": with no launch running, CANCEL, KILL and TERMINATE
+    // are taken (no RRS-J0004 for the missing process) and no next launch starts; STOP and PAUSE never reach this kind.
+    #[test]
+    fn a_cancel_between_two_self_test_launches_starts_no_next_launch() {
+        use crate::jobs::self_test::{SelfTestSignal, begin_next_launch, self_test_signal};
+        let (_folder, state) = test_state("self-test-between");
+        for signal in [JobSignal::Cancel, JobSignal::Kill, JobSignal::Terminate] {
+            let job_id = self_test_between_launches(&state);
+            assert!(matches!(
+                self_test_signal(&state, &job_id, JobSignal::Stop),
+                SelfTestSignal::Refused(_)
+            ));
+            assert!(matches!(
+                self_test_signal(&state, &job_id, JobSignal::Pause),
+                SelfTestSignal::Refused(_)
+            ));
+            assert!(
+                begin_next_launch(&state, &job_id, vec![1]).is_some(),
+                "no cancel yet: the launch goes on"
+            );
+            assert!(matches!(
+                self_test_signal(&state, &job_id, signal),
+                SelfTestSignal::TakenBetweenLaunches
+            ));
+            assert!(
+                begin_next_launch(&state, &job_id, vec![1]).is_none(),
+                "{signal:?} starts no next launch"
+            );
+        }
     }
 
     fn exit_facts_for(job_id: &str, code: i32) -> ExitFacts {
@@ -1690,6 +1805,7 @@ exec sleep 60
             start_refusal: None,
             holds_run: false,
             download_stop: None,
+            self_test: None,
         }
     }
 

@@ -8,8 +8,10 @@
 //! `job_spec_from_json` (M1-45) reads the `job_spec` back when a restarted node reattaches the job, and the daemon
 //! reads it back from `run.json` when it launches a queued job (M1-47). `node_telemetry_to_json` (M1-47) is the
 //! `telemetry` field of `node.status`'s result (contracts 6.5).
+//! `hardware_profile_from_json` and `hardware_fingerprint_to_json` (M2-20) are the node's `hardware_profile.json`
+//! (contracts 4.4): the profile read back at the node's start, the self-test's fingerprint written beside it.
 //! `tests/proto_json_golden.rs` checks them against the golden messages in `fixtures/proto-golden/`. The
-//! `HardwareFingerprint` and `SamplingSettings` pairs join with the first code that reads them.
+//! `SamplingSettings` pair joins with the first code that reads it.
 //!
 //! The decode side reads what the node itself wrote into a file only its user can write (`job.json`, mode 0600), so
 //! it is lenient the way `job.json`'s own reader is: a field that is missing or of another type reads as its default
@@ -20,8 +22,8 @@
 //! compile here until it is written.
 
 use rastai_proto::common::v1::{
-    Diagnostic, GpuInfo, GpuTelemetry, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram, ResourceRequest,
-    SelfTestVerdict, Severity,
+    Diagnostic, GpuInfo, GpuTelemetry, HardwareFingerprint, HardwareProfile, LeaseClass, NodeTelemetry, ProcessVram,
+    ResourceRequest, SelfTestVerdict, Severity,
 };
 use rastai_proto::node::v1::{JobKind, JobSpec};
 use serde_json::{Map, Value};
@@ -114,6 +116,58 @@ pub fn hardware_profile_to_json(profile: &HardwareProfile) -> Value {
         let verdicts = self_tests.iter().map(self_test_verdict_to_json).collect();
         object.insert("self_tests".to_string(), Value::Array(verdicts));
     }
+    Value::Object(object)
+}
+
+/// The `HardwareProfile` a `hardware_profile_to_json` object holds (the node's `hardware_profile.json`, contracts
+/// 4.4). The error says why the value isn't a message at all.
+pub fn hardware_profile_from_json(value: &Value) -> Result<HardwareProfile, String> {
+    let Some(object) = value.as_object() else {
+        return Err("a HardwareProfile in JSON must be an object".to_string());
+    };
+    let gpus = read_list(object, "gpus").iter().filter_map(Value::as_object);
+    let verdicts = read_list(object, "self_tests").iter().filter_map(Value::as_object);
+    Ok(HardwareProfile {
+        cpu_model: read_text(object, "cpu_model"),
+        cpu_count: read_u32(object, "cpu_count"),
+        ram_total_bytes: read_u64(object, "ram_total_bytes"),
+        disk_free_bytes: read_u64(object, "disk_free_bytes"),
+        gpus: gpus.map(gpu_info_from_json).collect(),
+        driver_version: read_text(object, "driver_version"),
+        backend: read_text(object, "backend"),
+        self_test_unix_ms: read_i64(object, "self_test_unix_ms"),
+        self_tests: verdicts.map(self_test_verdict_from_json).collect(),
+    })
+}
+
+/// A run's `HardwareFingerprint` as protobuf JSON (contracts 4.1); the self-test's goes into `hardware_profile.json`.
+pub fn hardware_fingerprint_to_json(fingerprint: &HardwareFingerprint) -> Value {
+    let HardwareFingerprint {
+        environment_hash,
+        gpus,
+        driver_version,
+        backend_version,
+        torch_version,
+        dtype,
+        quantization,
+        attention_kernel,
+        seed,
+        deterministic,
+    } = fingerprint;
+    let mut object = Map::new();
+    put_text(&mut object, "environment_hash", environment_hash);
+    if !gpus.is_empty() {
+        let gpus = gpus.iter().map(gpu_info_to_json).collect();
+        object.insert("gpus".to_string(), Value::Array(gpus));
+    }
+    put_text(&mut object, "driver_version", driver_version);
+    put_text(&mut object, "backend_version", backend_version);
+    put_text(&mut object, "torch_version", torch_version);
+    put_text(&mut object, "dtype", dtype);
+    put_text(&mut object, "quantization", quantization);
+    put_text(&mut object, "attention_kernel", attention_kernel);
+    put_u64(&mut object, "seed", *seed);
+    put_bool(&mut object, "deterministic", *deterministic);
     Value::Object(object)
 }
 
@@ -267,6 +321,42 @@ fn gpu_info_to_json(gpu: &GpuInfo) -> Value {
     Value::Object(object)
 }
 
+fn gpu_info_from_json(object: &JsonObject) -> GpuInfo {
+    GpuInfo {
+        index: read_u32(object, "index"),
+        name: read_text(object, "name"),
+        architecture: read_text(object, "architecture"),
+        vram_bytes: read_u64(object, "vram_bytes"),
+        vendor: read_text(object, "vendor"),
+        driver_version: read_text(object, "driver_version"),
+    }
+}
+
+fn self_test_verdict_from_json(object: &JsonObject) -> SelfTestVerdict {
+    let diagnostic = object.get("diagnostic").and_then(Value::as_object);
+    SelfTestVerdict {
+        gpu_index: read_u32(object, "gpu_index"),
+        usable: object.get("usable").and_then(Value::as_bool).unwrap_or_default(),
+        diagnostic: diagnostic.map(diagnostic_from_json),
+    }
+}
+
+fn diagnostic_from_json(object: &JsonObject) -> Diagnostic {
+    Diagnostic {
+        code: read_text(object, "code"),
+        severity: read_enum(object, "severity", severity_number),
+        message: read_text(object, "message"),
+        path: read_text(object, "path"),
+        fix_text: read_text(object, "fix_text"),
+        fix_command_id: read_text(object, "fix_command_id"),
+        fix_arguments_json: read_text(object, "fix_arguments_json"),
+    }
+}
+
+fn severity_number(name: &str) -> Option<i32> {
+    Severity::from_str_name(name).map(|severity| severity as i32)
+}
+
 fn resource_request_from_json(object: &JsonObject) -> ResourceRequest {
     let gpu_indices = read_list(object, "gpu_indices")
         .iter()
@@ -327,6 +417,15 @@ fn read_u32(object: &JsonObject, key: &str) -> u32 {
 
 fn read_u64(object: &JsonObject, key: &str) -> u64 {
     object.get(key).and_then(u64_from_value).unwrap_or_default()
+}
+
+fn read_i64(object: &JsonObject, key: &str) -> i64 {
+    let value = match object.get(key) {
+        Some(Value::String(text)) => text.parse().ok(),
+        Some(Value::Number(number)) => number.as_i64(),
+        _ => None,
+    };
+    value.unwrap_or_default()
 }
 
 /// An enum by its name, or by its number (what the mapping writes for a number it doesn't know).

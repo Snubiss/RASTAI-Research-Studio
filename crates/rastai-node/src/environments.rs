@@ -222,6 +222,18 @@ const ENVIRONMENT_OUTPUT_READERS: u8 = 3;
 pub struct EnvironmentChoice {
     pub environment_id: String,
     pub reasons: Vec<Diagnostic>,
+    /// Each detected GPU this environment can't use, with its `RRS-H4004` (also among `reasons`): the node gives each
+    /// one a verdict of its own, `usable` false (contracts 4.4, "How the result is used").
+    pub unsupported_gpus: Vec<UnsupportedGpu>,
+}
+
+/// A detected GPU the picked environment can't use. Indices count per vendor (an NVIDIA 0 and an AMD 0 can both be
+/// there), so the vendor goes with the index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnsupportedGpu {
+    pub gpu_index: u32,
+    pub vendor: String,
+    pub reason: Diagnostic,
 }
 
 /// Where the node finds the bundle and how long the check may take. `production_environment_options` gives the
@@ -396,22 +408,33 @@ pub fn pick_environment_id(hardware: &HardwareProfile, supported_amd_targets: &[
     let nvidia: Vec<&GpuInfo> = gpus_of(hardware, NVIDIA_VENDOR);
     let amd: Vec<&GpuInfo> = gpus_of(hardware, AMD_VENDOR);
     if let Some(mut choice) = nvidia_choice(hardware, &nvidia) {
-        choice.reasons.extend(unused_gpus(&amd, &choice.environment_id));
+        let unused_amd = unused_gpus(&amd, &choice.environment_id);
+        add_unsupported(&mut choice, unused_amd);
         return choice;
     }
-    let mut reasons = unused_gpus(&nvidia, CUDA13_ENVIRONMENT);
+    let mut unsupported = unused_gpus(&nvidia, CUDA13_ENVIRONMENT);
     let (rocm_gpus, other_amd): (Vec<&GpuInfo>, Vec<&GpuInfo>) = amd
         .iter()
         .copied()
         .partition(|gpu| supported_amd_targets.contains(&gpu.architecture));
-    reasons.extend(unused_gpus(&other_amd, ROCM_ENVIRONMENT));
+    unsupported.extend(unused_gpus(&other_amd, ROCM_ENVIRONMENT));
     if !rocm_gpus.is_empty() {
-        return choice(ROCM_ENVIRONMENT, reasons);
+        let mut picked = choice(ROCM_ENVIRONMENT, Vec::new());
+        add_unsupported(&mut picked, unsupported);
+        return picked;
     }
-    if reasons.is_empty() {
-        reasons.push(diagnostic(CODE_NO_USABLE_GPU, &[]));
+    let mut picked = choice(CPU_ENVIRONMENT, Vec::new());
+    if unsupported.is_empty() {
+        picked.reasons.push(diagnostic(CODE_NO_USABLE_GPU, &[]));
     }
-    choice(CPU_ENVIRONMENT, reasons)
+    add_unsupported(&mut picked, unsupported);
+    picked
+}
+
+/// Notes the GPUs the environment can't use, as reasons and as their own list.
+fn add_unsupported(choice: &mut EnvironmentChoice, unsupported: Vec<UnsupportedGpu>) {
+    choice.reasons.extend(unsupported.iter().map(|gpu| gpu.reason.clone()));
+    choice.unsupported_gpus.extend(unsupported);
 }
 
 /// The NVIDIA environment, or None when no NVIDIA GPU has a compute capability detection could read.
@@ -443,7 +466,9 @@ fn nvidia_choice(hardware: &HardwareProfile, nvidia: &[&GpuInfo]) -> Option<Envi
         return Some(choice(CUDA126_ENVIRONMENT, Vec::new()));
     }
     // A box with both generations runs cuda13 on the newer GPUs; cuda13 has no kernels for the older ones.
-    Some(choice(CUDA13_ENVIRONMENT, unused_gpus(&old_gpus, CUDA13_ENVIRONMENT)))
+    let mut picked = choice(CUDA13_ENVIRONMENT, Vec::new());
+    add_unsupported(&mut picked, unused_gpus(&old_gpus, CUDA13_ENVIRONMENT));
+    Some(picked)
 }
 
 fn is_cuda13_gpu(gpu: &GpuInfo) -> bool {
@@ -469,8 +494,8 @@ fn gpus_of<'a>(hardware: &'a HardwareProfile, vendor: &str) -> Vec<&'a GpuInfo> 
     hardware.gpus.iter().filter(|gpu| gpu.vendor == vendor).collect()
 }
 
-/// RRS-H4004 for each GPU the environment can't use.
-fn unused_gpus(gpus: &[&GpuInfo], environment_id: &str) -> Vec<Diagnostic> {
+/// RRS-H4004 for each GPU the environment can't use, with the GPU's index.
+fn unused_gpus(gpus: &[&GpuInfo], environment_id: &str) -> Vec<UnsupportedGpu> {
     let mut reasons = Vec::new();
     for gpu in gpus {
         let architecture = if gpu.architecture.is_empty() {
@@ -484,7 +509,11 @@ fn unused_gpus(gpus: &[&GpuInfo], environment_id: &str) -> Vec<Diagnostic> {
             ("architecture", architecture),
             ("backend", environment_id),
         ];
-        reasons.push(diagnostic(CODE_ARCHITECTURE_UNSUPPORTED, &values));
+        reasons.push(UnsupportedGpu {
+            gpu_index: gpu.index,
+            vendor: gpu.vendor.clone(),
+            reason: diagnostic(CODE_ARCHITECTURE_UNSUPPORTED, &values),
+        });
     }
     reasons
 }
@@ -493,6 +522,16 @@ fn choice(environment_id: &str, reasons: Vec<Diagnostic>) -> EnvironmentChoice {
     EnvironmentChoice {
         environment_id: environment_id.to_string(),
         reasons,
+        unsupported_gpus: Vec::new(),
+    }
+}
+
+/// The vendor whose GPUs an environment computes on; None for `cpu`.
+pub fn environment_vendor(environment_id: &str) -> Option<&'static str> {
+    match environment_id {
+        CUDA13_ENVIRONMENT | CUDA126_ENVIRONMENT => Some(NVIDIA_VENDOR),
+        ROCM_ENVIRONMENT => Some(AMD_VENDOR),
+        _ => None,
     }
 }
 
@@ -596,9 +635,15 @@ pub async fn list_environments(state: &NodeState) -> Vec<EnvironmentInfo> {
 /// The folder of a ready environment with this id and the bundle's lock; None when there is none. The job supervisor
 /// runs jobs there.
 pub fn ready_environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
+    ready_environment(state, environment_id).map(|(folder, _)| folder)
+}
+
+/// The folder of a ready environment with this id and the bundle's lock, and that lock's hash; None when there is
+/// none. A `doctor_selftest` job records the hash its verdicts were made under (contracts 4.4).
+pub fn ready_environment(state: &NodeState, environment_id: &str) -> Option<(PathBuf, String)> {
     let plan = uv_environment_plan(state, environment_id)?;
     read_ready_marker(&plan.folder, &plan.lock_hash)?;
-    Some(plan.folder)
+    Some((plan.folder, plan.lock_hash))
 }
 
 /// Whether a named environment folder (the daemon's list of `<data>/envs/`, the tests' folders) may run jobs: the one

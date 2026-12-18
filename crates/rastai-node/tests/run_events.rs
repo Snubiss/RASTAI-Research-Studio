@@ -133,6 +133,7 @@ exec sleep 60
             }],
             downloads: production_download_job_options(),
             uv_environments: production_environment_options(),
+            self_test: rastai_node::jobs::self_test::default_self_test_times(),
         };
         start_node(options).await
     }
