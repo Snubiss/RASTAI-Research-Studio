@@ -2694,8 +2694,8 @@ Source: `catalog/errors/RRS-M.json`.
 
 - **Severity:** error
 - **Message:** The model configuration {file_name} can't be read: {reason}.
-- **In plain words:** The file that describes this model's shape can't be used: it isn't valid JSON, it is too large, or a setting the model needs is missing or has the wrong kind of value.
-- **Fix:** Read the reason in the message. A damaged file comes back whole with a fresh download of the model; a file that comes this way from the model's publisher can't be loaded as it is.
+- **In plain words:** The file that describes this model's shape can't be used: it isn't valid JSON, it is too large, a setting the model needs is missing or has the wrong kind of value, or a setting is given twice with two different values.
+- **Fix:** Read the reason in the message. A damaged file comes back whole with a fresh download of the model; a file that comes this way from the model's publisher can't be loaded as it is. A file that gives a setting twice, in an older and a newer layout, loads once one of the two is removed.
 
 <a id="rrs-m1005"></a>
 
