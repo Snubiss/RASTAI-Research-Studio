@@ -16,8 +16,9 @@ const FOLDER_PREFIX: &str = "rcr";
 const CPU_PYTHON: &str = "../../.dev/envs/cpu/bin/python";
 const DESIGN: &str = "../../templates/designs/textcnn.rrsmodel";
 const DATASET: &str = "../../fixtures/datasets/textcnn_tiny.jsonl";
-/// `<data>/envs/<environment_id>-<lock_hash12>/`: the embedded node finds the cpu environment here (daemon.rs).
-const ENVIRONMENT_FOLDER: &str = "cpu-000000000000";
+/// A developer-named folder of `<data>/envs/`: the embedded node finds the cpu environment there (daemon.rs). A
+/// uv-named one (`cpu-<lock_hash12>`) would need its own `.rastai-ready` marker.
+const ENVIRONMENT_FOLDER: &str = "cpu-dev";
 const EXECUTABLE_MODE: u32 = 0o755;
 /// The budget guards against a hang, not a slow machine: a TextCNN run took 60 s at load average 90 (#234), and a
 /// row waits on a start, a run and a restart.

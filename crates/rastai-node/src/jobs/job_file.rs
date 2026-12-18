@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::jobs::signals::ProcessIdentity;
+use crate::jobs::signals::{ProcessIdentity, leads_own_group};
 
 /// The file's name in the run folder.
 pub const JOB_FILE: &str = "job.json";
@@ -66,7 +66,7 @@ pub fn job_file_path(run_folder: &Path) -> PathBuf {
 /// worker leads its own group (`setsid`, spawn.rs), and the node signals the whole group, so a file that names some
 /// other group's member must never make the node signal that group.
 pub fn recorded_process(job_file: &JobFile) -> Option<ProcessIdentity> {
-    if job_file.pid == 0 || job_file.pid != job_file.process_group_id {
+    if !leads_own_group(job_file.pid, job_file.process_group_id) {
         return None;
     }
     Some(ProcessIdentity {
@@ -283,6 +283,12 @@ mod tests {
         };
         assert_eq!(recorded_process(&member_of_another_group), None);
         assert_eq!(recorded_process(&JobFile::default()), None);
+        let init = JobFile {
+            pid: 1,
+            process_group_id: 1,
+            ..sample()
+        };
+        assert_eq!(recorded_process(&init), None, "pid 1's group is every process");
     }
 
     #[test]

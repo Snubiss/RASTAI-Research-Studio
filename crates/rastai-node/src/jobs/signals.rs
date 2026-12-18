@@ -117,6 +117,19 @@ pub fn parse_process_stat(text: &str) -> Option<StatFields> {
     })
 }
 
+/// Whether a recorded pid may be signalled as the leader of its own process group: above 1 and leading the group it
+/// names. Group 0 and group 1 would make `kill -- -<group>` reach the sender's own group or every process the user may
+/// signal, and a pid that doesn't lead its group would make the node signal someone else's group. Every process the
+/// node starts leads its own group (`setsid` for workers, `process_group(0)` for uv and the environment check).
+pub fn leads_own_group(pid: u32, process_group_id: u32) -> bool {
+    pid > 1 && pid == process_group_id
+}
+
+/// The node's own process group, from `/proc/self/stat`; None where `/proc` can't be read.
+pub fn own_process_group() -> Option<u32> {
+    read_stat_fields(std::process::id()).map(|fields| fields.process_group_id)
+}
+
 /// Whether `expected.pid` is still the process the node recorded: same boot, same start ticks, same group.
 pub fn is_same_process(expected: &ProcessIdentity) -> bool {
     read_process_identity(expected.pid).as_ref() == Some(expected)

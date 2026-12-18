@@ -34,9 +34,9 @@ use common::{DaemonGuard, daemon_processes, final_codes, final_line, run_rastai,
 const DESIGN: &str = "templates/designs/textcnn.rrsmodel";
 const DATASET: &str = "fixtures/datasets/textcnn_tiny.jsonl";
 /// The cpu environment's interpreter (`just env-cpu`), and where the embedded node looks for the environment
-/// (`<data>/envs/<environment_id>-<lock_hash12>/`, as rastai-server's tests/train_jobs.rs links it).
+/// (a developer-named folder of `<data>/envs/`, as rastai-server's tests/train_jobs.rs links it).
 const CPU_PYTHON: &str = ".dev/envs/cpu/bin/python";
-const ENVIRONMENT_FOLDER: &str = "cpu-000000000000";
+const ENVIRONMENT_FOLDER: &str = "cpu-dev";
 const EXECUTABLE_MODE: u32 = 0o755;
 const ENDED_JOB_STATES: &[&str] = &["succeeded", "failed", "cancelled"];
 const SUCCEEDED_STATE: &str = "succeeded";
