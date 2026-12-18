@@ -17,6 +17,7 @@ const CODE_NOT_SERIALIZABLE: &str = "RRS-E1006";
 /// The planner's and model hash's caller-misuse refusals (contracts 10.3). `hashing.rs` builds its refusal with it too,
 /// so the code string has one owner.
 pub(crate) const CODE_UNPLANNABLE_LAYOUT: &str = "RRS-E1007";
+const CODE_ZIP_UNWRITABLE: &str = "RRS-E1008";
 const CODE_REFERENCE_UNRESOLVED: &str = "RRS-E2001";
 const CODE_FILE_TOO_LARGE: &str = "RRS-E5003";
 const CODE_TOO_DEEP: &str = "RRS-E5004";
@@ -84,6 +85,9 @@ pub enum FormatsError {
     /// A zip uses something Rastai doesn't read: encryption, a compression method other than stored or deflate, or
     /// several disks. Refused rather than guessed at.
     ZipUnsupported { reason: &'static str },
+    /// A zip can't be written as asked (`zip/writer.rs`): a name the reader would refuse, a duplicate name, a source
+    /// whose bytes differ from its declared size, or an archive that would need ZIP64, which M2 doesn't write.
+    ZipUnwritable { reason: &'static str },
 }
 
 impl FormatsError {
@@ -108,6 +112,7 @@ impl FormatsError {
             FormatsError::ZipLimit { .. } => CODE_ZIP_LIMIT,
             FormatsError::ZipMalformed { .. } => CODE_ZIP_MALFORMED,
             FormatsError::ZipUnsupported { .. } => CODE_ZIP_UNSUPPORTED,
+            FormatsError::ZipUnwritable { .. } => CODE_ZIP_UNWRITABLE,
         }
     }
 }
@@ -179,6 +184,7 @@ mod tests {
             (escape, "RRS-E5001"),
             (limit, "RRS-E5002"),
             (FormatsError::ZipMalformed { reason: "r" }, "RRS-E5007"),
+            (FormatsError::ZipUnwritable { reason: "r" }, "RRS-E1008"),
             (FormatsError::ZipUnsupported { reason: "r" }, "RRS-E5008"),
         ]);
     }
