@@ -97,12 +97,15 @@ mod tests {
         let events = event_descriptions(&descriptor_set_for_every_row()).unwrap();
         let progress = events.iter().find(|event| event.event_type == "job.progress").unwrap();
         assert_eq!(progress.event_class, "ephemeral");
-        assert_eq!(progress.emitter, "worker");
+        // The emitter is the contracts 7.3 cell as it is, never split: a cell naming two emitters stays one string.
+        assert_eq!(progress.emitter, "worker, node");
         assert_eq!(progress.payload_type, "rastai.events.v1.JobProgress");
         assert_eq!(progress.stability, "preview");
         assert_eq!(progress.since_version, "0.1.0");
         assert_eq!(progress.fields.len(), 1);
         assert_eq!(progress.fields[0].name, "subject_id");
+        let metrics = events.iter().find(|event| event.event_type == "run.metrics").unwrap();
+        assert_eq!(metrics.emitter, "worker");
     }
 
     #[test]
