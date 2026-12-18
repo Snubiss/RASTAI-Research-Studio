@@ -1183,7 +1183,7 @@ class DpoRecipe(Recipe):
     def restore_state(self, state: dict) -> None: ...
 ```
 
-Called by: `rastai_worker/jobs/train.py` (`build_training_context`, `train`), `rastai_rl/rl_run.py` (`optimizer_step`, losses, checkpoints), `rastai_worker/jobs/export.py` (`export_checkpoint`), `rastai_worker/jobs/doctor_selftest.py` (`recipe_availability`), `rastai.train` (facade for plugin recipes).
+Called by: `rastai_worker/jobs/train.py` (`build_training_context`, `train`), `rastai_rl/rl_run.py` (`optimizer_step`, losses, checkpoints), `rastai_worker/jobs/export.py` (`export_checkpoint`), `rastai_worker/jobs/doctor_selftest.py` (`recipe_availability`, M5), `rastai.train` (facade for plugin recipes).
 
 ### 5.3 Decisions inside the trainer
 
@@ -1196,7 +1196,7 @@ Called by: `rastai_worker/jobs/train.py` (`build_training_context`, `train`), `r
 - **Optimizer state as tensors.** AdamW state is saved by parameter name (`<parameter>.exp_avg`, `<parameter>.exp_avg_sq`, `<parameter>.step`), not by index, so a resume survives a reordering. Hyperparameters come back from the run record; only the schedule position goes in `resume.json`'s `scheduler{}`.
 - **RNG without pickle.** `rng.safetensors` holds `torch_cpu` and `cuda_<index>` byte tensors. Shuffling is a pure function of (shuffle seed, epoch), so the loader needs no RNG state.
 - **Checkpoint cadence** follows `checkpoint_policy_json` in the `JobSpec` (default `training.checkpoint{keep_last 3, interval_minutes 15}`; shorter on remote or preemptible nodes).
-- **Capability matrix.** `capability.py` holds the rules (bf16 needs Ampere or newer; QLoRA needs a 4-bit kernel for the backend and architecture, checked on sm_120; FSDP2 needs two or more GPUs; CPU gets float32 and small models only). The doctor self-test job runs them on each node and reports the result; `recipe.list` reads the stored result, so the rules live in one place.
+- **Capability matrix.** `capability.py` holds the rules (bf16 needs Ampere or newer; QLoRA needs a 4-bit kernel for the backend and architecture, checked on sm_120; FSDP2 needs two or more GPUs; CPU gets float32 and small models only). The doctor self-test job runs them on each node and reports the result (from M5; the M2 job of contracts 4.4 doesn't, contracts 14 row 31); `recipe.list` reads the stored result, so the rules live in one place.
 - **Multi-GPU.** DDP via `torch.distributed`, FSDP2 when the model doesn't fit per GPU. Checkpoints gather the full state to rank 0 and write safetensors; `torch.distributed.checkpoint` is not used (its metadata file is pickled).
 - **Export.** `export.py` merges adapters into a copy of the base, then writes: safetensors with provenance in `__metadata__`; GGUF (f32, f16, bf16, Q8_0) through `rastai_models.io.gguf_writer`; an Ollama Modelfile that relies on the GGUF's `tokenizer.chat_template`; and the folder the node pushes to the HF Hub. K-quants (Q4_K_M and friends) are made node-side by the pinned llama.cpp build's `llama-quantize`, a §27 engine process. Base-model and dataset licenses go into the metadata and the model card.
 - **Teach it keeps the 1B model.** The First Run default is 1B, and offline analyses keep it. If a train job's VRAM lease pauses the chat model, the UI says so plainly; the trainer never unloads anything on its own. Read-only CUDA IPC sharing of the frozen base between the chat job and the training job is on M5's completion list, behind a measurement gate: it ships only if it measurably cuts load time or VRAM, and only if the handle travels as plain bytes through the host (no pickle, rule 1.4.1). Otherwise it is dropped.
@@ -1458,7 +1458,7 @@ python/rastai_worker/
       data_check.py             dataset.check
       compile_design.py         design.import, design.compile, design.eject (named so it does not shadow the builtin)
       export.py                 checkpoint.export, design.export_onnx, the folder for checkpoint.push
-      doctor_selftest.py        numerical self-test against a CPU reference; capability matrix
+      doctor_selftest.py        numerical self-test against a CPU reference (contracts 4.4); capability matrix (M5)
       plugin_entry.py           eval and lens jobs: import JobSpec.entry and call it
   tests/
 ```
@@ -1573,7 +1573,7 @@ The node writes `runs/<run_id>/job.json` before spawning the worker (contracts.m
 | `data_check` | `dataset.check` | `jobs/data_check.py` | `rastai_data.checks` |
 | `compile` | `design.import`, `design.compile`, `design.eject` | `jobs/compile_design.py` | `rastai_models` importers, compiler, smoke, eject |
 | `export` | `checkpoint.export`, `checkpoint.push` (prepares the folder; the node uploads), `design.export_onnx` | `jobs/export.py` | `rastai_train.export_checkpoint`; `rastai_models.export_onnx` |
-| `doctor_selftest` | `system.doctor` | `jobs/doctor_selftest.py` | tiny forward pass GPU vs CPU; `rastai_train.recipe_availability` |
+| `doctor_selftest` | `system.doctor` | `jobs/doctor_selftest.py` | matmuls and a tiny forward pass GPU vs CPU (contracts 4.4); `rastai_train.recipe_availability` (M5) |
 | `plugin_module` | `plugin.enable` for a plugin with a `python` entry | `plugin_module.py` | the plugin's `handle_command` |
 
 `JobSpec.entry` is `<module>:<function>` (contracts 4.4), for example `rastai_eval.suite_job:run_suite_job`.

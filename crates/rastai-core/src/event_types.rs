@@ -154,6 +154,12 @@ pub const EVENT_TYPES: &[EventTypeRow] = &[
         "rastai.common.v1.SelfTestVerdict",
         "worker",
     ),
+    m2_row(
+        "hardware.gpu_self_test_begun",
+        EventClass::Durable,
+        "rastai.events.v1.GpuSelfTestBegun",
+        "worker",
+    ),
 ];
 
 /// A row of the M1 event types: every one is `Preview` and arrived in the same version.

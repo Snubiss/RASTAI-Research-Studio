@@ -121,8 +121,9 @@ pub struct HardwareProfile {
     /// When the last self-test finished, in Unix milliseconds; 0 when none has run on this hardware.
     #[prost(int64, tag="8")]
     pub self_test_unix_ms: i64,
-    /// One verdict per GPU the last self-test reached, ascending by gpu_index; empty on a CPU-only node or before any
-    /// self-test. A GPU with no verdict here, or one that isn't usable, runs no job (contracts 4.4, RRS-H1005).
+    /// Ascending by gpu_index: one verdict per GPU a self-test reached, and one (RRS-H4004) per detected GPU the environment
+    /// pick can't use. A GPU with no verdict is untested. A GPU with no verdict, or one that isn't usable, runs no job
+    /// (contracts 4.4, RRS-H1005).
     #[prost(message, repeated, tag="9")]
     pub self_tests: ::prost::alloc::vec::Vec<SelfTestVerdict>,
 }

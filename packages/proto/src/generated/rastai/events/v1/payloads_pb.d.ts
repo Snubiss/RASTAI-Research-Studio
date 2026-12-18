@@ -164,6 +164,12 @@ export declare type EventPayload = Message<"rastai.events.v1.EventPayload"> & {
      */
     value: SelfTestVerdict;
     case: "hardwareGpuSelfTested";
+  } | {
+    /**
+     * @generated from field: rastai.events.v1.GpuSelfTestBegun hardware_gpu_self_test_begun = 22;
+     */
+    value: GpuSelfTestBegun;
+    case: "hardwareGpuSelfTestBegun";
   } | { case: undefined; value?: undefined };
 };
 
@@ -849,8 +855,8 @@ export declare const EgressActiveSchema: GenMessage<EgressActive>;
 /**
  * hardware.self_test_started (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written once, before the
  * first GPU check: the GPUs the self-test will test, in the order it tests them, and the software it tests them with.
- * A hardware.gpu_self_tested record follows for each GPU the self-test finishes; the node gives a verdict to a GPU the
- * worker was testing when it died or was killed (contracts 4.4).
+ * For each GPU a hardware.gpu_self_test_begun record comes before its checks and a hardware.gpu_self_tested record after
+ * them; the node gives a verdict to a GPU that began and has none when the worker died or was killed (contracts 4.4).
  *
  * @generated from message rastai.events.v1.SelfTestStarted
  */
@@ -875,6 +881,27 @@ export declare type SelfTestStarted = Message<"rastai.events.v1.SelfTestStarted"
  * Use `create(SelfTestStartedSchema)` to create a new message.
  */
 export declare const SelfTestStartedSchema: GenMessage<SelfTestStarted>;
+
+/**
+ * hardware.gpu_self_test_begun (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written before the first
+ * device call on one GPU, so the node knows which GPU a hang or a crash belongs to and when its watchdog starts.
+ *
+ * @generated from message rastai.events.v1.GpuSelfTestBegun
+ */
+export declare type GpuSelfTestBegun = Message<"rastai.events.v1.GpuSelfTestBegun"> & {
+  /**
+   * The GPU's physical index.
+   *
+   * @generated from field: uint32 gpu_index = 1;
+   */
+  gpuIndex: number;
+};
+
+/**
+ * Describes the message rastai.events.v1.GpuSelfTestBegun.
+ * Use `create(GpuSelfTestBegunSchema)` to create a new message.
+ */
+export declare const GpuSelfTestBegunSchema: GenMessage<GpuSelfTestBegun>;
 
 /**
  * Which output stream of a job's process a log line came from.

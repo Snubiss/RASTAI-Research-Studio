@@ -18,9 +18,9 @@ use rastai_proto::common::v1::{
 };
 use rastai_proto::events::v1::{
     ArtifactCreated, ArtifactParent, BusEvent, CheckpointSaved, CommandFinished, DiagnosticReported, DocumentChanged,
-    DownloadFinished, DownloadProgress, EgressActive, EventPayload, EventRecord, EventTypeDescriptor, JobLogLine,
-    JobProgress, JobStateChanged, ListEventTypesRequest, ListEventTypesResponse, NodeStateChanged, PinChanged,
-    PluginEventPayload, PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
+    DownloadFinished, DownloadProgress, EgressActive, EventPayload, EventRecord, EventTypeDescriptor, GpuSelfTestBegun,
+    JobLogLine, JobProgress, JobStateChanged, ListEventTypesRequest, ListEventTypesResponse, NodeStateChanged,
+    PinChanged, PluginEventPayload, PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
     SubscribeRequest,
 };
 use rastai_proto::node::v1::{
@@ -96,6 +96,7 @@ const EVENTS_MESSAGES: &[(&str, RoundTrip)] = &[
     ("EventPayload", round_trip::<EventPayload>),
     ("EventRecord", round_trip::<EventRecord>),
     ("EventTypeDescriptor", round_trip::<EventTypeDescriptor>),
+    ("GpuSelfTestBegun", round_trip::<GpuSelfTestBegun>),
     ("JobLogLine", round_trip::<JobLogLine>),
     ("JobProgress", round_trip::<JobProgress>),
     ("JobStateChanged", round_trip::<JobStateChanged>),
