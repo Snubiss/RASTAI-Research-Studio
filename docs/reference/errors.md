@@ -1482,10 +1482,10 @@ Source: `catalog/errors/RRS-N.json`.
 
 <a id="rrs-n0004"></a>
 
-### RRS-N0004: The node lacks a capability this job needs
+### RRS-N0004: The node lacks a capability this request needs
 
 - **Severity:** error
-- **Message:** Node {node_id} lacks the capability {capability} that this job needs.
+- **Message:** Node {node_id} lacks the capability {capability} that this request needs.
 - **In plain words:** This computer can't run this kind of task.
 - **Fix:** Pick another node, or update this one.
 
@@ -2036,11 +2036,11 @@ Source: `catalog/errors/RRS-H.json`.
 
 <a id="rrs-h4001"></a>
 
-### RRS-H4001: NVIDIA driver too old for CUDA 13; using cuda126
+### RRS-H4001: NVIDIA driver not known to support CUDA 13; using cuda126
 
 - **Severity:** warning
-- **Message:** NVIDIA driver {driver_version} is too old for CUDA 13; using the cuda126 environment.
-- **In plain words:** Your graphics driver is a bit old, so Rastai uses an older GPU toolkit.
+- **Message:** NVIDIA driver {driver_version} isn't known to support CUDA 13 (it needs 580 or newer); using the cuda126 environment.
+- **In plain words:** Rastai can't confirm your graphics driver is new enough, so it uses an older GPU toolkit.
 - **Fix:** Update the NVIDIA driver for the newest toolkit.
 
 <a id="rrs-h4002"></a>
