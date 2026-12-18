@@ -114,6 +114,9 @@ pub struct NodeLink {
     /// Set when the node goes unreachable and kept through failed attempts until the next connect, which then logs
     /// `RRS-N2003` (reconnected): a failed attempt moves the link to connecting, so its state can't tell.
     pub was_unreachable: bool,
+    /// True once the `ListJobs` snapshot after the current connect is recorded; false from any other state. Until
+    /// then the node isn't ready for launches or resends (contracts 4.4, "Launches wait for the node's job list").
+    pub jobs_listed: bool,
     pub connection: Arc<NodeConnection>,
 }
 
@@ -151,6 +154,7 @@ pub fn embedded_node_links(node_id: &str, socket_path: &Path) -> NodeLinks {
         retry_at_unix_ms: 0,
         retry_backoff_seconds: RECONNECT_FIRST_BACKOFF_SECONDS,
         was_unreachable: false,
+        jobs_listed: false,
         connection: Arc::new(NodeConnection {
             node_id: node_id.to_string(),
             channel: Mutex::new(None),
@@ -176,6 +180,34 @@ pub fn node_is_known(server: &Server, node_id: &str) -> bool {
 
 pub fn link_is_connected(server: &Server, node_id: &str) -> bool {
     link_state(server, node_id) == Some(NodeState::Connected)
+}
+
+/// Connected, and its job list after the connect is recorded (contracts 4.4): the scheduler may launch on it.
+pub fn link_is_ready_for_launches(server: &Server, node_id: &str) -> bool {
+    with_link(server, node_id, |link| {
+        link.state == NodeState::Connected && link.jobs_listed
+    })
+    .unwrap_or(false)
+}
+
+/// The connected nodes whose job list isn't recorded yet: the scheduler asks them again on each pass.
+pub fn nodes_waiting_for_job_list(server: &Server) -> Vec<String> {
+    let links = lock_links(server);
+    links
+        .iter()
+        .filter(|link| link.state == NodeState::Connected && !link.jobs_listed)
+        .map(|link| link.node_id.clone())
+        .collect()
+}
+
+/// Records that the node's job list after this connect is recorded. A link that left `connected` meanwhile stays
+/// waiting: its next connect lists again.
+pub fn mark_jobs_listed(server: &Server, node_id: &str) {
+    with_link(server, node_id, |link| {
+        if link.state == NodeState::Connected {
+            link.jobs_listed = true;
+        }
+    });
 }
 
 pub fn link_state(server: &Server, node_id: &str) -> Option<NodeState> {
@@ -559,7 +591,12 @@ fn heartbeat_limits(server: &Server) -> (i64, i64) {
 
 /// Moves the link to `to`; a real change writes the node's row and records `node.state_changed`.
 async fn move_link_state(server: &Server, node_id: &str, to: NodeState) {
-    let from = with_link(server, node_id, |link| std::mem::replace(&mut link.state, to));
+    let from = with_link(server, node_id, |link| {
+        if to != NodeState::Connected {
+            link.jobs_listed = false;
+        }
+        std::mem::replace(&mut link.state, to)
+    });
     let Some(from) = from else {
         return;
     };

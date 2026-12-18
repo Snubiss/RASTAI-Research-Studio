@@ -14,13 +14,14 @@ use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::run_state_changed::State;
 use rastai_proto::events::v1::{
     ArtifactCreated, ArtifactParent, CheckpointSaved, CommandFinished, DiagnosticReported, DocumentChanged,
-    EventPayload, EventRecord, GpuSelfTestBegun, JobStateChanged, NodeStateChanged, PinChanged, PluginEventPayload,
-    PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
+    DownloadFinished, EventPayload, EventRecord, GpuSelfTestBegun, JobStateChanged, NodeStateChanged, PinChanged,
+    PluginEventPayload, PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
 };
 use rastai_store::index::documents::{DocumentRow, get_document};
 use rastai_store::index::journal::{JournalStartedRow, get_journal};
 use rastai_store::index::kept_tables::{NodeRow, PluginRow, get_node, get_plugin};
 use rastai_store::index::log_cursors::get_log_cursor;
+use rastai_store::index::models::{ModelRow, get_model};
 use rastai_store::index::reads::{list_table_columns, list_table_rows, open_index_reader};
 use rastai_store::index::runs::{JobRow, RunRow, get_job, get_run};
 use rastai_store::index::writes::IndexWrite;
@@ -577,6 +578,135 @@ fn a_failed_job_keeps_its_error_code() {
     assert_eq!(job.pid, Some(4242));
     assert_eq!(job.node_id, NODE_ID);
     drop(reader);
+    runtime.block_on(close_store(store));
+    remove_test_folder(&paths);
+}
+
+/// A `job.state_changed` record of the job moving from `running` to `failed` with `code`.
+fn failed_job_record(sequence: u64, run_id: &str, job_id: &str, code: &str) -> EventRecord {
+    let moved = JobStateChanged {
+        job_id: job_id.to_string(),
+        from_state: JobState::Running as i32,
+        to_state: JobState::Failed as i32,
+        diagnostic: Some(Diagnostic {
+            code: code.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    record(sequence, run_id, "job.state_changed", Payload::JobStateChanged(moved))
+}
+
+// M2-19 (contracts 8.2, "Job rows without a run row"): a download's row has no runs row; its records move it all the
+// same, and a record of a job with neither a row nor a runs row inserts nothing.
+#[test]
+fn a_job_row_without_a_run_row_is_moved_and_never_made_up() {
+    let paths = test_paths("indexer-download-job");
+    let runtime = runtime();
+    let store = open_store(&paths).unwrap();
+    let download_run = "run_01JC2B3C4D5E6F7G8H9J0K1M2N";
+    let download_job = "job_01JC2B3C4D5E6F7G8H9J0K1M2N";
+    let unknown_job = "job_01JD2B3C4D5E6F7G8H9J0K1M2N";
+    let queued = JobRow {
+        job_id: download_job.to_string(),
+        run_id: download_run.to_string(),
+        node_id: NODE_ID.to_string(),
+        kind: "download".to_string(),
+        state: "queued".to_string(),
+        pid: None,
+        process_group_id: None,
+        exit_code: None,
+        error_code: String::new(),
+    };
+    runtime
+        .block_on(write_index(&store.index, IndexWrite::UpsertJob(queued)))
+        .unwrap();
+    let records = vec![
+        failed_job_record(1, download_run, download_job, "RRS-J3007"),
+        failed_job_record(2, download_run, unknown_job, "RRS-J3002"),
+    ];
+    apply_daemon_batch(&runtime, &store, records);
+
+    let reader = open_index_reader(&store.index_readers).unwrap();
+    let job = get_job(&reader, download_job).unwrap().unwrap();
+    assert_eq!((job.state.as_str(), job.error_code.as_str()), ("failed", "RRS-J3007"));
+    assert_eq!(
+        (job.kind.as_str(), job.node_id.as_str()),
+        ("download", NODE_ID),
+        "the daemon's columns stay"
+    );
+    assert_eq!(
+        get_job(&reader, unknown_job).unwrap(),
+        None,
+        "no runs row, no row: nothing is made up"
+    );
+    drop(reader);
+    runtime.block_on(close_store(store));
+    remove_test_folder(&paths);
+}
+
+fn download_finished(model_hash: &str, fetched_every_file: bool, ok: bool) -> DownloadFinished {
+    DownloadFinished {
+        model_ref: "acme/Tiny".to_string(),
+        revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        ok,
+        model_hash: model_hash.to_string(),
+        size_bytes: 1_234,
+        diagnostic: None,
+        license: "mit".to_string(),
+        gated: true,
+        fetched_every_file,
+    }
+}
+
+/// Applies one download.finished record as the next of the daemon's log and returns the model's row.
+fn apply_download(runtime: &Runtime, store: &Store, sequence: u64, finished: DownloadFinished) -> Option<ModelRow> {
+    let records = vec![record(
+        sequence,
+        "",
+        "download.finished",
+        Payload::DownloadFinished(finished),
+    )];
+    apply_daemon_batch(runtime, store, records);
+    let reader = open_index_reader(&store.index_readers).unwrap();
+    get_model(&reader, "hf:acme/Tiny@0123456789abcdef0123456789abcdef01234567").unwrap()
+}
+
+// M2-19 (contracts 8.2): an ok download.finished upserts hf:<repository>@<commit>; an empty hash never replaces a
+// stored one, a hash fills an empty one, and a differing hash replaces the stored one only with fetched_every_file.
+// A record with ok false writes nothing, and the same record twice leaves the same row.
+#[test]
+fn a_downloads_hash_moves_by_one_rule() {
+    let paths = test_paths("indexer-models");
+    let runtime = runtime();
+    let store = open_store(&paths).unwrap();
+    let first = format!("blake3:{}", "1".repeat(64));
+    let second = format!("blake3:{}", "2".repeat(64));
+
+    assert_eq!(
+        apply_download(&runtime, &store, 1, download_finished(&first, false, false)),
+        None
+    );
+    let row = apply_download(&runtime, &store, 2, download_finished("", false, true)).unwrap();
+    assert_eq!(row.model_hash, "", "no hash yet");
+    assert_eq!(
+        (row.license.as_str(), row.gated, row.size_bytes),
+        ("mit", true, Some(1_234))
+    );
+    assert_eq!((row.family.as_str(), row.format_info_json.as_str()), ("", "{}"));
+    let row = apply_download(&runtime, &store, 3, download_finished(&first, false, true)).unwrap();
+    assert_eq!(row.model_hash, first, "a hash fills an empty one");
+    let row = apply_download(&runtime, &store, 4, download_finished("", true, true)).unwrap();
+    assert_eq!(row.model_hash, first, "an empty hash never replaces one");
+    let row = apply_download(&runtime, &store, 5, download_finished(&second, false, true)).unwrap();
+    assert_eq!(
+        row.model_hash, first,
+        "a differing hash without every byte fetched leaves the stored one"
+    );
+    let row = apply_download(&runtime, &store, 6, download_finished(&second, true, true)).unwrap();
+    assert_eq!(row.model_hash, second, "a download that fetched every byte replaces it");
+    let again = apply_download(&runtime, &store, 7, download_finished(&second, true, true)).unwrap();
+    assert_eq!(again, row);
     runtime.block_on(close_store(store));
     remove_test_folder(&paths);
 }

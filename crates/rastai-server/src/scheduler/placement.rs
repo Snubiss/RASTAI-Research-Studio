@@ -6,7 +6,7 @@
 use rastai_core::settings::setting_text;
 use rastai_diag::diagnostic::{Diagnostic, diagnostic};
 
-use crate::nodes::node_links::{embedded_node_id, link_is_connected, node_is_known};
+use crate::nodes::node_links::{embedded_node_id, link_is_ready_for_launches, node_is_known};
 use crate::server_state::Server;
 
 const DEFAULT_NODE_SETTING: &str = "compute.default_node";
@@ -29,9 +29,10 @@ pub fn pick_node(server: &Server) -> Result<String, Vec<Diagnostic>> {
     Err(vec![diagnostic(CODE_NO_SUCH_NODE, &[("node_id", &node_id)])])
 }
 
-/// True when the node is connected, so a queued job can be launched on it now.
+/// True when the node is connected and its job list after the connect is recorded, so a queued job can be launched
+/// on it now (contracts 4.4; flows/platform.md 5.1).
 pub fn node_is_ready(server: &Server, node_id: &str) -> bool {
-    link_is_connected(server, node_id)
+    link_is_ready_for_launches(server, node_id)
 }
 
 fn default_node_setting(server: &Server) -> String {

@@ -22,8 +22,9 @@
 //!
 //! The row a record makes is chosen by its payload, the typed `oneof` the event type names (contracts 7.3). A record
 //! without a payload, or one whose payload makes no rows (live state, plugin events), is acknowledged and skipped.
-//! Event types that have no payload message yet (`transfer.finished`, `download.finished`, `lineage.linked`,
-//! `run.deleted`, the `archive.*` records) get their rows with the contract PR that adds the payload.
+//! Event types that have no payload message yet (`transfer.finished`, `lineage.linked`, `run.deleted`, the
+//! `archive.*` records) get their rows with the contract PR that adds the payload. An `ok` `download.finished` upserts
+//! its `models` row (index/models.rs, M2-19); the daemon checked the payload before it wrote the record (contracts 4.4).
 
 use rastai_core::ids::{IdPrefix, id_has_prefix};
 use rastai_core::states::{
@@ -33,8 +34,8 @@ use rastai_proto::common::v1::{EvalRunState, JobState, NodeState, RunState};
 use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::run_state_changed::State;
 use rastai_proto::events::v1::{
-    ArtifactCreated, CheckpointSaved, CommandFinished, DocumentChanged, EventRecord, JobStateChanged, NodeStateChanged,
-    PinChanged, RunMetrics, RunStateChanged,
+    ArtifactCreated, CheckpointSaved, CommandFinished, DocumentChanged, DownloadFinished, EventRecord, JobStateChanged,
+    NodeStateChanged, PinChanged, RunMetrics, RunStateChanged,
 };
 
 use crate::error::StoreError;
@@ -46,6 +47,7 @@ use crate::index::documents::set_document_hash;
 use crate::index::journal::{FinishedCommand, record_command_finished};
 use crate::index::kept_tables::set_node_state;
 use crate::index::log_cursors::{read_log_cursor_for_writing, set_log_cursor};
+use crate::index::models::{DownloadedModel, upsert_downloaded_model};
 use crate::index::runs::{
     JobStateUpdate, MetricValue, SavedCheckpoint, read_checkpoint_run_id, read_run_acked_sequence, read_run_kind,
     replace_run_tags, set_checkpoint_pinned, set_run_acked_sequence, set_run_pinned, set_run_state, upsert_checkpoint,
@@ -53,6 +55,8 @@ use crate::index::runs::{
 };
 use crate::sqlite::SqliteTransaction;
 
+/// The prefix of a Hugging Face model ref (contracts 6.6): `hf:<repository>@<commit>`.
+const HF_MODEL_REF_PREFIX: &str = "hf:";
 // The lineage relation of a checkpoint to its run (contracts 8.2: "checkpoint_of: from checkpoint.saved").
 const CHECKPOINT_OF_RELATION: &str = "checkpoint_of";
 // The relations an `artifact.created` in a run's log may give a parent: those of contracts 8.2 whose child can be an
@@ -95,12 +99,13 @@ pub fn apply_event_record(transaction: &SqliteTransaction<'_>, record: &EventRec
         Payload::NodeStateChanged(change) => index_node_state(transaction, change),
         Payload::DocumentChanged(change) => index_document(transaction, record, change),
         Payload::CommandFinished(finished) => index_command_finished(transaction, record, finished),
+        Payload::DownloadFinished(finished) => index_download_finished(transaction, finished),
         // Live state comes from heartbeats, a diagnostic is shown, not stored, and plugin events are the plugin's.
         // A plugin's `plugins.state` is the user's decision, written with `UpsertPlugin` when it is made; the
         // record also carries the host's own outcomes (`incompatible`, a `disabled` for a missing capability), which
-        // are decided again at every start and must not be saved over that decision (layout 6.4, 12.1). Downloads and
-        // egress reports are shown on the bus and never stored in an index row (contracts 7.3). The self-test
-        // records are read by the node from the run's log, not indexed (contracts 4.4).
+        // are decided again at every start and must not be saved over that decision (layout 6.4, 12.1). Download
+        // progress and egress reports are shown on the bus and never stored in an index row (contracts 7.3). The
+        // self-test records are read by the node from the run's log, not indexed (contracts 4.4).
         Payload::JobProgress(_)
         | Payload::JobLogLine(_)
         | Payload::NodeHeartbeat(_)
@@ -108,12 +113,28 @@ pub fn apply_event_record(transaction: &SqliteTransaction<'_>, record: &EventRec
         | Payload::PluginEvent(_)
         | Payload::PluginStateChanged(_)
         | Payload::DownloadProgress(_)
-        | Payload::DownloadFinished(_)
         | Payload::EgressActive(_)
         | Payload::HardwareSelfTestStarted(_)
         | Payload::HardwareGpuSelfTested(_)
         | Payload::HardwareGpuSelfTestBegun(_) => Ok(()),
     }
+}
+
+/// An `ok` `download.finished` upserts the row `hf:<repository>@<commit>` (contracts 8.2); one with `ok` false writes
+/// and removes nothing.
+fn index_download_finished(transaction: &SqliteTransaction<'_>, finished: &DownloadFinished) -> Result<(), StoreError> {
+    if !finished.ok {
+        return Ok(());
+    }
+    let model = DownloadedModel {
+        model_ref: format!("{HF_MODEL_REF_PREFIX}{}@{}", finished.model_ref, finished.revision),
+        model_hash: finished.model_hash.clone(),
+        license: finished.license.clone(),
+        gated: finished.gated,
+        size_bytes: finished.size_bytes,
+        fetched_every_file: finished.fetched_every_file,
+    };
+    upsert_downloaded_model(transaction, &model)
 }
 
 /// `IndexWrite::ApplyRunEvents`: the records of one run's log after its ack, and the ack moved to the last one, in

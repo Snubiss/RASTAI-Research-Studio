@@ -4,8 +4,10 @@
 //! - **Queued jobs are rows**, so they survive a daemon restart: `submit_job` writes the run's `run.json` (with the
 //!   job's `JobSpec`), its `runs` row and the job's `jobs` row, in that order, before it answers. The launch reads the
 //!   spec back from `run.json` (launch.rs), so a job queued before a restart starts after it the same way.
-//! - **One loop** launches every queued job whose node is connected. It wakes on a submit, a connect and a job's
-//!   end (`wake_scheduler`), and every `SCHEDULER_TICK_SECONDS` in case a wake was missed.
+//! - **One loop** launches every queued job whose node is ready: connected, with its `ListJobs` snapshot recorded
+//!   after the connect (a pass asks again for a node whose snapshot failed). Before it launches, the pass resends
+//!   the downloads a node restart lost (downloads.rs, M2-19). It wakes on a submit, a connect and a job's end
+//!   (`wake_scheduler`), and every `SCHEDULER_TICK_SECONDS` in case a wake was missed.
 //! - **The job lock** (`Scheduler.job_state_lock`) is held while job states are compared and recorded and while a
 //!   run's end is settled (nodes/reconcile.rs), so a heartbeat, a launch and a settle never record one move twice.
 //!   It is never held across a node call, so a heartbeat never waits on a `StartJob` that takes long.
@@ -32,6 +34,8 @@ use rastai_store::writer_thread::write_index;
 use tokio::sync::Notify;
 
 use crate::commands::context::{core_failure, store_failure};
+use crate::nodes::reconcile::list_jobs_of_waiting_nodes;
+use crate::scheduler::downloads::{DownloadPlans, resubmit_lost_downloads};
 use crate::scheduler::launch::{RunStart, launch_job, write_run_record};
 use crate::scheduler::placement::node_is_ready;
 use crate::scheduler::self_tests::AutomaticSelfTests;
@@ -54,6 +58,11 @@ pub struct Scheduler {
     pub launch_lock: tokio::sync::Mutex<()>,
     /// The automatic self-tests this daemon submitted, for their bound (self_tests.rs, contracts 4.4).
     pub automatic_self_tests: AutomaticSelfTests,
+    /// The plans of this daemon's download jobs, for the payload check of their `download.finished` (downloads.rs).
+    pub downloads: DownloadPlans,
+    /// The job whose `StartJob` is in flight, empty when none: one at a time, under `launch_lock`. Its row is still
+    /// `queued` until the answer is recorded, but the node already runs it (`job_is_in_launch`).
+    pub job_in_launch: std::sync::Mutex<String>,
 }
 
 pub fn new_scheduler() -> Scheduler {
@@ -62,7 +71,30 @@ pub fn new_scheduler() -> Scheduler {
         job_state_lock: tokio::sync::Mutex::new(()),
         launch_lock: tokio::sync::Mutex::new(()),
         automatic_self_tests: AutomaticSelfTests::default(),
+        downloads: DownloadPlans::default(),
+        job_in_launch: std::sync::Mutex::new(String::new()),
     }
+}
+
+/// Names the job whose `StartJob` is in flight (empty: none).
+pub fn set_job_in_launch(server: &Server, job_id: &str) {
+    let mut in_launch = server
+        .scheduler
+        .job_in_launch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    job_id.clone_into(&mut in_launch);
+}
+
+/// True while the daemon has sent this job's `StartJob` and not yet recorded the answer: the node may already run it.
+/// A node-native download asks `GetSecret` at once, inside that window (contracts 4.9: a starting job gets the token).
+pub fn job_is_in_launch(server: &Server, job_id: &str) -> bool {
+    let in_launch = server
+        .scheduler
+        .job_in_launch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !job_id.is_empty() && *in_launch == job_id
 }
 
 /// Asks the scheduler loop to look at the queue now. It never waits.
@@ -100,6 +132,9 @@ pub async fn submit_job(
 pub async fn run_scheduler(server: Arc<Server>) {
     let mut shutdown = server.shutdown.subscribe();
     loop {
+        // A node's job list is recorded before anything is launched or resent on it (contracts 4.4).
+        list_jobs_of_waiting_nodes(&server).await;
+        resubmit_lost_downloads(&server).await;
         launch_queued_jobs(&server).await;
         tokio::select! {
             () = server.scheduler.wake.notified() => {}
@@ -163,7 +198,8 @@ fn new_run_row(spec: &JobSpec, node_id: &str, run: &RunStart, record_hash: Strin
     }
 }
 
-fn queued_job_row(spec: &JobSpec, node_id: &str) -> JobRow {
+/// The `queued` row of a new job, as `submit_job` writes it.
+pub fn queued_job_row(spec: &JobSpec, node_id: &str) -> JobRow {
     JobRow {
         job_id: spec.job_id.clone(),
         run_id: spec.run_id.clone(),

@@ -8,6 +8,7 @@ pub mod documents;
 pub mod journal;
 pub mod kept_tables;
 pub mod log_cursors;
+pub mod models;
 pub mod reads;
 pub mod runs;
 pub mod writes;
