@@ -182,7 +182,7 @@ pub fn infer_op_output_shapes(
         OpAttributes::Linear(linear) => linear_shape(linear, first)?,
         OpAttributes::ClassifierHead(head) => classifier_head_shape(head, first)?,
         // Elementwise: the shape goes through unchanged.
-        OpAttributes::Dropout(_) | OpAttributes::Activation(_) => first.clone(),
+        OpAttributes::Dropout(_) | OpAttributes::Activation(_) | OpAttributes::Identity(_) => first.clone(),
         OpAttributes::Concat(concat) => concat_shape(concat, input_shapes)?,
     };
     Ok(vec![output])
@@ -390,7 +390,9 @@ fn concat_text(first: &[u64], axis: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::documents::model_ops::{ActivationAttributes, ActivationFunction, AttentionVariant, PoolMode};
+    use crate::documents::model_ops::{
+        ActivationAttributes, ActivationFunction, AttentionVariant, IdentityAttributes, PoolMode,
+    };
 
     fn conv(kernel_size: u64, padding: u64) -> OpAttributes {
         OpAttributes::Conv1d(Conv1dAttributes {
@@ -471,6 +473,9 @@ mod tests {
             function: ActivationFunction::Relu,
         });
         assert_eq!(output(&relu, &[vec![2, 7, 3]]), vec![2, 7, 3]);
+        let identity = OpAttributes::Identity(IdentityAttributes {});
+        assert_eq!(output(&identity, &[vec![2, 7, 3]]), vec![2, 7, 3]);
+        assert_eq!(output(&identity, &[vec![5]]), vec![5]);
         let head = OpAttributes::ClassifierHead(ClassifierHeadAttributes {
             in_features: 64,
             class_count: 4,
