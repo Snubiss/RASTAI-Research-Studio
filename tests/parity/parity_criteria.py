@@ -12,6 +12,16 @@ whose pass criteria were fixed before its first run.
 
 Each check returns a list of problems, empty when it passes, and every problem names the prompt, the position and
 the |Δlogit| it found, so a failing assert says where to look.
+
+Where these constants hold (M2-09). FP32_MEAN_KL_LIMIT, BF16_DRIFT_RATIO_LIMIT and BF16_TOP1_MARGIN are spike 01's,
+fixed for a real model scored over thousands of positions, and they are kept for the real-weight parity (M2-10). On
+the tiny random-weight configs they are both too noisy and too weak: one flipped near-tie on a prompt of 46 scored
+positions is 2.2 points of top-1, and a real bf16 rounding bug (a norm that casts before it scales) moves the drift
+ratio by a few percent. There the gate is bit identity with the reference at matching kernels (the family modules,
+test_<family>_parity.py), and the spec's clauses are checked beside it. bf16_drift_problems must be given two drifts
+measured at the same attention kernel: two kernels sum in different orders, which in bf16 flips near-ties (spike
+01b), so a pair of kernels measures the kernels, not Rastai. With the same kernel, equal logits give equal drifts,
+and equal drifts always pass.
 """
 
 from dataclasses import dataclass
@@ -19,7 +29,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as functional
 
-# Pass criteria (spike 01, fixed before its first run).
+# Pass criteria (spike 01, fixed before its first run). The KL and bf16 ones are for real weights; see the docstring.
 FP32_MAX_ABS_LOGIT_DIFF_LIMIT = 5e-3
 FP32_MEAN_KL_LIMIT = 1e-6
 FP32_TOP1_AGREEMENT_REQUIRED = 1.0
