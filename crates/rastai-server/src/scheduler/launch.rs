@@ -41,7 +41,7 @@ use crate::nodes::reconcile::{
     SnapshotScope, fail_unlaunchable_job, read_job, record_job_changes, settle_runs_later, tail_then_settle,
 };
 use crate::scheduler::downloads::{DOWNLOAD_KIND, download_is_held, read_download_spec};
-use crate::scheduler::queue::set_job_in_launch;
+use crate::scheduler::queue::mark_job_in_launch;
 use crate::server_state::Server;
 
 /// `runs/<run_id>/run.json` (contracts 8.4).
@@ -126,11 +126,12 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
             return;
         }
     };
-    set_job_in_launch(server, &job.job_id);
+    // Cleared when dropped: on every return below, and if this future is dropped or panics mid-call.
+    let in_launch = mark_job_in_launch(server, &job.job_id);
     let info = match start_job_on_node(server, &job.node_id, spec).await {
         Ok(info) => info,
         Err(problem) => {
-            set_job_in_launch(server, "");
+            drop(in_launch);
             log_warn(
                 "a queued job couldn't reach its node; it stays queued",
                 &[
@@ -146,7 +147,7 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
         let _held = server.scheduler.job_state_lock.lock().await;
         record_start(server, job, info).await
     };
-    set_job_in_launch(server, "");
+    drop(in_launch);
     settle_runs_later(server, ended_runs);
 }
 

@@ -24,20 +24,22 @@ use rastai_node::handshake::request_with_session_token;
 use rastai_node::hf_account::{HF_API_EGRESS_PURPOSE, HUB_ANSWER_LIMIT_BYTES};
 use rastai_proto::commands::v1::ExecuteResponse;
 use rastai_proto::events::v1::event_payload::Payload;
-use rastai_proto::node::v1::GetSecretRequest;
 use rastai_proto::node::v1::node_hub_service_client::NodeHubServiceClient;
+use rastai_proto::node::v1::{GetSecretRequest, JobKind, JobSpec};
 use rastai_server::daemon::RunningDaemon;
 use rastai_server::error::server_error_diagnostic;
 use rastai_server::events::bus::subscribe;
 use rastai_server::keychain::{Keychain, KeychainFailure};
 use rastai_server::nodes::node_hub::{GET_SECRET_LIFETIME_SECONDS, answer_get_secret};
-use rastai_server::scheduler::queue::set_job_in_launch;
+use rastai_server::scheduler::downloads::write_download_spec;
+use rastai_server::scheduler::launch::launch_job;
+use rastai_server::scheduler::queue::{job_is_in_launch, mark_job_in_launch, set_job_in_launch};
 use rastai_server::secrets::{
     SECRET_NAME_LIMIT_BYTES, SECRET_VALUE_LIMIT_BYTES, get_optional_secret, get_secret, list_secrets, replace_keychain,
 };
 use rastai_store::index::journal::get_journal;
 use rastai_store::index::reads::{list_table_columns, list_table_rows, open_index_reader};
-use rastai_store::index::runs::{JobRow, RunRow};
+use rastai_store::index::runs::{JobRow, RunRow, get_job};
 use rastai_store::index::writes::IndexWrite;
 use rastai_store::writer_thread::write_index;
 use rastai_transport::grpc_channel::connect_grpc_channel;
@@ -1275,6 +1277,12 @@ async fn insert_job(running: &RunningDaemon, node_id: &str, kind: &str, state: &
     write_index(&running.server.store.index, write).await.unwrap();
 }
 
+/// The job row `insert_job` wrote, as the index holds it now.
+fn the_job_row(running: &RunningDaemon) -> JobRow {
+    let reader = open_index_reader(&running.server.store.index_readers).unwrap();
+    get_job(&reader, JOB_ID).unwrap().unwrap()
+}
+
 fn ask(purpose: &str, job_id: &str) -> GetSecretRequest {
     GetSecretRequest {
         purpose: purpose.to_string(),
@@ -1355,9 +1363,72 @@ async fn get_secret_hands_a_download_in_launch_the_token() {
     assert_eq!(answer.value, HF_TOKEN);
     let refused = refusal(&running, "node_another", &ask("hf_download", JOB_ID));
     assert_eq!(refused, s4007("other_node"));
+    // Another job in launch hands this queued one nothing: the window is the one job's.
+    set_job_in_launch(&running.server, UNKNOWN_JOB_ID);
+    let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("job_not_running"));
     set_job_in_launch(&running.server, "");
     let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
     assert_eq!(refused, s4007("job_not_running"));
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// The window closes on a launch whose StartJob failed: the job stays queued and gets nothing. The node the row names
+// has no link, so StartJob fails at once; the scheduler never launches a job there on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_secret_refuses_a_download_whose_start_job_failed() {
+    let paths = test_paths("sec-get-launch-failed");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", HF_TOKEN).await.ok);
+    insert_job(&running, ELSEWHERE_NODE_ID, "download", "queued").await;
+    let spec = JobSpec {
+        job_id: JOB_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        kind: JobKind::Download as i32,
+        arguments_json: "{}".to_string(),
+        ..JobSpec::default()
+    };
+    write_download_spec(&running.server.paths, &spec).unwrap();
+    let job = the_job_row(&running);
+    launch_job(&running.server, &job).await;
+    assert!(!job_is_in_launch(&running.server, JOB_ID));
+    assert_eq!(
+        the_job_row(&running).state,
+        "queued",
+        "a failed StartJob leaves it queued"
+    );
+    let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("job_not_running"));
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// The mark of a job in launch goes when it is dropped, so a launch future that is dropped or panics mid-call leaves no
+// job in launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_or_panicking_launch_leaves_no_job_in_launch() {
+    let paths = test_paths("sec-in-launch-dropped");
+    let running = start_test_daemon(&paths).await;
+    let server = running.server.clone();
+    let (marked, marked_here) = tokio::sync::oneshot::channel();
+    let pending = tokio::spawn(async move {
+        let _in_launch = mark_job_in_launch(&server, JOB_ID);
+        let _ = marked.send(());
+        std::future::pending::<()>().await;
+    });
+    marked_here.await.unwrap();
+    assert!(job_is_in_launch(&running.server, JOB_ID));
+    pending.abort();
+    let _ = pending.await;
+    assert!(!job_is_in_launch(&running.server, JOB_ID), "dropped");
+    let server = running.server.clone();
+    let panicked = tokio::spawn(async move {
+        let _in_launch = mark_job_in_launch(&server, JOB_ID);
+        panic!("a launch that panics mid-call");
+    });
+    assert!(panicked.await.is_err());
+    assert!(!job_is_in_launch(&running.server, JOB_ID), "panicked");
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }

@@ -5,19 +5,21 @@
 //! - **`job_spec.json`.** A download has no `run.json`: its run folder holds the `JobSpec` of its current job, written
 //!   atomically before the job's `jobs` row. The launch reads it back and refuses one that names another job
 //!   (`RRS-C0002`). The download writes no `runs` row, no `events.log` and starts no run tail.
-//! - **The plan in memory.** `submit_download` keeps the plan's `size_bytes` and `download_bytes` beside the job id
-//!   while this daemon runs; the payload check reads them (`check_download_finished`).
+//! - **The plan in memory.** `submit_download` keeps the plan's `size_bytes` and `download_bytes` beside the run id
+//!   while this daemon runs; the payload check reads them (`check_download_finished`). A run has at most one live job
+//!   and a resend keeps its spec, so the resent job keeps the plan. The plan is forgotten once the run is over: every
+//!   row final and nothing left to send again (`resubmit_lost_downloads`).
 //! - **The hold** (`download_is_held`). A queued download waits while an overlapping download (same node, repository
 //!   and commit, a file in common) is `starting`, `running` or `stopping`, or is `queued` with a job id that sorts
-//!   first as bytes. The launch checks it under `Scheduler.launch_lock`.
+//!   first as bytes. The launch checks it under `Scheduler.launch_lock`. When the index can't be read the hold can't
+//!   be judged, and the job is held: waiting one pass costs nothing, while launching it could run two transfers into
+//!   the same blob, the very thing the hold is for.
 //! - **`download.finished`** is checked whole before it is written (`check_download_finished`); a payload that fails
 //!   is logged by field name and gets no record. A hash that differs from the stored one and won't replace it gets the
 //!   warning `RRS-M2010` first. The caller holds `Scheduler.job_state_lock` and writes the job's final state after.
 //! - **Resubmission** (`resubmit_lost_downloads`): a run's current job that failed with `RRS-J3007` or `RRS-J3002`
 //!   is sent again with a new id, at most 3 times, never while the same download runs on another run, and never on a
 //!   node whose job list isn't recorded yet. No clock and no id order decides.
-
-#![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -61,7 +63,8 @@ pub const DOWNLOAD_RESEND_LIMIT: usize = 3;
 pub const JOB_SPEC_READ_LIMIT_BYTES: usize = 1024 * 1024;
 /// The `size_bytes` a payload may claim once the plan is gone (after a daemon restart): 2^50, 1 PiB (contracts 4.4).
 pub const DOWNLOAD_SIZE_LIMIT_WITHOUT_PLAN: u64 = 1 << 50;
-/// The most bytes of a payload diagnostic's text, its `message`, where the catalog puts its `{reason}` (contracts 4.4).
+/// The most bytes of each text of a payload's diagnostic: its `message`, where the catalog puts its `{reason}`
+/// (contracts 4.4), and likewise its `path` and fix fields, which reach the daemon log too.
 const DIAGNOSTIC_REASON_LIMIT_BYTES: usize = 4 * 1024;
 const MODEL_DOWNLOAD_COMMAND_ID: &str = "model.download";
 const DOWNLOAD_FINISHED_EVENT: &str = "download.finished";
@@ -86,14 +89,14 @@ const LIVE_DOWNLOAD_STATES: &[JobState] = &[
 /// The states of an overlapping download that hold a queued one by (a).
 const ACTIVE_DOWNLOAD_STATES: &[JobState] = &[JobState::Starting, JobState::Running, JobState::Stopping];
 
-/// What the plan of a download job found, kept beside its job id while this daemon runs (contracts 4.4).
+/// What the plan of a download found, kept beside its run id while this daemon runs (contracts 4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedDownload {
     pub size_bytes: u64,
     pub download_bytes: u64,
 }
 
-/// The plans of this daemon's download jobs, by job id. A `std::sync::Mutex`, never held across an `.await`.
+/// The plans of this daemon's downloads, by run id. A `std::sync::Mutex`, never held across an `.await`.
 #[derive(Debug, Default)]
 pub struct DownloadPlans {
     pub plans: Mutex<HashMap<String, PlannedDownload>>,
@@ -102,6 +105,10 @@ pub struct DownloadPlans {
 // ---- job_spec.json ----
 
 /// Writes the download's `runs/<run_id>/job_spec.json`: the spec as protobuf JSON and nothing else, atomically.
+#[allow(
+    clippy::result_large_err,
+    reason = "the house error is the catalog Diagnostic, returned whole to the command that reports it"
+)]
 pub fn write_download_spec(paths: &DataPaths, spec: &JobSpec) -> Result<(), Diagnostic> {
     let bytes = serde_json::to_vec_pretty(&job_spec_to_json(spec)).map_err(|error| invalid_spec(&error.to_string()))?;
     write_config_file(&run_job_spec_path(paths, &spec.run_id), &bytes).map_err(|error| store_error_diagnostic(&error))
@@ -109,6 +116,10 @@ pub fn write_download_spec(paths: &DataPaths, spec: &JobSpec) -> Result<(), Diag
 
 /// The spec of the download run's current job, read within `JOB_SPEC_READ_LIMIT_BYTES`. It must be a download of
 /// this run with a job id (`RRS-C0002` otherwise).
+#[allow(
+    clippy::result_large_err,
+    reason = "the house error is the catalog Diagnostic, returned whole to the command that reports it"
+)]
 pub fn read_download_spec(paths: &DataPaths, run_id: &str) -> Result<JobSpec, Diagnostic> {
     let path = run_job_spec_path(paths, run_id);
     let file = std::fs::File::open(&path).map_err(|error| invalid_spec(&format!("{}: {error}", path.display())))?;
@@ -150,29 +161,40 @@ pub async fn submit_download(
     )
     .await
     .map_err(|error| store_failure(&error))?;
-    remember_plan(server, &spec.job_id, plan);
+    remember_plan(server, &spec.run_id, plan);
     wake_scheduler(server);
     Ok(spec.job_id)
 }
 
-fn remember_plan(server: &Server, job_id: &str, plan: PlannedDownload) {
+fn remember_plan(server: &Server, run_id: &str, plan: PlannedDownload) {
     let mut plans = server
         .scheduler
         .downloads
         .plans
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    plans.insert(job_id.to_string(), plan);
+    plans.insert(run_id.to_string(), plan);
 }
 
-fn plan_of(server: &Server, job_id: &str) -> Option<PlannedDownload> {
+/// The plan this daemon made for the download run, while it still holds it.
+pub fn plan_of_run(server: &Server, run_id: &str) -> Option<PlannedDownload> {
     let plans = server
         .scheduler
         .downloads
         .plans
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    plans.get(job_id).copied()
+    plans.get(run_id).copied()
+}
+
+fn forget_plan(server: &Server, run_id: &str) {
+    let mut plans = server
+        .scheduler
+        .downloads
+        .plans
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    plans.remove(run_id);
 }
 
 // ---- The same download, and overlapping ones (6.6 step 8) ----
@@ -254,7 +276,8 @@ pub fn live_matching_download(
 }
 
 /// Whether the queued download is held (6.6 step 8): an overlapping download is active, or an overlapping queued one
-/// has a job id that sorts first as bytes. A spec that can't be read holds nothing; the launch then fails the job.
+/// has a job id that sorts first as bytes. A spec that can't be read holds nothing; the launch then fails the job. An
+/// index that can't be read holds it (see the top).
 pub fn download_is_held(server: &Server, job: &JobRow) -> bool {
     let Ok(spec) = read_download_spec(&server.paths, &job.run_id) else {
         return false;
@@ -263,7 +286,7 @@ pub fn download_is_held(server: &Server, job: &JobRow) -> bool {
         return false;
     };
     let Ok(live) = live_downloads(server, &job.node_id) else {
-        return false;
+        return true;
     };
     live.iter().any(|other| holds(job, &identity, other))
 }
@@ -307,7 +330,7 @@ pub fn check_download_finished(
         return Err("size_bytes");
     }
     if let Some(note) = &finished.diagnostic
-        && (find_entry(&note.code).is_none() || note.message.len() > DIAGNOSTIC_REASON_LIMIT_BYTES)
+        && (find_entry(&note.code).is_none() || !note_texts_are_bounded(note))
     {
         return Err("diagnostic");
     }
@@ -317,6 +340,19 @@ pub fn check_download_finished(
         fetched_every_file: finished.fetched_every_file && finished.ok && nothing_cached,
         ..finished.clone()
     })
+}
+
+/// Every text of the note within `DIAGNOSTIC_REASON_LIMIT_BYTES`.
+fn note_texts_are_bounded(note: &rastai_proto::common::v1::Diagnostic) -> bool {
+    [
+        &note.message,
+        &note.path,
+        &note.fix_text,
+        &note.fix_command_id,
+        &note.fix_arguments_json,
+    ]
+    .iter()
+    .all(|text| text.len() <= DIAGNOSTIC_REASON_LIMIT_BYTES)
 }
 
 /// On `ok`, the revision is the spec's commit; a spec from before M2-19 has none, and then any 40-hex commit.
@@ -347,7 +383,7 @@ pub async fn record_download_finished(server: &Server, row: &JobRow, finished: &
             return;
         }
     };
-    let checked = match check_download_finished(&spec, plan_of(server, &row.job_id), finished) {
+    let checked = match check_download_finished(&spec, plan_of_run(server, &row.run_id), finished) {
         Ok(checked) => checked,
         Err(field) => {
             log_warn(
@@ -467,10 +503,7 @@ pub enum Resubmission {
 /// The decision for one run from its rows (newest first) and the job its spec names; no clock and no id order. The
 /// node's readiness and the match on another run are checked by the caller.
 pub fn resubmission_for(rows: &[JobRow], spec_job_id: &str) -> Resubmission {
-    let every_row_final = rows
-        .iter()
-        .all(|row| parse_job_state(&row.state).is_some_and(rastai_core::states::is_terminal_job_state));
-    if !every_row_final {
+    if !every_row_final(rows) {
         return Resubmission::Nothing;
     }
     match rows.iter().find(|row| row.job_id == spec_job_id) {
@@ -487,6 +520,11 @@ pub fn resubmission_for(rows: &[JobRow], spec_job_id: &str) -> Resubmission {
     }
 }
 
+fn every_row_final(rows: &[JobRow]) -> bool {
+    rows.iter()
+        .all(|row| parse_job_state(&row.state).is_some_and(rastai_core::states::is_terminal_job_state))
+}
+
 /// A download that failed with its node (`RRS-J3007`) or vanished from a full snapshot (`RRS-J3002`).
 fn is_lost_download(row: &JobRow) -> bool {
     row.state == job_state_name(JobState::Failed)
@@ -498,11 +536,15 @@ async fn resubmit_if_lost(server: &Server, rows: &[JobRow]) {
         return;
     };
     let Ok(mut spec) = read_download_spec(&server.paths, &newest.run_id) else {
+        forget_plan_of_ended_run(server, rows);
         return;
     };
     let node_id = newest.node_id.clone();
     let lost_job_id = match resubmission_for(rows, &spec.job_id) {
-        Resubmission::Nothing => return,
+        Resubmission::Nothing => {
+            forget_plan_of_ended_run(server, rows);
+            return;
+        }
         Resubmission::FinishResend { lost_job_id } => lost_job_id,
         Resubmission::Resend { lost_job_id } => {
             if !node_is_ready(server, &node_id) || matched_elsewhere(server, &node_id, &spec) {
@@ -523,6 +565,15 @@ async fn resubmit_if_lost(server: &Server, rows: &[JobRow]) {
         }
     };
     finish_resend(server, &spec, &node_id, &lost_job_id).await;
+}
+
+/// A run whose rows are all final and that won't be sent again is over: its plan goes.
+fn forget_plan_of_ended_run(server: &Server, rows: &[JobRow]) {
+    if let Some(newest) = rows.first()
+        && every_row_final(rows)
+    {
+        forget_plan(server, &newest.run_id);
+    }
 }
 
 /// The same download live on another run of the node holds the resend (4.4).
@@ -686,6 +737,39 @@ mod tests {
             assert_eq!(
                 check_download_finished(&spec, Some(FULL_PLAN), &payload),
                 Err("diagnostic")
+            );
+        }
+    }
+
+    // Each other text of the note is bounded the same way, so none carries a long node-written text into the log.
+    #[test]
+    fn the_payload_check_refuses_a_note_with_any_long_text() {
+        let spec = spec_for(&["a"]);
+        let long = "x".repeat(DIAGNOSTIC_REASON_LIMIT_BYTES + 1);
+        let fits = "x".repeat(DIAGNOSTIC_REASON_LIMIT_BYTES);
+        let note = |field: usize, text: &str| {
+            let mut note = rastai_proto::common::v1::Diagnostic {
+                code: "RRS-N3010".to_string(),
+                ..Default::default()
+            };
+            let target = match field {
+                0 => &mut note.path,
+                1 => &mut note.fix_text,
+                2 => &mut note.fix_command_id,
+                _ => &mut note.fix_arguments_json,
+            };
+            text.clone_into(target);
+            DownloadFinished {
+                diagnostic: Some(note),
+                ..finished_ok()
+            }
+        };
+        for field in 0..4 {
+            assert!(check_download_finished(&spec, Some(FULL_PLAN), &note(field, &fits)).is_ok());
+            assert_eq!(
+                check_download_finished(&spec, Some(FULL_PLAN), &note(field, &long)),
+                Err("diagnostic"),
+                "field {field}"
             );
         }
     }
