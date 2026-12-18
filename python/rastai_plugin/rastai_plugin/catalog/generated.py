@@ -208,6 +208,7 @@ RRS_J3003 = "RRS-J3003"
 RRS_J3004 = "RRS-J3004"
 RRS_J3005 = "RRS-J3005"
 RRS_J3006 = "RRS-J3006"
+RRS_J3007 = "RRS-J3007"
 RRS_M0001 = "RRS-M0001"
 RRS_M0002 = "RRS-M0002"
 RRS_M0003 = "RRS-M0003"
@@ -2348,6 +2349,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Wait for the running copy to finish, or cancel it, then try again.",
         fix_command_id="",
         docs_anchor="rrs-j3006",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_J3007,
+        severity="error",
+        title="Job ran inside the node and stopped with it",
+        message="Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
+        basic_text="This download stopped when Rastai stopped. Nothing it had fetched was lost.",
+        fix_text="Start the same download again: it resumes from the partial file.",
+        fix_command_id="",
+        docs_anchor="rrs-j3007",
         retired=False,
     ),
     CatalogEntry(

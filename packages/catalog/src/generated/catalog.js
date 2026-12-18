@@ -1953,6 +1953,17 @@ export const CATALOG = [
     retired: false,
   },
   {
+    code: "RRS-J3007",
+    severity: "error",
+    title: "Job ran inside the node and stopped with it",
+    message: "Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
+    basic_text: "This download stopped when Rastai stopped. Nothing it had fetched was lost.",
+    fix_text: "Start the same download again: it resumes from the partial file.",
+    fix_command_id: "",
+    docs_anchor: "rrs-j3007",
+    retired: false,
+  },
+  {
     code: "RRS-M0001",
     severity: "error",
     title: "A graph node has no implementation; the design is view only",

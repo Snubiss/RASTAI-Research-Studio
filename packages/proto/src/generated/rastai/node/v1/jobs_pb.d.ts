@@ -163,7 +163,8 @@ export declare type JobInfo = Message<"rastai.node.v1.JobInfo"> & {
   /**
    * A download job's outcome once it has ended (contracts 4.4, "The node-native download job"): the download.finished
    * payload, carried in every heartbeat like the job's state, from which the daemon writes download.finished. Unset
-   * for every other kind, and for a download job that ended before it began.
+   * for every other kind, for a download job that ended before it began, and for one that ended with its node
+   * (RRS-J3007).
    *
    * @generated from field: rastai.events.v1.DownloadFinished download_finished = 10;
    */
