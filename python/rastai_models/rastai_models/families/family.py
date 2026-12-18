@@ -421,6 +421,10 @@ def check_rope_object(
     a partial_rotary_factor of FULL_ROTARY_FACTOR if any (check_full_rotation)."""
     if not isinstance(rope_object, dict):
         raise config_unreadable(f"{where} is {kind_name(rope_object)}, not an object")
+    # transformers would build an empty object as an unscaled RoPE with a base from elsewhere; the config says nothing
+    # in it, so it is refused rather than read as a choice (an empty rope_scaling is left out before this, as absent).
+    if not rope_object:
+        raise config_unreadable(f"{where} is empty")
     kind = read_rope_type(rope_object, where)
     if kind not in kinds:
         raise unsupported(family_name, f"the RoPE type {shown_value(kind)} in {where}", model_name)
@@ -477,6 +481,24 @@ def kind_field(resolved: ResolvedRope) -> str:
     return resolved.where
 
 
+def read_rope_scaling(config: dict) -> object:
+    """The config's rope_scaling, with an empty object read as absent: Llama's resolution skips an empty rope_scaling
+    (`rope_scaling or rope_parameters`) and Gemma 3's merges nothing from it."""
+    rope_scaling = config.get(ROPE_SCALING_KEY)
+    if rope_scaling == {}:
+        return None
+    return rope_scaling
+
+
+def check_no_null_base(config: dict, key: str) -> None:
+    """RRS-M1004 for a top-level RoPE base written as null. transformers takes the null as the base where an object
+    has none and raises, where a reader that treats it as missing would build another base; beside an object with a
+    base of its own it ignores it. It is refused in both cases (#343 review round 2, ruling 3): one rule, and no
+    config that needs it builds."""
+    if key in config and config[key] is None:
+        raise config_unreadable(f"{key} is null")
+
+
 def written_rope_values(rope_object: dict | None, where: str) -> list[tuple[str, str, object]]:
     """Every value a RoPE object the config writes holds, as check_written_rope_values takes them. Its keys were
     checked (check_rope_object), so each is a key the message may show as written."""
@@ -513,8 +535,11 @@ def read_rope_type(rope_object: dict, where: str = ROPE_SCALING_KEY) -> object:
     if len(kinds) == len(ROPE_TYPE_KEYS) and kinds[0] != kinds[1]:
         first, second = (shown_value(kind) for kind in kinds)
         raise config_unreadable(f"{where}'s rope_type ({first}) and type ({second}) disagree")
-    if not kinds or kinds[0] is None:
-        raise config_unreadable(f"{where} names no kind: it has no rope_type or type")
+    # No kind at all is transformers' default kind (standardize_rope_params); a kind written as null it can't run.
+    if not kinds:
+        return DEFAULT_ROPE_KIND
+    if kinds[0] is None:
+        raise config_unreadable(f"{where} names no kind: its rope_type is null")
     return kinds[0]
 
 

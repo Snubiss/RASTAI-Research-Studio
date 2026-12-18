@@ -801,7 +801,6 @@ def llama3_scaling_without(key: str) -> dict:
         ({"rope_scaling": llama3_scaling_without("factor")}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_without("low_freq_factor")}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_without("high_freq_factor")}, CONFIG_UNREADABLE_CODE),
-        ({"rope_scaling": llama3_scaling_without("original_max_position_embeddings")}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(original_max_position_embeddings=8192.0)}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(original_max_position_embeddings=0)}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(factor=-32.0)}, CONFIG_UNREADABLE_CODE),
@@ -813,8 +812,9 @@ def llama3_scaling_without(key: str) -> dict:
         ({"rope_theta": 1e-12}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": "linear", "factor": 9.99e-7}}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(factor=9.99e-7)}, CONFIG_UNREADABLE_CODE),
-        # A rope_scaling must name its kind once: none, a null or two that disagree is unreadable.
-        ({"rope_scaling": {"factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        # A rope_scaling names its kind at most once: a null or two that disagree is unreadable.
+        # A kind left out is transformers' default kind, which has no factor (#343 review round 2).
+        ({"rope_scaling": {"factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": None, "type": "linear", "factor": 2.0}}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"type": "linear", "rope_type": "default", "factor": 2.0}}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": dict(LLAMA3_SCALING, type="linear")}, CONFIG_UNREADABLE_CODE),
@@ -1031,7 +1031,6 @@ def test_the_saved_config_builds_the_spec_of_the_older_layout(fixtures_folder, c
     [
         # Not an object, or one that names no kind or two kinds that disagree: unreadable.
         ("default", CONFIG_UNREADABLE_CODE),
-        ({"rope_type": None}, CONFIG_UNREADABLE_CODE),
         ({"type": "linear", "rope_type": "default"}, CONFIG_UNREADABLE_CODE),
         # A base or factor of the wrong kind or out of contracts 5.3's range, or a linear one without its factor.
         ({"rope_theta": "500000"}, CONFIG_UNREADABLE_CODE),
@@ -1067,7 +1066,6 @@ def test_a_rope_parameters_the_family_cant_read_gives_its_code(fixtures_folder, 
         ({"factor": "32"}, CONFIG_UNREADABLE_CODE),
         ({"low_freq_factor": None}, CONFIG_UNREADABLE_CODE),
         ({"high_freq_factor": None}, CONFIG_UNREADABLE_CODE),
-        ({"original_max_position_embeddings": None}, CONFIG_UNREADABLE_CODE),
         ({"original_max_position_embeddings": 8192.0}, CONFIG_UNREADABLE_CODE),
         ({"low_freq_factor": 4.0}, CONFIG_UNREADABLE_CODE),
         ({"high_freq_factor": 1.000001e6}, CONFIG_UNREADABLE_CODE),
@@ -1278,6 +1276,69 @@ def test_gemma3s_layout_given_to_llama_is_named(fixtures_folder) -> None:
     assert refusal.message == (
         "'tiny' is a llama model with one RoPE object per layer type in rope_parameters, which Rastai's llama family "
         "doesn't support."
+    )
+
+
+# ---- review round 2 of #362: the four rulings on #366's precision notes ----
+
+
+def test_a_kind_left_out_is_the_default_kind(fixtures_folder) -> None:
+    """Ruling 1: transformers runs an object without rope_type or type as `default`; a kind written as null it can't
+    run, and an empty object says nothing (both RRS-M1004)."""
+    config = saved_config(fixtures_folder, LLAMA2, rope_parameters={"rope_theta": 20000.0})
+    assert spec_rope(LlamaFamily().build_spec(config)) == {"base": 20000.0}
+    null_kind = llama_refusal(saved_config(fixtures_folder, LLAMA2, rope_parameters={"rope_type": None}))
+    assert null_kind.message == (
+        "The model configuration config.json can't be read: rope_parameters names no kind: its rope_type is null."
+    )
+    empty = llama_refusal(saved_config(fixtures_folder, LLAMA2, rope_parameters={}))
+    assert empty.message == "The model configuration config.json can't be read: rope_parameters is empty."
+
+
+def test_a_llama3_rope_without_a_trained_length_takes_max_position_embeddings(fixtures_folder) -> None:
+    """Ruling 1: transformers fills it from max_position_embeddings (standardize_rope_params), in either layout."""
+    rope_parameters = saved_rope_parameters(fixtures_folder, LLAMA3_2, original_max_position_embeddings=None)
+    newer = saved_config(fixtures_folder, LLAMA3_2, rope_parameters=rope_parameters)
+    assert spec_rope(LlamaFamily().build_spec(newer))["original_max_position"] == 131072
+    older = changed_config(
+        fixtures_folder, LLAMA3_2, rope_scaling=llama3_scaling_without("original_max_position_embeddings")
+    )
+    assert spec_rope(LlamaFamily().build_spec(older))["original_max_position"] == 131072
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_an_empty_rope_scaling_is_absent(fixtures_folder, config_name) -> None:
+    """Ruling 2: transformers skips an empty rope_scaling (`rope_scaling or rope_parameters`)."""
+    saved = saved_config(fixtures_folder, config_name)
+    with_empty = saved_config(fixtures_folder, config_name, rope_scaling={})
+    assert model_spec_to_json(LlamaFamily().build_spec(with_empty)) == model_spec_to_json(
+        LlamaFamily().build_spec(saved)
+    )
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_a_null_top_level_rope_theta_is_unreadable(fixtures_folder, config_name) -> None:
+    """Ruling 3: refused in both layouts. transformers raises on the older config, where the null is the base, and
+    ignores it beside rope_parameters' own base; the family used to build 10000 for the older one."""
+    for config in (
+        changed_config(fixtures_folder, config_name, rope_theta=None),
+        saved_config(fixtures_folder, config_name, rope_theta=None),
+    ):
+        refusal = llama_refusal(config)
+        assert refusal.message == "The model configuration config.json can't be read: rope_theta is null."
+
+
+def test_gemma3s_layout_beside_a_rope_scaling_is_unreadable(fixtures_folder) -> None:
+    """Ruling 4: transformers runs the rope_scaling in its place, so the two layouts disagree."""
+    rope_parameters = {"full_attention": {"rope_type": "default", "rope_theta": 10000.0}}
+    config = saved_config(
+        fixtures_folder, LLAMA2, rope_parameters=rope_parameters, rope_scaling={"rope_type": "default"}
+    )
+    refusal = llama_refusal(config)
+    assert refusal.code == CONFIG_UNREADABLE_CODE
+    assert refusal.message == (
+        "The model configuration config.json can't be read: rope_parameters holds one RoPE object per layer type but "
+        "transformers uses rope_scaling in its place: the RoPE fields disagree, so keep only one of them."
     )
 
 
