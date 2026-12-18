@@ -13,7 +13,7 @@ from rastai_formats.generated.model import GraphNode
 from rastai_plugin.catalog.generated import RRS_M0001
 
 from rastai_models.blocks.attention import Attention
-from rastai_models.blocks.basic_ops import Activation, Concat, Dropout
+from rastai_models.blocks.basic_ops import Activation, Concat, Dropout, Identity
 from rastai_models.blocks.convolution import Conv1d, Pool
 from rastai_models.blocks.embedding import Embedding
 from rastai_models.blocks.feed_forward import VARIANT_DENSE, VARIANT_GATED, FeedForward
@@ -47,6 +47,7 @@ OP_MODULE_CLASSES: dict[tuple[str, str], type[OpModule]] = {
     ("feed_forward", VARIANT_DENSE): FeedForward,
     ("feed_forward", VARIANT_GATED): FeedForward,
     ("residual_add", NO_VARIANT): ResidualAdd,
+    ("identity", NO_VARIANT): Identity,
     ("unembed", NO_VARIANT): Unembed,
 }
 

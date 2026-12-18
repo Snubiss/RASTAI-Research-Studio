@@ -1,10 +1,11 @@
-"""Ops without parameters (contracts 5.3): `activation`, `dropout` and `concat`."""
+"""Ops without parameters (contracts 5.3): `activation`, `dropout`, `concat` and `identity`."""
 
 import torch
 from rastai_formats.generated.model import (
     activation_attributes_from_json,
     concat_attributes_from_json,
     dropout_attributes_from_json,
+    identity_attributes_from_json,
 )
 from torch.nn import functional
 
@@ -55,6 +56,18 @@ class Dropout(OpModule):
 
     def forward(self, values: torch.Tensor, context: ForwardContext | None = None) -> torch.Tensor:
         return functional.dropout(values, self.probability, self.training)
+
+
+class Identity(OpModule):
+    """Its input, unchanged (op `identity`): a node, and so an observation point, for a value that has none of its own,
+    such as a Llama layer's attention output, which no norm follows."""
+
+    def __init__(self, attributes: dict, device: str | torch.device, dtype: torch.dtype) -> None:
+        super().__init__()
+        identity_attributes_from_json(attributes)
+
+    def forward(self, values: torch.Tensor, context: ForwardContext | None = None) -> torch.Tensor:
+        return values
 
 
 class Concat(OpModule):
