@@ -51,7 +51,7 @@ class ModelInspectResult:
     license: str
     # True when the index says the repository is gated.
     gated: bool
-    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).
     model_hash: str | None = None
     # The full-precision model a quantized one replays on; empty when there is none.
     replay_twin: str | None = None
@@ -101,9 +101,9 @@ class GpuFit:
 
     # The GPU's physical index.
     gpu_index: int
-    # The VRAM the weights need on that GPU: their bytes plus 15 percent.
+    # An estimate of the VRAM the weights need on that GPU: their bytes plus INSPECTABLE_OVERHEAD_PERCENT (15); the KV cache is not included.
     vram_bytes_needed: int
-    # True when that GPU has that much VRAM free now.
+    # True when that GPU has that much VRAM free now; an estimate, so a load can still need more.
     fits: bool
 
 

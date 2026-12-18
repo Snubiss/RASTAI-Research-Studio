@@ -8,6 +8,7 @@
  * @property {string} [revision] The branch, tag or commit to download; left out for the repository's default branch. A commit pins the files.
  * @property {ModelDownloadFile[]} [files] Chosen files, such as SAE layers; left out for the whole repository.
  * @property {boolean} [headers_only] Fetch only the safetensors headers; left out for the whole files.
+ * @property {string} [commit] The commit the daemon's plan resolved the revision to, set only in a download job's spec; a model.download caller leaves it out.
  */
 
 /**
@@ -36,7 +37,7 @@
  * @property {number} free_bytes The free space on the cache's disk before the download starts.
  * @property {boolean} enough_space True when the bytes to fetch and the free-space margin fit on the disk; a real run that doesn't fit is refused with RRS-S3001.
  * @property {string} license The license id the model card names; empty when it names none. The repository's own text, shown as text.
- * @property {string} license_url The page with the license's text, or the model's page for a gated repository; empty when there is none.
+ * @property {string} license_url The page with the license's text (a relative license_link resolved on huggingface.co at the plan's commit), or the model's page for a gated repository; empty when there is none. Any https host is kept, so clients open it only after asking (ui/open-link).
  * @property {boolean} gated True when the repository is gated: a real run needs hf.license.check to answer accepted first.
  */
 

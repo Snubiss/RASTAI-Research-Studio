@@ -16,7 +16,7 @@
  * @property {number} size_bytes The bytes the model's weights take, from their safetensors headers.
  * @property {string} license The license the model names, or empty.
  * @property {boolean} gated True when the index says the repository is gated.
- * @property {string} [model_hash] The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+ * @property {string} [model_hash] The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).
  * @property {string} [replay_twin] The full-precision model a quantized one replays on; empty when there is none.
  * @property {GpuFit[]} fits Whether the weights fit on each GPU of the embedded node.
  * @property {any} config The model's config.json, as it is.
@@ -26,8 +26,8 @@
  * One GPU's fit for a model.
  * @typedef {object} GpuFit
  * @property {number} gpu_index The GPU's physical index.
- * @property {number} vram_bytes_needed The VRAM the weights need on that GPU: their bytes plus 15 percent.
- * @property {boolean} fits True when that GPU has that much VRAM free now.
+ * @property {number} vram_bytes_needed An estimate of the VRAM the weights need on that GPU: their bytes plus INSPECTABLE_OVERHEAD_PERCENT (15); the KV cache is not included.
+ * @property {boolean} fits True when that GPU has that much VRAM free now; an estimate, so a load can still need more.
  */
 
 export {};

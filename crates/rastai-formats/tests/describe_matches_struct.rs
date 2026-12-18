@@ -1340,6 +1340,7 @@ fn the_model_types_match_their_descriptions() {
         revision: "main".to_string(),
         files: vec![file],
         headers_only: true,
+        commit: "dcc83ea841ab6100d6b47a070329e1ba4cf78752".to_string(),
     };
     assert_description_matches(&download_args, "ModelDownloadArgs");
     let plan_file = ModelDownloadPlanFile {

@@ -173,7 +173,7 @@ fn job_kind_from_name(name: &str) -> JobKind {
     JobKind::from_str_name(&enum_name).unwrap_or(JobKind::Unspecified)
 }
 
-/// A download job from before the restart: entered in the table, then ended `failed` with `RRS-J3004` before the node
+/// A download job from before the restart: entered in the table, then ended `failed` with `RRS-J3007` before the node
 /// serves, so a new job for the same run is admitted at once. The terminal `job.json` is written with an fsync, off
 /// the runtime's threads.
 async fn end_lost_download(state: &Arc<NodeState>, spec: &JobSpec, job_file: &JobFile) {

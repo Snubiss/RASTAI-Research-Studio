@@ -25,6 +25,8 @@ class ModelDownloadArgs:
     files: list[ModelDownloadFile] | None = None
     # Fetch only the safetensors headers; left out for the whole files.
     headers_only: bool | None = None
+    # The commit the daemon's plan resolved the revision to, set only in a download job's spec; a model.download caller leaves it out.
+    commit: str | None = None
 
 
 def model_download_args_from_json(data: dict[str, Any]) -> ModelDownloadArgs:
@@ -34,6 +36,7 @@ def model_download_args_from_json(data: dict[str, Any]) -> ModelDownloadArgs:
         revision=None if "revision" not in data else data["revision"],
         files=None if "files" not in data else [model_download_file_from_json(item) for item in data["files"]],
         headers_only=None if "headers_only" not in data else data["headers_only"],
+        commit=None if "commit" not in data else data["commit"],
     )
 
 
@@ -47,6 +50,8 @@ def model_download_args_to_json(value: ModelDownloadArgs) -> dict[str, Any]:
         data["files"] = [model_download_file_to_json(item) for item in value.files]
     if value.headers_only is not None:
         data["headers_only"] = value.headers_only
+    if value.commit is not None:
+        data["commit"] = value.commit
     return data
 
 
@@ -126,7 +131,7 @@ class ModelDownloadPlan:
     enough_space: bool
     # The license id the model card names; empty when it names none. The repository's own text, shown as text.
     license: str
-    # The page with the license's text, or the model's page for a gated repository; empty when there is none.
+    # The page with the license's text (a relative license_link resolved on huggingface.co at the plan's commit), or the model's page for a gated repository; empty when there is none. Any https host is kept, so clients open it only after asking (ui/open-link).
     license_url: str
     # True when the repository is gated: a real run needs hf.license.check to answer accepted first.
     gated: bool

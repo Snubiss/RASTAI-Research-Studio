@@ -35,7 +35,9 @@ pub struct ModelDownloadPlan {
     pub enough_space: bool,
     /// The license id the model card names (several joined with ", "); empty when it names none.
     pub license: String,
-    /// The page with the license's text, or the model's own page for a gated repository; empty when there is none.
+    /// The page with the license's text (the card's `license_link`, a relative one resolved on huggingface.co at the
+    /// plan's commit), or the model's own page for a gated repository; empty when there is none. Any https host is
+    /// kept, so clients open it only through `ui/open-link`, which asks first.
     pub license_url: String,
     /// True when the Hub says the repository is gated: a real run goes on only when `hf.license.check` answers
     /// `accepted: true`.
@@ -128,7 +130,7 @@ pub fn describe_model_download_plan() -> TypeDescription {
             "license_url",
             FieldKind::String,
             REQUIRED,
-            "The page with the license's text, or the model's page for a gated repository; empty when there is none.",
+            "The page with the license's text (a relative license_link resolved on huggingface.co at the plan's commit), or the model's page for a gated repository; empty when there is none. Any https host is kept, so clients open it only after asking (ui/open-link).",
         ),
         field(
             "gated",
