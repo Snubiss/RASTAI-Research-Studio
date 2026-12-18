@@ -1,0 +1,132 @@
+"""The parity reference: Hugging Face transformers, the only test-time file that imports it (contracts 2.5; spec
+§17 and §27, the engine row: "parity reference in tests").
+
+What the parity suite measures with it: on tiny random-weight configs (CI), that Rastai's runtime computes the same
+function as transformers' own implementation of the same config, from the same safetensors files. It does not
+check real weights, the tensor names of real checkpoints or a real tokenizer; those are the nightly real-weight
+parity on the GPU runner (M2-10, tests/gpu/test_real_weight_parity.py), which calls these same functions on a
+model folder from the HF cache.
+
+Rules this file keeps:
+- Nothing comes from the Hub. The offline variables huggingface_hub and transformers read are set before transformers
+  is imported, and every load passes local_files_only, so a folder or file that isn't there fails at once instead
+  of downloading.
+- No pickle and no remote code: models load with use_safetensors and trust_remote_code off, so the pickle loader
+  and repository code are unreachable. Model folders hold our writer's safetensors files.
+- A load that leaves a weight missing, unused or of another shape is refused here; transformers only warns.
+"""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+# Read by huggingface_hub and transformers when they are imported, so they are set before the import below.
+# HF_HUB_OFFLINE turns every Hub call into an error; the other two stop telemetry and token lookups.
+OFFLINE_ENVIRONMENT = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+}
+os.environ.update(OFFLINE_ENVIRONMENT)
+
+import transformers  # noqa: E402 (the offline variables above must be set first)
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer  # noqa: E402
+
+# transformers' attention implementations: eager is the exact path (spike 01: bit-identical in fp32), sdpa its
+# default.
+ATTENTION_EAGER = "eager"
+ATTENTION_SDPA = "sdpa"
+ATTENTION_IMPLEMENTATIONS = (ATTENTION_EAGER, ATTENTION_SDPA)
+# The keys of from_pretrained's loading info; each must come back empty.
+LOADING_PROBLEM_KEYS = ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
+META_DEVICE = "meta"
+
+transformers.utils.logging.disable_progress_bar()
+
+
+@dataclass(frozen=True)
+class RenderedChat:
+    """A conversation rendered by the tokenizer's chat template, and its tokens. `offsets` holds each token's
+    character span in `text` as (start, end); a special token's span covers its text, `<bos>` included."""
+
+    text: str
+    token_ids: tuple[int, ...]
+    offsets: tuple[tuple[int, int], ...]
+
+
+def reference_version() -> str:
+    return transformers.__version__
+
+
+def load_reference_config(model_folder: Path):
+    return AutoConfig.from_pretrained(model_folder, local_files_only=True, trust_remote_code=False)
+
+
+def reference_class_name(model_folder: Path) -> str:
+    """The transformers class that runs the folder's config.json as a causal language model."""
+    with torch.device(META_DEVICE):
+        model = AutoModelForCausalLM.from_config(load_reference_config(model_folder))
+    return type(model).__name__
+
+
+def reference_tensor_shapes(model_folder: Path) -> dict[str, tuple[int, ...]]:
+    """Each tensor a checkpoint of the folder's config holds, by its HF name, with its shape: transformers' own model
+    class, built on the meta device (no memory, no values), less the weights it ties to another one, which a
+    checkpoint stores once. These names come from transformers, not from a Rastai family, so a family's name mapping
+    is checked against them, not against itself."""
+    with torch.device(META_DEVICE):
+        model = AutoModelForCausalLM.from_config(load_reference_config(model_folder))
+    tied_names = set(model.all_tied_weights_keys)
+    return {name: tuple(tensor.shape) for name, tensor in model.state_dict().items() if name not in tied_names}
+
+
+def load_reference_model(model_folder: Path, dtype: torch.dtype, attention: str):
+    """transformers' model for the folder, on the CPU in `dtype`, in eval mode, with the given attention
+    implementation. Raises ValueError when any weight was missing, unused or of another shape."""
+    if attention not in ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(f"attention must be one of {ATTENTION_IMPLEMENTATIONS}, not {attention!r}")
+    model, loading_info = AutoModelForCausalLM.from_pretrained(
+        model_folder,
+        dtype=dtype,
+        attn_implementation=attention,
+        local_files_only=True,
+        use_safetensors=True,
+        trust_remote_code=False,
+        output_loading_info=True,
+    )
+    problems = {key: loading_info[key] for key in LOADING_PROBLEM_KEYS if loading_info.get(key)}
+    if problems:
+        raise ValueError(f"transformers didn't load {model_folder} cleanly: {problems}")
+    return model.eval()
+
+
+@torch.inference_mode()
+def reference_logits(model, token_ids: list[int]) -> torch.Tensor:
+    """[positions, vocabulary] logits of one full pass, in the model's dtype."""
+    return model(input_ids=torch.tensor([token_ids])).logits[0]
+
+
+def load_reference_tokenizer(tokenizer_folder: Path):
+    """transformers' tokenizer for the folder's tokenizer.json, with the chat template beside it."""
+    return AutoTokenizer.from_pretrained(tokenizer_folder, local_files_only=True, trust_remote_code=False)
+
+
+def begin_text_id(tokenizer) -> int:
+    return tokenizer.bos_token_id
+
+
+def encode_text(tokenizer, text: str) -> list[int]:
+    """The text's token ids with no special token added. Special tokens written in the text are recognised."""
+    return tokenizer.encode(text, add_special_tokens=False)
+
+
+def render_chat(tokenizer, messages: list[dict], add_generation_prompt: bool = True) -> RenderedChat:
+    """The conversation rendered by the tokenizer's chat template (transformers renders the Jinja), then tokenized
+    with offsets. The template writes `<bos>` itself, so no special token is added."""
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt)
+    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    offsets = tuple((start, end) for start, end in encoding["offset_mapping"])
+    return RenderedChat(text=text, token_ids=tuple(encoding["input_ids"]), offsets=offsets)

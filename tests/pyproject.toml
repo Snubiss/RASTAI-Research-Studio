@@ -1,0 +1,18 @@
+# Not a package: the settings for the repository-level Python tests run from this folder (layout python.md
+# section 12): tests/parity/ now (plan M2-08), and the tests/conftest.py they share. tests/crash/ and
+# tests/e2e/three_surfaces/ keep their own pyproject.toml, so they run with their own settings and never load
+# tests/conftest.py (pytest stops looking for conftest files at the folder that holds the settings).
+# ruff uses the same rules as python/ (owner decision 7). pytest runs with the same options as python/, plus
+# tests/parity/ on the import path, so a test can import the harness modules beside it.
+
+[tool.ruff]
+extend = "../python/pyproject.toml"
+
+[tool.pytest.ini_options]
+testpaths = ["parity"]
+pythonpath = ["parity"]
+addopts = ["--strict-markers", "--import-mode=importlib"]
+filterwarnings = [
+    # torch warns on import when numpy is missing; no Rastai code uses numpy (python/pyproject.toml).
+    "ignore:Failed to initialize NumPy:UserWarning",
+]

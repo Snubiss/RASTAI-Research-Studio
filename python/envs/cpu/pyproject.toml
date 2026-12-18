@@ -35,6 +35,7 @@ dev = [
     "ruff==0.16.9",        # lint and format (dev tooling, §27); settings in python/pyproject.toml
     "grpcio-tools==1.84.0",  # grpcio's protobuf and gRPC generators, which `just codegen` runs through buf
     "maturin==1.15.0",     # builds rastai-formats' PyO3 module (dev tooling, §27): the editable install and `just wheel`
+    "transformers==5.17.0",  # the parity reference (§27 engine row), imported only by tests/parity/hf_reference.py
 ]
 
 [tool.uv]

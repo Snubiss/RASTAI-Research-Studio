@@ -1,0 +1,11 @@
+{
+  "tokenizer_class": "PreTrainedTokenizerFast",
+  "bos_token": "<bos>",
+  "eos_token": "<eos>",
+  "pad_token": "<pad>",
+  "unk_token": "<unk>",
+  "additional_special_tokens": [
+    "<start_of_turn>",
+    "<end_of_turn>"
+  ]
+}

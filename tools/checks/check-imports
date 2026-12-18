@@ -3,7 +3,8 @@
 
 - Python packages import only their "Internal deps" (contracts 2.2), and each external library only in its one
   wrapper file (contracts 2.5, python layout 1.4). The packages are found by folder, so a rule applies from the
-  day its package lands.
+  day its package lands. The repository-level tests in tests/ are no package, but contracts 2.5 names a wrapper
+  file there too: transformers only in tests/parity/hf_reference.py.
 - JavaScript packages import only their "Internal deps" (contracts 2.3), the public entry of another package and
   not its files, @rastai/ui/security only inside apps/web, @rastai/client in apps/web only from the three folders
   frontend layout 1 names, and each library only where contracts 2.5 allows it.
@@ -131,6 +132,12 @@ PYTHON_LIBRARY_FILES = {
     # transitive packages of torchvision that no Rastai file imports (python layout 1.4)
     "PIL": NEVER,
     "numpy": NEVER,
+}
+# The repository-level test folder, and the libraries contracts 2.5 gives a wrapper file inside it (path from the
+# repository root). Other imports there aren't checked: those tests aren't a package and ship nowhere.
+REPO_TESTS_FOLDER = "tests/"
+REPO_TEST_LIBRARY_FILES = {
+    "transformers": ["tests/parity/hf_reference.py"],
 }
 # Module path -> (standard-library modules that file must not import, why).
 PYTHON_FORBIDDEN_MODULES = {
@@ -310,7 +317,7 @@ RUST_PATH_ROOT = re.compile(r"(?<![\w:])([a-z_][a-z0-9_]*)\s*::")
 
 def main() -> int:
     root = parse_root_argument("Fails on an import that breaks the layering or wrapper-file rules.")
-    problems = check_python(root) + check_javascript(root) + check_rust(root)
+    problems = check_python(root) + check_repo_tests(root) + check_javascript(root) + check_rust(root)
     return report("check-imports", problems, "every import follows the layering and wrapper-file rules")
 
 
@@ -328,6 +335,28 @@ def check_python(root: Path) -> list[str]:
             continue
         problems.extend(check_python_file(root, path, package, module_path))
     return problems
+
+
+def check_repo_tests(root: Path) -> list[str]:
+    """The wrapper-file rules of REPO_TEST_LIBRARY_FILES in the repository-level tests/ folder."""
+    problems = []
+    for path in list_files(root, (".py",)):
+        if not path.startswith(REPO_TESTS_FOLDER):
+            continue
+        try:
+            tree = ast.parse(read_text(root, path), filename=path)
+        except SyntaxError as error:
+            problems.append(f"{path}:{error.lineno}: can't be parsed, so its imports can't be checked: {error.msg}")
+            continue
+        for line, module in python_imports(tree):
+            library = longest_listed_prefix(module, REPO_TEST_LIBRARY_FILES)
+            if library is not None and path not in REPO_TEST_LIBRARY_FILES[library]:
+                allowed = ", ".join(REPO_TEST_LIBRARY_FILES[library])
+                problems.append(
+                    f"{path}:{line}: imports `{module}`: `{library}` is imported only in {allowed} (contracts 2.5);"
+                    " call that wrapper instead"
+                )
+    return sorted(set(problems))
 
 
 def python_package_of(path: str) -> tuple[str | None, str]:

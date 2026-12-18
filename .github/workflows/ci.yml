@@ -258,6 +258,21 @@ jobs:
       - name: just e2e-surfaces
         run: just e2e-surfaces
 
+  # The parity suite of spec §17 (plan M2-08, M2-09): Rastai's model families against transformers, the test-time
+  # reference in the cpu environment's dev group, on tiny random-weight configs written by our writer at test time.
+  # CPU only, and offline: nothing reaches huggingface.co. The cpu environment builds rastai_formats' PyO3 module,
+  # hence the cargo cache.
+  parity-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *install-just-uv
+      - *uv-cache
+      - *cargo-cache
+      - name: just parity
+        run: just parity
+
   # Every locked Python environment resolves against its indexes and its lock doesn't change (python/envs, plan M2-15;
   # spec 28 risk 11): `uv lock --locked --refresh` fails on a new package, a new version or a hash it didn't expect.
   # Online, so it runs here and not in `just check`; the offline half is test-python's python/envs/tests.

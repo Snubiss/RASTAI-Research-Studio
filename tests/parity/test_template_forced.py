@@ -1,0 +1,124 @@
+"""template_forced.py on Gemma 3's chat template (fixtures/parity/chat_template.jinja) with the tiny tokenizer, whose
+tokens are one character each (plus whole special tokens), so the expected positions can be worked out by hand.
+
+The expected answer is built a second way here: each conversation is written out as its pieces, each marked as the
+template's or a message's, and the test checks that those pieces are exactly what the template rendered before it
+reads the forced positions off them.
+"""
+
+import pytest
+from hf_reference import load_reference_tokenizer, render_chat
+from parity_prompts import CHAT_MESSAGES, TINY_TOKENIZER_FOLDER, chat_prompt
+from template_forced import find_template_forced_positions, message_spans
+
+BOS = "<bos>"
+START = "<start_of_turn>"
+END = "<end_of_turn>"
+SPECIAL_TOKENS = (BOS, START, END)
+# The spike's hand-written chat prompt (spike/src/rastai_spike/prompts.py), which the template must reproduce.
+SPIKE_CHAT_TEXT = (
+    "<bos><start_of_turn>user\nExplain in two sentences why the sky is blue.<end_of_turn>\n<start_of_turn>model\n"
+)
+TEMPLATE = "template"
+MESSAGE = "message"
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    return load_reference_tokenizer(TINY_TOKENIZER_FOLDER)
+
+
+def piece_tokens(text: str) -> list[str]:
+    """The tiny tokenizer's split of a piece: whole special tokens, every other character alone."""
+    tokens = []
+    position = 0
+    while position < len(text):
+        special = next((token for token in SPECIAL_TOKENS if text.startswith(token, position)), None)
+        step = len(special) if special else 1
+        tokens.append(text[position : position + step])
+        position += step
+    return tokens
+
+
+def expected_forced_positions(pieces: list[tuple[str, str]]) -> tuple[str, frozenset[int]]:
+    """The rendered text and the forced positions of a conversation written as (owner, text) pieces."""
+    owners = []
+    for owner, text in pieces:
+        owners += [owner] * len(piece_tokens(text))
+    forced = {position for position in range(len(owners) - 1) if owners[position + 1] == TEMPLATE}
+    return "".join(text for _, text in pieces), frozenset(forced)
+
+
+def forced_positions_of(tokenizer, messages: list[dict]) -> tuple[str, frozenset[int]]:
+    rendered = render_chat(tokenizer, messages)
+    contents = [message["content"] for message in messages]
+    return rendered.text, find_template_forced_positions(rendered.text, rendered.offsets, contents)
+
+
+def test_template_forced_positions_are_found_on_the_gemma_chat_template(tokenizer) -> None:
+    content = CHAT_MESSAGES[0]["content"]
+    text, forced = forced_positions_of(tokenizer, CHAT_MESSAGES)
+    assert text == SPIKE_CHAT_TEXT
+    # <bos>, <start_of_turn>, "user\n" (7 tokens), the content, then <end_of_turn>, "\n", <start_of_turn>,
+    # "model\n" (9 tokens). Forced: positions 0-5, whose next tokens are the opening's, and from the content's last
+    # character to the one before the last token. Not forced: position 6 (the newline before the content), the
+    # content but its last character, and the last position, where the model's reply begins.
+    length = 7 + len(content) + 9
+    assert forced == frozenset(range(0, 6)) | frozenset(range(6 + len(content), length - 1))
+    # Spike 01b's flipped position: <start_of_turn> before "model", whose next token the template forces.
+    assert length - 8 in forced
+
+
+def test_positions_whose_next_token_is_message_text_are_not_flagged(tokenizer) -> None:
+    rendered = render_chat(tokenizer, CHAT_MESSAGES)
+    forced = find_template_forced_positions(rendered.text, rendered.offsets, [CHAT_MESSAGES[0]["content"]])
+    (content_start, content_end) = message_spans(rendered.text, [CHAT_MESSAGES[0]["content"]])[0]
+    for position in range(len(rendered.token_ids) - 1):
+        next_start, _ = rendered.offsets[position + 1]
+        if content_start <= next_start < content_end:
+            assert position not in forced, position
+    assert len(rendered.token_ids) - 1 not in forced
+
+
+def test_a_system_message_and_several_turns(tokenizer) -> None:
+    """Gemma 3's template puts the system message at the top of the first user turn, followed by a blank line the
+    template writes, and trims every message."""
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "  Why is it blue?  "},
+        {"role": "assistant", "content": "Rayleigh scattering."},
+        {"role": "user", "content": "And red at dusk?"},
+    ]
+    text, forced = forced_positions_of(tokenizer, messages)
+    expected_text, expected_forced = expected_forced_positions(
+        [
+            (TEMPLATE, f"{BOS}{START}user\n"),
+            (MESSAGE, "Be brief."),
+            (TEMPLATE, "\n\n"),
+            (MESSAGE, "Why is it blue?"),
+            (TEMPLATE, f"{END}\n{START}model\n"),
+            (MESSAGE, "Rayleigh scattering."),
+            (TEMPLATE, f"{END}\n{START}user\n"),
+            (MESSAGE, "And red at dusk?"),
+            (TEMPLATE, f"{END}\n{START}model\n"),
+        ]
+    )
+    assert text == expected_text
+    assert forced == expected_forced
+
+
+def test_the_chat_prompt_carries_its_forced_positions(tokenizer) -> None:
+    prompt = chat_prompt(tokenizer, "chat", CHAT_MESSAGES)
+    _, forced = forced_positions_of(tokenizer, CHAT_MESSAGES)
+    assert prompt.forced_positions == forced
+
+
+def test_a_token_that_mixes_message_and_template_text_counts_as_the_message() -> None:
+    # "ab" is a message in "abxy"; the token at characters 1-3 holds "b" and the template's "x".
+    offsets = ((0, 1), (1, 3), (3, 4))
+    assert find_template_forced_positions("abxy", offsets, ["ab"]) == frozenset({1})
+
+
+def test_a_message_the_template_does_not_write_as_it_is_is_refused() -> None:
+    with pytest.raises(ValueError, match="didn't write the message"):
+        message_spans("<bos>user\nhello", ["goodbye"])

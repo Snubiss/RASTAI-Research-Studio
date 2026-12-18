@@ -26,6 +26,10 @@
         "also_known_as": "HPND",
         "reason": "A transitive package of torchvision (ADR-0037); no Rastai file imports it. Permissive, but not one of the standard identifiers above (spec §27, owner approval of 2026-10-11)."
       },
+      "regex": {
+        "license": "CNRI-Python",
+        "reason": "A transitive package of transformers (dev group of the cpu lock only, the parity reference; spec §27 engine row), which imports it in every modeling file; no Rastai file imports it and it never reaches a user's machine. Its wheel's license file says it was derived from CPython's `re` module under CNRI's Python 1.6 license, with every addition under Apache-2.0, hence `Apache-2.0 AND CNRI-Python`. CNRI-Python is a permissive, OSI-approved license, but not one of the standard identifiers above. ADR-0012 decision 5's explicit, reasoned exception, added by M2-08; it awaits the owner's approval like the numpy and pillow entries."
+      },
       "typing-extensions": {
         "license": "PSF-2.0",
         "reason": "A transitive package of torch and grpcio; no Rastai file imports it. ADR-0012 decision 5 accepts a transitive package whose license passes, or gets an explicit, reasoned exception: this is that exception. The Python Software Foundation license is permissive, but not one of the standard identifiers above."
@@ -197,6 +201,12 @@
       "license": "MIT OR Apache-2.0",
       "reason": "builds rastai-formats' PyO3 module: the editable install in the cpu environment and `just wheel` (spec §27 dev tooling; layout rust-control-plane.md 4.7); dev group only, never on a user's machine"
     },
+    "transformers": {
+      "version": "5.17.0",
+      "category": "dev",
+      "license": "Apache-2.0",
+      "reason": "the test-time parity reference of spec §17 (spec §27 engine row: HF transformers, \"parity reference in tests\"; replacement path: add the architecture to ModelSpec), imported only by tests/parity/hf_reference.py (contracts 2.5); cpu lock's dev group only, never on a user's machine. Its own compat group for the M6 compat runtime is a separate decision. PyPI spells its license \"Apache 2.0 License\"; the 5.17.0 wheel's LICENSE file is Apache-2.0"
+    },
     "anyio": {
       "version": "4.15.1",
       "category": "transitive",
@@ -219,7 +229,7 @@
       "version": "0.4.6",
       "category": "transitive",
       "license": "BSD-3-Clause",
-      "brought_by": ["pytest", "tqdm"]
+      "brought_by": ["pytest", "tqdm", "typer"]
     },
     "filelock": {
       "version": "4.0.4",
@@ -261,7 +271,7 @@
       "version": "1.33.0",
       "category": "transitive",
       "license": "Apache-2.0",
-      "brought_by": ["tokenizers"]
+      "brought_by": ["tokenizers", "transformers"]
     },
     "idna": {
       "version": "3.20",
@@ -303,13 +313,13 @@
       "version": "2.5.3",
       "category": "transitive",
       "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
-      "brought_by": ["torchvision"]
+      "brought_by": ["torchvision", "transformers"]
     },
     "packaging": {
       "version": "26.3",
       "category": "transitive",
       "license": "Apache-2.0 OR BSD-2-Clause",
-      "brought_by": ["huggingface-hub", "pytest"]
+      "brought_by": ["huggingface-hub", "pytest", "transformers"]
     },
     "pillow": {
       "version": "12.3.0",
@@ -333,7 +343,7 @@
       "version": "6.0.3",
       "category": "transitive",
       "license": "MIT",
-      "brought_by": ["huggingface-hub"]
+      "brought_by": ["huggingface-hub", "transformers"]
     },
     "setuptools": {
       "version": "84.0.0",
@@ -351,7 +361,55 @@
       "version": "4.70.1",
       "category": "transitive",
       "license": "MPL-2.0 AND MIT",
-      "brought_by": ["huggingface-hub"]
+      "brought_by": ["huggingface-hub", "transformers"]
+    },
+    "annotated-doc": {
+      "version": "0.0.5",
+      "category": "transitive",
+      "license": "MIT",
+      "brought_by": ["typer"]
+    },
+    "markdown-it-py": {
+      "version": "4.2.0",
+      "category": "transitive",
+      "license": "MIT",
+      "brought_by": ["rich"]
+    },
+    "mdurl": {
+      "version": "0.1.2",
+      "category": "transitive",
+      "license": "MIT",
+      "brought_by": ["markdown-it-py"]
+    },
+    "regex": {
+      "version": "2026.9.10",
+      "category": "transitive",
+      "license": "Apache-2.0 AND CNRI-Python",
+      "brought_by": ["transformers"]
+    },
+    "rich": {
+      "version": "15.0.0",
+      "category": "transitive",
+      "license": "MIT",
+      "brought_by": ["typer"]
+    },
+    "safetensors": {
+      "version": "0.8.0",
+      "category": "transitive",
+      "license": "Apache-2.0",
+      "brought_by": ["transformers"]
+    },
+    "shellingham": {
+      "version": "1.5.4",
+      "category": "transitive",
+      "license": "ISC",
+      "brought_by": ["typer"]
+    },
+    "typer": {
+      "version": "0.27.2",
+      "category": "transitive",
+      "license": "MIT",
+      "brought_by": ["transformers"]
     },
     "torchvision": {
       "version": "0.29.1",

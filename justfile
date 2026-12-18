@@ -79,7 +79,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # commit range, which CI's `dco` job passes when CI runs; locally, `just check-dco` checks the commits not yet on main.
 # The gate every PR passes: format, lint, the JSDoc type check, tests, the browser build, dependencies, repo checks.
 check: fmt-check lint check-js web-embed test-rust test-node-jobs test-daemon-jobs test-crash e2e-surfaces e2e-web test-python \
-    test-js wasm deny proto-check check-deps check-unsafe check-no-pickle check-imports check-colors check-no-typescript \
+    parity test-js wasm deny proto-check check-deps check-unsafe check-no-pickle check-imports check-colors check-no-typescript \
     check-fuzz-locks codegen-check check-names check-schema-diff
 
 # core.hooksPath goes in this clone's own git config (never --global), so other repositories keep their hooks.
@@ -151,15 +151,15 @@ e2e-web: env-js web-embed
 
 # Rust by rustfmt (rustfmt.toml), Python by ruff (python/pyproject.toml; tools/checks/pyproject.toml,
 # tools/codegen/pyproject.toml, tools/fixtures/pyproject.toml, tools/github/pyproject.toml,
-# crates/rastai-node/tests/support/ruff.toml, tests/crash/pyproject.toml and tests/e2e/three_surfaces/pyproject.toml
-# extend it), JavaScript, JSON, CSS and YAML by prettier (.prettierrc.json, .prettierignore). All three use 120
+# crates/rastai-node/tests/support/ruff.toml, tests/crash/pyproject.toml, tests/e2e/three_surfaces/pyproject.toml and
+# tests/pyproject.toml extend it), JavaScript, JSON, CSS and YAML by prettier (.prettierrc.json, .prettierignore). All three use 120
 # columns. Generated code is left as its generator wrote it: rustfmt doesn't follow include!, ruff skips the generated
 # Python (python/pyproject.toml) and prettier src/generated/.
 # Fails if any file isn't formatted.
 fmt-check: env-cpu env-js
     cargo fmt --all --check
     "{{cpu_environment}}/bin/ruff" format --check python tools/checks tools/codegen tools/fixtures tools/github \
-        crates/rastai-node/tests/support tests/crash tests/e2e/three_surfaces
+        crates/rastai-node/tests/support tests/crash tests/e2e/three_surfaces tests/conftest.py tests/parity
     pnpm exec prettier --check .
 
 # The web app (layout frontend-and-plugins.md 8.1): `vite build` writes apps/web/dist/, and rastai-server embeds it
@@ -179,7 +179,7 @@ wasm:
 lint: env-cpu
     cargo clippy --workspace --all-targets --locked -- -D warnings
     "{{cpu_environment}}/bin/ruff" check python tools/checks tools/codegen tools/fixtures tools/github \
-        crates/rastai-node/tests/support tests/crash tests/e2e/three_surfaces
+        crates/rastai-node/tests/support tests/crash tests/e2e/three_surfaces tests/conftest.py tests/parity
 
 # This is the same `uv sync --frozen` the node runs from M2-16 (the node also leaves out the dev group, so pytest
 # and ruff never reach a user's machine). --frozen installs exactly the lock and never resolves, so after one
@@ -220,6 +220,16 @@ test-python: env-cpu
     cd tools/codegen && "{{cpu_python}}" -m pytest
     cd tools/fixtures && "{{cpu_python}}" -m pytest
     cd tools/github && "{{cpu_python}}" -m pytest
+
+# The parity suite of spec §17 (plan M2-08, M2-09; layout python.md 12): Rastai's runtime against transformers, the
+# test-time reference in the cpu environment's dev group, on the tiny random-weight configs of fixtures/models/, with
+# the tiny tokenizer and Gemma 3's chat template of fixtures/parity/. Weights are drawn from a seed and written by our
+# writer at test time; nothing reaches huggingface.co (tests/parity/hf_reference.py). Settings in tests/pyproject.toml,
+# shared fixtures in tests/conftest.py. CI runs it as its own `parity-cpu` job; while CI is manual-only, `check` runs it
+# too (plan 3.6). Real weights are the nightly GPU run's (M2-10).
+# Rastai's model families against transformers on tiny random-weight configs, CPU only.
+parity: env-cpu
+    cd tests && "{{cpu_python}}" -m pytest parity
 
 # The macOS and Windows CI jobs run this (tier 2 keeps compiling and passing, spec §28 risk 13). Tests that need Unix
 # sockets, flock or setsid carry the posix_only marker and are deselected here; Linux runs them in test-python.
