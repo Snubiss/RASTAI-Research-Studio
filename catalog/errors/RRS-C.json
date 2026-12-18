@@ -100,6 +100,16 @@
     "retired": false
   },
   {
+    "code": "RRS-C0011",
+    "severity": "warning",
+    "title": "List cut at its limit",
+    "message": "The list was cut at {limit} items; the rest are left out.",
+    "basic_text": "This list is too long to show whole, so only its first part is shown.",
+    "fix_text": "Remove items you no longer need, then look again.",
+    "docs_anchor": "rrs-c0011",
+    "retired": false
+  },
+  {
     "code": "RRS-C0401",
     "severity": "warning",
     "title": "Events missed outside the daemon's bus buffer",

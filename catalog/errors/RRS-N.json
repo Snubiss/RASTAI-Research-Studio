@@ -271,6 +271,16 @@
     "retired": false
   },
   {
+    "code": "RRS-N2010",
+    "severity": "warning",
+    "title": "Node didn't answer; the result leaves that part out",
+    "message": "Node {node_id} didn't answer {request} ({reason}), so the result leaves that part out.",
+    "basic_text": "Rastai couldn't reach that computer, so part of this answer is missing.",
+    "fix_text": "Check that the node is running, then ask again.",
+    "docs_anchor": "rrs-n2010",
+    "retired": false
+  },
+  {
     "code": "RRS-N3001",
     "severity": "error",
     "title": "Transfer path outside the allowed folders",
@@ -419,6 +429,26 @@
     "basic_text": "Hugging Face sent Rastai to another address instead of answering, so Rastai stopped. Trying again gets the same answer.",
     "fix_text": "Try again later. If it keeps happening, check that no proxy or sign-in page between you and huggingface.co rewrites the request.",
     "docs_anchor": "rrs-n3015",
+    "retired": false
+  },
+  {
+    "code": "RRS-N3016",
+    "severity": "error",
+    "title": "The Hub listed a different commit than planned",
+    "message": "The Hugging Face Hub listed {repository} at commit {found}, not the planned commit {commit}; nothing was downloaded.",
+    "basic_text": "Hugging Face sent a different version of this model than the one Rastai planned, so Rastai stopped before downloading anything.",
+    "fix_text": "Start the download again: Rastai plans it again from the version Hugging Face has now.",
+    "docs_anchor": "rrs-n3016",
+    "retired": false
+  },
+  {
+    "code": "RRS-N3017",
+    "severity": "error",
+    "title": "The Hub's answer names a file Rastai refuses",
+    "message": "The Hugging Face Hub's answer for {repository} names {name}, which Rastai refuses: {reason}.",
+    "basic_text": "This model's listing on Hugging Face names a file in a way Rastai won't accept, so nothing was downloaded.",
+    "fix_text": "Tell the model's publisher, or download only the files you need from it.",
+    "docs_anchor": "rrs-n3017",
     "retired": false
   },
   {

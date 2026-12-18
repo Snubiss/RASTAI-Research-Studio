@@ -19,7 +19,7 @@
  * @property {"local" | "hf_cache" | "api"} source Where the model is: local, hf_cache or api.
  * @property {number} size_bytes The bytes the model's files take.
  * @property {string} [license] The license the model names, if any.
- * @property {string} [model_hash] The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+ * @property {string} [model_hash] The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).
  * @property {boolean} [gated] True when the index says the repository is gated.
  */
 

@@ -943,6 +943,15 @@ Source: `catalog/errors/RRS-C.json`.
 - **In plain words:** This feature is planned but not built yet in this version of Rastai.
 - **Fix:** Nothing to fix on your side: the feature arrives in a later version.
 
+<a id="rrs-c0011"></a>
+
+### RRS-C0011: List cut at its limit
+
+- **Severity:** warning
+- **Message:** The list was cut at {limit} items; the rest are left out.
+- **In plain words:** This list is too long to show whole, so only its first part is shown.
+- **Fix:** Remove items you no longer need, then look again.
+
 <a id="rrs-c0401"></a>
 
 ### RRS-C0401: Events missed outside the daemon's bus buffer
@@ -1694,6 +1703,15 @@ Source: `catalog/errors/RRS-N.json`.
 - **Message:** Local sockets aren't supported on {platform} yet.
 - **In plain words:** This part of Rastai doesn't work on this computer's system yet.
 
+<a id="rrs-n2010"></a>
+
+### RRS-N2010: Node didn't answer; the result leaves that part out
+
+- **Severity:** warning
+- **Message:** Node {node_id} didn't answer {request} ({reason}), so the result leaves that part out.
+- **In plain words:** Rastai couldn't reach that computer, so part of this answer is missing.
+- **Fix:** Check that the node is running, then ask again.
+
 <a id="rrs-n3001"></a>
 
 ### RRS-N3001: Transfer path outside the allowed folders
@@ -1827,6 +1845,24 @@ Source: `catalog/errors/RRS-N.json`.
 - **Message:** The Hugging Face Hub answered {request} with a redirect, which Rastai doesn't follow on the Hub's own API (not retried).
 - **In plain words:** Hugging Face sent Rastai to another address instead of answering, so Rastai stopped. Trying again gets the same answer.
 - **Fix:** Try again later. If it keeps happening, check that no proxy or sign-in page between you and huggingface.co rewrites the request.
+
+<a id="rrs-n3016"></a>
+
+### RRS-N3016: The Hub listed a different commit than planned
+
+- **Severity:** error
+- **Message:** The Hugging Face Hub listed {repository} at commit {found}, not the planned commit {commit}; nothing was downloaded.
+- **In plain words:** Hugging Face sent a different version of this model than the one Rastai planned, so Rastai stopped before downloading anything.
+- **Fix:** Start the download again: Rastai plans it again from the version Hugging Face has now.
+
+<a id="rrs-n3017"></a>
+
+### RRS-N3017: The Hub's answer names a file Rastai refuses
+
+- **Severity:** error
+- **Message:** The Hugging Face Hub's answer for {repository} names {name}, which Rastai refuses: {reason}.
+- **In plain words:** This model's listing on Hugging Face names a file in a way Rastai won't accept, so nothing was downloaded.
+- **Fix:** Tell the model's publisher, or download only the files you need from it.
 
 <a id="rrs-n4001"></a>
 
@@ -2201,11 +2237,11 @@ Source: `catalog/errors/RRS-J.json`.
 
 <a id="rrs-j3004"></a>
 
-### RRS-J3004: Job lost with the daemon; resubmitted
+### RRS-J3004: Job lost with the daemon or its node; resubmitted
 
 - **Severity:** info
-- **Message:** Job {job_id} was lost with the daemon and resubmitted.
-- **In plain words:** This task was interrupted when Rastai stopped, so it started again.
+- **Message:** Job {job_id} was lost when the daemon or its node stopped, and was sent again.
+- **In plain words:** This task was interrupted when Rastai or the computer running it stopped, so Rastai started it again.
 
 <a id="rrs-j3005"></a>
 
@@ -2232,7 +2268,7 @@ Source: `catalog/errors/RRS-J.json`.
 - **Severity:** error
 - **Message:** Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.
 - **In plain words:** This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.
-- **Fix:** If Rastai didn't send it again on its own, start it again: it continues from what was saved.
+- **Fix:** Rastai sends a stopped download again up to 3 times on its own. If it stopped after that, start it again: it continues from what was saved.
 
 ## RRS-G: Gateway and inference
 
@@ -2703,6 +2739,33 @@ Source: `catalog/errors/RRS-M.json`.
 - **Message:** The weight index {file_name} doesn't match the shard files beside it: {reason}.
 - **In plain words:** Some of this model's weight pieces are missing or don't match the list of pieces.
 - **Fix:** Download the model again.
+
+<a id="rrs-m2008"></a>
+
+### RRS-M2008: A tensor is in two weight files and no index says which to use
+
+- **Severity:** error
+- **Message:** Tensor {tensor_name} is in both {file_name} and {other_file_name}, and no weight index says which to use.
+- **In plain words:** This model's weight files hold the same piece twice, so Rastai can't tell which one belongs to the model.
+- **Fix:** Use a version of the model with one set of weight files, or with a weight index.
+
+<a id="rrs-m2009"></a>
+
+### RRS-M2009: The weights' headers are over the read limit
+
+- **Severity:** error
+- **Message:** The safetensors headers of {model_name} total {header_bytes} bytes, over the limit of {limit_bytes} bytes.
+- **In plain words:** This model describes its weights in more detail than Rastai will read.
+- **Fix:** Use a version of the model with fewer or smaller weight files.
+
+<a id="rrs-m2010"></a>
+
+### RRS-M2010: A download hashed differently from the hash recorded for its commit; the recorded hash is kept
+
+- **Severity:** warning
+- **Message:** The download of {model_ref} hashed to {found_hash}, but {model_hash} is recorded for that commit; the recorded hash is kept.
+- **In plain words:** This model's files on disk no longer match what Rastai recorded when it first downloaded them.
+- **Fix:** Delete the model from the Hugging Face cache and download it again.
 
 <a id="rrs-m3001"></a>
 

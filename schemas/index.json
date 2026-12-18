@@ -32,17 +32,17 @@
       "schema_id": "rastai.command.job.list/1"
     },
     {
-      "content_hash": "blake3:b0f6746b083cab5049243b922837da6da1888b7b668cb68503ad3a2d88f8193c",
+      "content_hash": "blake3:bce20c58c3f638799721d51f2a25a2b5056556a20f5745372d874c0694440438",
       "file": "commands/rastai.command.model.download/1.json",
       "schema_id": "rastai.command.model.download/1"
     },
     {
-      "content_hash": "blake3:e13975ebfc65e569923b7eacc3408e488a56065fd09a0da2b0f8e5b774ba0ee4",
+      "content_hash": "blake3:16656b9aefb1aeb04eeeeda00d17a9a6c897045c3d98d81e7b050655b812b062",
       "file": "commands/rastai.command.model.inspect/1.json",
       "schema_id": "rastai.command.model.inspect/1"
     },
     {
-      "content_hash": "blake3:c23e70ee11c83932ac14fb3c60c2464fe13c843a109ab4088704ca96d547c758",
+      "content_hash": "blake3:a3b5cff4645d1f150965acc1ab673239ea8d2581e5d429fb21f3f01b1b2772ee",
       "file": "commands/rastai.command.model.list/1.json",
       "schema_id": "rastai.command.model.list/1"
     },

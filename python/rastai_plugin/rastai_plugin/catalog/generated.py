@@ -43,6 +43,7 @@ RRS_C0007 = "RRS-C0007"
 RRS_C0008 = "RRS-C0008"
 RRS_C0009 = "RRS-C0009"
 RRS_C0010 = "RRS-C0010"
+RRS_C0011 = "RRS-C0011"
 RRS_C0401 = "RRS-C0401"
 RRS_C0501 = "RRS-C0501"
 RRS_C0502 = "RRS-C0502"
@@ -230,6 +231,9 @@ RRS_M2004 = "RRS-M2004"
 RRS_M2005 = "RRS-M2005"
 RRS_M2006 = "RRS-M2006"
 RRS_M2007 = "RRS-M2007"
+RRS_M2008 = "RRS-M2008"
+RRS_M2009 = "RRS-M2009"
+RRS_M2010 = "RRS-M2010"
 RRS_M3001 = "RRS-M3001"
 RRS_M3002 = "RRS-M3002"
 RRS_M3003 = "RRS-M3003"
@@ -266,6 +270,7 @@ RRS_N2006 = "RRS-N2006"
 RRS_N2007 = "RRS-N2007"
 RRS_N2008 = "RRS-N2008"
 RRS_N2009 = "RRS-N2009"
+RRS_N2010 = "RRS-N2010"
 RRS_N3001 = "RRS-N3001"
 RRS_N3002 = "RRS-N3002"
 RRS_N3003 = "RRS-N3003"
@@ -281,6 +286,8 @@ RRS_N3012 = "RRS-N3012"
 RRS_N3013 = "RRS-N3013"
 RRS_N3014 = "RRS-N3014"
 RRS_N3015 = "RRS-N3015"
+RRS_N3016 = "RRS-N3016"
+RRS_N3017 = "RRS-N3017"
 RRS_N4001 = "RRS-N4001"
 RRS_N4002 = "RRS-N4002"
 RRS_N4003 = "RRS-N4003"
@@ -534,6 +541,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Nothing to fix on your side: the feature arrives in a later version.",
         fix_command_id="",
         docs_anchor="rrs-c0010",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_C0011,
+        severity="warning",
+        title="List cut at its limit",
+        message="The list was cut at {limit} items; the rest are left out.",
+        basic_text="This list is too long to show whole, so only its first part is shown.",
+        fix_text="Remove items you no longer need, then look again.",
+        fix_command_id="",
+        docs_anchor="rrs-c0011",
         retired=False,
     ),
     CatalogEntry(
@@ -2321,9 +2339,9 @@ CATALOG: tuple[CatalogEntry, ...] = (
     CatalogEntry(
         code=RRS_J3004,
         severity="info",
-        title="Job lost with the daemon; resubmitted",
-        message="Job {job_id} was lost with the daemon and resubmitted.",
-        basic_text="This task was interrupted when Rastai stopped, so it started again.",
+        title="Job lost with the daemon or its node; resubmitted",
+        message="Job {job_id} was lost when the daemon or its node stopped, and was sent again.",
+        basic_text="This task was interrupted when Rastai or the computer running it stopped, so Rastai started it again.",
         fix_text="",
         fix_command_id="",
         docs_anchor="rrs-j3004",
@@ -2357,7 +2375,7 @@ CATALOG: tuple[CatalogEntry, ...] = (
         title="Job ran inside the node and stopped with it",
         message="Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
         basic_text="This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.",
-        fix_text="If Rastai didn't send it again on its own, start it again: it continues from what was saved.",
+        fix_text="Rastai sends a stopped download again up to 3 times on its own. If it stopped after that, start it again: it continues from what was saved.",
         fix_command_id="",
         docs_anchor="rrs-j3007",
         retired=False,
@@ -2591,6 +2609,39 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Download the model again.",
         fix_command_id="",
         docs_anchor="rrs-m2007",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M2008,
+        severity="error",
+        title="A tensor is in two weight files and no index says which to use",
+        message="Tensor {tensor_name} is in both {file_name} and {other_file_name}, and no weight index says which to use.",
+        basic_text="This model's weight files hold the same piece twice, so Rastai can't tell which one belongs to the model.",
+        fix_text="Use a version of the model with one set of weight files, or with a weight index.",
+        fix_command_id="",
+        docs_anchor="rrs-m2008",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M2009,
+        severity="error",
+        title="The weights' headers are over the read limit",
+        message="The safetensors headers of {model_name} total {header_bytes} bytes, over the limit of {limit_bytes} bytes.",
+        basic_text="This model describes its weights in more detail than Rastai will read.",
+        fix_text="Use a version of the model with fewer or smaller weight files.",
+        fix_command_id="",
+        docs_anchor="rrs-m2009",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_M2010,
+        severity="warning",
+        title="A download hashed differently from the hash recorded for its commit; the recorded hash is kept",
+        message="The download of {model_ref} hashed to {found_hash}, but {model_hash} is recorded for that commit; the recorded hash is kept.",
+        basic_text="This model's files on disk no longer match what Rastai recorded when it first downloaded them.",
+        fix_text="Delete the model from the Hugging Face cache and download it again.",
+        fix_command_id="",
+        docs_anchor="rrs-m2010",
         retired=False,
     ),
     CatalogEntry(
@@ -2990,6 +3041,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         retired=False,
     ),
     CatalogEntry(
+        code=RRS_N2010,
+        severity="warning",
+        title="Node didn't answer; the result leaves that part out",
+        message="Node {node_id} didn't answer {request} ({reason}), so the result leaves that part out.",
+        basic_text="Rastai couldn't reach that computer, so part of this answer is missing.",
+        fix_text="Check that the node is running, then ask again.",
+        fix_command_id="",
+        docs_anchor="rrs-n2010",
+        retired=False,
+    ),
+    CatalogEntry(
         code=RRS_N3001,
         severity="error",
         title="Transfer path outside the allowed folders",
@@ -3152,6 +3214,28 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Try again later. If it keeps happening, check that no proxy or sign-in page between you and huggingface.co rewrites the request.",
         fix_command_id="",
         docs_anchor="rrs-n3015",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_N3016,
+        severity="error",
+        title="The Hub listed a different commit than planned",
+        message="The Hugging Face Hub listed {repository} at commit {found}, not the planned commit {commit}; nothing was downloaded.",
+        basic_text="Hugging Face sent a different version of this model than the one Rastai planned, so Rastai stopped before downloading anything.",
+        fix_text="Start the download again: Rastai plans it again from the version Hugging Face has now.",
+        fix_command_id="",
+        docs_anchor="rrs-n3016",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_N3017,
+        severity="error",
+        title="The Hub's answer names a file Rastai refuses",
+        message="The Hugging Face Hub's answer for {repository} names {name}, which Rastai refuses: {reason}.",
+        basic_text="This model's listing on Hugging Face names a file in a way Rastai won't accept, so nothing was downloaded.",
+        fix_text="Tell the model's publisher, or download only the files you need from it.",
+        fix_command_id="",
+        docs_anchor="rrs-n3017",
         retired=False,
     ),
     CatalogEntry(

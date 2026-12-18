@@ -63,7 +63,7 @@ class ModelSummary:
     size_bytes: int
     # The license the model names, if any.
     license: str | None = None
-    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).
     model_hash: str | None = None
     # True when the index says the repository is gated.
     gated: bool | None = None

@@ -59,7 +59,7 @@
           "type": "string"
         },
         "license_url": {
-          "description": "The page with the license's text, or the model's page for a gated repository; empty when there is none.",
+          "description": "The page with the license's text (a relative license_link resolved on huggingface.co at the plan's commit), or the model's page for a gated repository; empty when there is none. Any https host is kept, so clients open it only after asking (ui/open-link).",
           "type": "string"
         },
         "model_ref": {
@@ -115,6 +115,10 @@
       "additionalProperties": false,
       "description": "Download a model into the Hugging Face cache.",
       "properties": {
+        "commit": {
+          "description": "The commit the daemon's plan resolved the revision to, set only in a download job's spec; a model.download caller leaves it out.",
+          "type": "string"
+        },
         "files": {
           "description": "Chosen files, such as SAE layers; left out for the whole repository.",
           "items": {

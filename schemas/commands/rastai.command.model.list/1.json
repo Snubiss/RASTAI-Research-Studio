@@ -13,7 +13,7 @@
           "type": "string"
         },
         "model_hash": {
-          "description": "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
+          "description": "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).",
           "type": "string"
         },
         "model_ref": {

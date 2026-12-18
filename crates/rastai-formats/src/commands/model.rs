@@ -118,6 +118,10 @@ pub struct ModelDownloadArgs {
     /// Fetch only the safetensors headers, which is enough for `model.inspect`.
     #[serde(default)]
     pub headers_only: bool,
+    /// The commit the daemon's plan resolved `revision` to (contracts 4.4): the job lists and fetches exactly it and
+    /// writes `refs/<revision>` to it. Set only in a download job's spec; a `model.download` caller leaves it out.
+    #[serde(default)]
+    pub commit: String,
 }
 
 pub fn describe_model_list_args() -> TypeDescription {
@@ -169,7 +173,7 @@ pub fn describe_model_summary() -> TypeDescription {
             "model_hash",
             FieldKind::String,
             OPTIONAL,
-            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
+            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).",
         ),
         field(
             "gated",
@@ -228,7 +232,7 @@ pub fn describe_model_inspect_result() -> TypeDescription {
             "model_hash",
             FieldKind::String,
             OPTIONAL,
-            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
+            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one, so the snapshot is not verified (it may be partial).",
         ),
         field(
             "replay_twin",
@@ -264,13 +268,13 @@ pub fn describe_gpu_fit() -> TypeDescription {
             "vram_bytes_needed",
             FieldKind::Integer,
             REQUIRED,
-            "The VRAM the weights need on that GPU: their bytes plus 15 percent.",
+            "An estimate of the VRAM the weights need on that GPU: their bytes plus INSPECTABLE_OVERHEAD_PERCENT (15); the KV cache is not included.",
         ),
         field(
             "fits",
             FieldKind::Boolean,
             REQUIRED,
-            "True when that GPU has that much VRAM free now.",
+            "True when that GPU has that much VRAM free now; an estimate, so a load can still need more.",
         ),
     ];
     command_type(GPU_FIT_TYPE, INSPECT_COMMAND_ID, "One GPU's fit for a model.", fields)
@@ -301,6 +305,12 @@ pub fn describe_model_download_args() -> TypeDescription {
             FieldKind::Boolean,
             OPTIONAL,
             "Fetch only the safetensors headers; left out for the whole files.",
+        ),
+        field(
+            "commit",
+            FieldKind::String,
+            OPTIONAL,
+            "The commit the daemon's plan resolved the revision to, set only in a download job's spec; a model.download caller leaves it out.",
         ),
     ];
     command_type(

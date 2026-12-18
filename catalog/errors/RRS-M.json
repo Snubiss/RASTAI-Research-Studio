@@ -210,6 +210,36 @@
     "retired": false
   },
   {
+    "code": "RRS-M2008",
+    "severity": "error",
+    "title": "A tensor is in two weight files and no index says which to use",
+    "message": "Tensor {tensor_name} is in both {file_name} and {other_file_name}, and no weight index says which to use.",
+    "basic_text": "This model's weight files hold the same piece twice, so Rastai can't tell which one belongs to the model.",
+    "fix_text": "Use a version of the model with one set of weight files, or with a weight index.",
+    "docs_anchor": "rrs-m2008",
+    "retired": false
+  },
+  {
+    "code": "RRS-M2009",
+    "severity": "error",
+    "title": "The weights' headers are over the read limit",
+    "message": "The safetensors headers of {model_name} total {header_bytes} bytes, over the limit of {limit_bytes} bytes.",
+    "basic_text": "This model describes its weights in more detail than Rastai will read.",
+    "fix_text": "Use a version of the model with fewer or smaller weight files.",
+    "docs_anchor": "rrs-m2009",
+    "retired": false
+  },
+  {
+    "code": "RRS-M2010",
+    "severity": "warning",
+    "title": "A download hashed differently from the hash recorded for its commit; the recorded hash is kept",
+    "message": "The download of {model_ref} hashed to {found_hash}, but {model_hash} is recorded for that commit; the recorded hash is kept.",
+    "basic_text": "This model's files on disk no longer match what Rastai recorded when it first downloaded them.",
+    "fix_text": "Delete the model from the Hugging Face cache and download it again.",
+    "docs_anchor": "rrs-m2010",
+    "retired": false
+  },
+  {
     "code": "RRS-M3001",
     "severity": "error",
     "title": "Non-finite logits in the smoke forward",

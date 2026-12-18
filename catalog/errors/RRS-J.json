@@ -143,9 +143,9 @@
   {
     "code": "RRS-J3004",
     "severity": "info",
-    "title": "Job lost with the daemon; resubmitted",
-    "message": "Job {job_id} was lost with the daemon and resubmitted.",
-    "basic_text": "This task was interrupted when Rastai stopped, so it started again.",
+    "title": "Job lost with the daemon or its node; resubmitted",
+    "message": "Job {job_id} was lost when the daemon or its node stopped, and was sent again.",
+    "basic_text": "This task was interrupted when Rastai or the computer running it stopped, so Rastai started it again.",
     "fix_text": "",
     "docs_anchor": "rrs-j3004",
     "retired": false
@@ -176,7 +176,7 @@
     "title": "Job ran inside the node and stopped with it",
     "message": "Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
     "basic_text": "This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.",
-    "fix_text": "If Rastai didn't send it again on its own, start it again: it continues from what was saved.",
+    "fix_text": "Rastai sends a stopped download again up to 3 times on its own. If it stopped after that, start it again: it continues from what was saved.",
     "docs_anchor": "rrs-j3007",
     "retired": false
   }
