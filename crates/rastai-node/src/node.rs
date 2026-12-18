@@ -74,6 +74,9 @@ pub struct NodeState {
     pub job_options: JobOptions,
     /// One lock per environment folder, so two EnsureEnvironment calls never sync into one folder (environments.rs).
     pub environment_locks: EnvironmentLocks,
+    /// One writer of `hardware_profile.json` at a time (jobs/self_test.rs), so `hardware` itself is never held across
+    /// the file's write and fsyncs.
+    pub profile_file_lock: Mutex<()>,
 }
 
 /// Starts the node and serves NodeService on node.sock until the server stops.
@@ -134,6 +137,7 @@ pub(crate) fn build_node_state(
         heartbeat_now: Notify::new(),
         job_options: options.jobs,
         environment_locks: EnvironmentLocks::default(),
+        profile_file_lock: Mutex::new(()),
     }
 }
 
