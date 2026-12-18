@@ -46,6 +46,8 @@ LOADING_PROBLEM_KEYS = ("missing_keys", "unexpected_keys", "mismatched_keys", "e
 META_DEVICE = "meta"
 # The file a model folder's configuration is in; save_pretrained writes it under this name.
 CONFIG_FILE_NAME = "config.json"
+# The key reference_rope_frequencies gives a model whose layers all share one RoPE (Llama).
+ALL_LAYER_TYPES = "all_layers"
 
 transformers.utils.logging.disable_progress_bar()
 
@@ -131,6 +133,22 @@ def save_reference_model(model, folder: Path) -> Path:
     layout and its weights as safetensors (safe_serialization, never pickle). Returns `folder`."""
     model.save_pretrained(folder, safe_serialization=True)
     return folder
+
+
+def reference_rope_frequencies(model_folder: Path) -> dict[str, tuple[torch.Tensor, float]]:
+    """The inverse RoPE frequencies and the attention scaling transformers computes for the folder's config.json, by
+    layer type, or under ALL_LAYER_TYPES for a model whose layers share one RoPE: its causal LM's rotary embedding,
+    built on the CPU from the config alone (random weights, never loaded). Raises what transformers raises for a
+    config it can't build."""
+    model = AutoModelForCausalLM.from_config(load_reference_config(model_folder))
+    rotary = model.model.rotary_emb
+    if hasattr(rotary, "inv_freq"):
+        return {ALL_LAYER_TYPES: (rotary.inv_freq.clone(), rotary.attention_scaling)}
+    frequencies = {}
+    for layer_type in rotary.layer_types:
+        inverse = getattr(rotary, f"{layer_type}_inv_freq").clone()
+        frequencies[layer_type] = (inverse, getattr(rotary, f"{layer_type}_attention_scaling"))
+    return frequencies
 
 
 @torch.inference_mode()

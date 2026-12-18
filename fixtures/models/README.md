@@ -31,3 +31,12 @@ The file is written once from those sizes and then checked against the real modu
 ## `rope_parameters/config.json` (#343)
 
 Beside each HF family's tiny config (`gemma3/`, `llama/llama2/`, `llama/llama3_2/`), `rope_parameters/config.json` is the same config as transformers 5.17.0 (the version `python/envs/cpu/uv.lock` pins) writes it with `save_pretrained`, formatted by prettier: the newer `rope_parameters` layout and `dtype`, without `rope_theta`, `rope_scaling`, `rope_local_base_freq` or `torch_dtype`. The family unit tests read it to check that both layouts build the same spec; `tests/parity/test_rope_parameters_parity.py` checks that it is exactly what the pinned transformers writes, so a version that writes something else fails there. It has no `expected_counts.json`: it builds its folder's spec.
+
+To write one again (after a deliberate transformers upgrade, with the parity test's failure as the reason), from `tests/parity/` with the cpu environment's Python, then format it:
+
+```
+../../.dev/envs/cpu/bin/python -c "from pathlib import Path; from hf_reference import save_reference_config; save_reference_config(Path('../../fixtures/models/gemma3'), Path('../../fixtures/models/gemma3/rope_parameters'))"
+pnpm exec prettier --write ../../fixtures/models/gemma3/rope_parameters/config.json
+```
+
+(and the same for `llama/llama2` and `llama/llama3_2`).

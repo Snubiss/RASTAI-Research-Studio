@@ -36,40 +36,40 @@ from rastai_models.families.family import (
     FINAL_NORM_NODE,
     LINEAR_ROPE_KIND,
     MODEL_TYPE_KEY,
+    PARTIAL_ROTARY_FACTOR_KEY,
     RESIDUAL_BRANCH_INPUT,
     ROPE_PARAMETERS_KEY,
     ROPE_SCALING_KEY,
     ROPE_THETA_KEY,
     UNNAMED_MODEL,
     Family,
+    ResolvedRope,
     check_decoder_weight_sizes,
-    check_same_rope,
-    check_same_rope_base,
+    check_full_rotation,
+    check_rope_object,
+    check_written_rope_values,
     checked_head_dim,
     config_unreadable,
     decoder_graph,
+    default_resolved_rope,
     edge,
+    fill_rope_value,
     hf_parameter_name,
     kind_name,
+    merge_rope_object,
     model_spec_document,
-    named_fields,
     node,
     read_integer,
     read_layer_count,
     read_optional_bool,
-    read_optional_object,
     read_optional_positive_number,
-    read_optional_rope_base,
     read_positive_number,
-    read_present,
-    read_rope_base,
-    read_rope_parameters_entry,
-    read_rope_type,
+    read_resolved_rope,
     read_spec_dtype,
     read_string,
-    rope_settings,
-    shown_value,
+    start_resolved_rope,
     validated_spec,
+    written_rope_values,
 )
 from rastai_models.observation import ATTENTION_NODE_NAME, ATTENTION_OUT_NAME, FEEDFORWARD_OUT_NAME, RESIDUAL_OUT_NAME
 
@@ -87,6 +87,9 @@ SLIDING_ROPE_BASE_KEY = "rope_local_base_freq"
 FULL_ROPE_KINDS = (DEFAULT_ROPE_KIND, LINEAR_ROPE_KIND)
 SLIDING_ROPE_KINDS = (DEFAULT_ROPE_KIND,)
 ROPE_SCALING_KINDS = (LINEAR_ROPE_KIND,)
+# How a message names the unscaled object transformers starts each layer type from when the config has no
+# rope_parameters.
+DEFAULT_ROPE_FIELD = "Gemma3TextConfig's default RoPE"
 # The query and key norms of the attention op have no epsilon attribute, so they use the rms_norm default, Gemma 3's
 # 1e-6 (contracts 5.3). A config with another epsilon would normalize them differently from its other norms.
 SUPPORTED_NORM_EPSILON = 1e-6
@@ -284,40 +287,44 @@ class Gemma3Rope:
 
 
 def read_gemma3_rope(config: dict, model_name: str) -> Gemma3Rope:
-    """Each layer type's RoPE: from transformers 5's rope_parameters when the config has it, else from the older
-    rope_theta, rope_local_base_freq and rope_scaling (read_older_rope)."""
-    if config.get(ROPE_PARAMETERS_KEY) is None:
-        return read_older_rope(config, model_name)
-    return read_layered_rope(config, model_name)
+    """Each layer type's RopeSettings: every RoPE object the config writes checked on its own (check_rope_object), the
+    two objects transformers 5.17.0 runs resolved from them (resolve_gemma3_rope) and read strictly, and every RoPE
+    value written where the resolution overrides it compared with the value it uses (RRS-M1004). A partial rotary
+    factor other than one is refused wherever it is written: transformers copies the top-level one into both objects,
+    and its linear full layers rotate only part of each head by it."""
+    check_full_rotation(config.get(PARTIAL_ROTARY_FACTOR_KEY), PARTIAL_ROTARY_FACTOR_KEY, FAMILY_NAME, model_name)
+    rope_parameters = config.get(ROPE_PARAMETERS_KEY)
+    rope_scaling = config.get(ROPE_SCALING_KEY)
+    entries = read_rope_parameters_entries(rope_parameters, model_name)
+    if rope_scaling is not None:
+        check_rope_object(rope_scaling, ROPE_SCALING_KEY, ROPE_SCALING_KINDS, FAMILY_NAME, model_name)
+    full, sliding = resolve_gemma3_rope(config, entries, rope_scaling)
+    full_written = written_rope_values(entries.get(FULL_ATTENTION), entry_where(FULL_ATTENTION))
+    full_written += written_rope_values(rope_scaling, ROPE_SCALING_KEY)
+    full_written.append((ROPE_THETA_KEY, ROPE_THETA_KEY, config.get(ROPE_THETA_KEY)))
+    sliding_written = written_rope_values(entries.get(SLIDING_ATTENTION), entry_where(SLIDING_ATTENTION))
+    sliding_written.append((SLIDING_ROPE_BASE_KEY, ROPE_THETA_KEY, config.get(SLIDING_ROPE_BASE_KEY)))
+    check_written_rope_values(full, full_written)
+    check_written_rope_values(sliding, sliding_written)
+    full_base, sliding_base = ROPE_THETA_KEY, SLIDING_ROPE_BASE_KEY
+    if rope_parameters is not None:
+        full_base = f"{entry_where(FULL_ATTENTION)}.{ROPE_THETA_KEY}"
+        sliding_base = f"{entry_where(SLIDING_ATTENTION)}.{ROPE_THETA_KEY}"
+    return Gemma3Rope(
+        full=read_resolved_rope(full, FULL_ROPE_KINDS, full_base, FAMILY_NAME, model_name),
+        sliding=read_resolved_rope(sliding, SLIDING_ROPE_KINDS, sliding_base, FAMILY_NAME, model_name),
+    )
 
 
-def read_older_rope(config: dict, model_name: str) -> Gemma3Rope:
-    """Full layers rotate with rope_theta and rope_scaling's linear factor, sliding ones with rope_local_base_freq;
-    both bases are required."""
-    full = read_full_rope_scaling(config, read_rope_base(config, ROPE_THETA_KEY), model_name)
-    sliding = {"base": read_rope_base(config, SLIDING_ROPE_BASE_KEY)}
-    return Gemma3Rope(full=full, sliding=sliding)
-
-
-def read_full_rope_scaling(config: dict, base: float, model_name: str) -> dict:
-    """The full layers' RopeSettings in the older layout: `base`, and rope_scaling's linear factor when it has one.
-    Only linear scaling is Gemma 3's."""
-    rope_scaling = read_optional_object(config, ROPE_SCALING_KEY)
-    if rope_scaling is None:
-        return {"base": base}
-    rope_type = read_rope_type(rope_scaling)
-    if rope_type not in ROPE_SCALING_KINDS:
-        raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
-    return rope_settings(base, rope_type, rope_scaling, ROPE_SCALING_KEY)
-
-
-def read_layered_rope(config: dict, model_name: str) -> Gemma3Rope:
-    """rope_parameters as transformers 5 writes it for Gemma 3: one RoPE object per layer type, under
-    `full_attention` and `sliding_attention`, both required. An entry under another name is RRS-M1005 (a layer type
-    this family doesn't build, or a single object for every layer, which isn't Gemma 3's). Each entry is read
-    strictly (read_rope_parameters_entry); its base falls back on the older field of its layer type, as in
-    transformers, and an older field the config also gives must agree with it (RRS-M1004)."""
-    rope_parameters = read_optional_object(config, ROPE_PARAMETERS_KEY)
+def read_rope_parameters_entries(rope_parameters: object, model_name: str) -> dict:
+    """rope_parameters as transformers 5 writes it for Gemma 3, each entry checked (check_rope_object), or {} when the
+    config has none. Both `full_attention` and `sliding_attention` are required (RRS-M1004; transformers would fill a
+    missing one with a default the config never wrote), and an entry under another name is RRS-M1005 (a layer type
+    this family doesn't build, or a single object for every layer, which isn't Gemma 3's)."""
+    if rope_parameters is None:
+        return {}
+    if not isinstance(rope_parameters, dict):
+        raise config_unreadable(f"{ROPE_PARAMETERS_KEY} is {kind_name(rope_parameters)}, not an object")
     for key in sorted(rope_parameters):
         if key not in (FULL_ATTENTION, SLIDING_ATTENTION):
             feature = (
@@ -325,31 +332,38 @@ def read_layered_rope(config: dict, model_name: str) -> Gemma3Rope:
                 f"{SLIDING_ATTENTION}"
             )
             raise unsupported(feature, model_name)
-    older_full_base = read_optional_rope_base(config, ROPE_THETA_KEY)
-    older_sliding_base = read_optional_rope_base(config, SLIDING_ROPE_BASE_KEY)
-    full = read_layer_type_rope(rope_parameters, FULL_ATTENTION, FULL_ROPE_KINDS, older_full_base, model_name)
-    sliding = read_layer_type_rope(
-        rope_parameters, SLIDING_ATTENTION, SLIDING_ROPE_KINDS, older_sliding_base, model_name
-    )
-    full_where = f"{ROPE_PARAMETERS_KEY}.{FULL_ATTENTION}"
-    sliding_where = f"{ROPE_PARAMETERS_KEY}.{SLIDING_ATTENTION}"
-    check_same_rope_base(ROPE_THETA_KEY, older_full_base, f"{full_where}.{ROPE_THETA_KEY}", full["base"])
-    check_same_rope_base(
-        SLIDING_ROPE_BASE_KEY, older_sliding_base, f"{sliding_where}.{ROPE_THETA_KEY}", sliding["base"]
-    )
-    if config.get(ROPE_SCALING_KEY) is not None:
-        older_full = read_full_rope_scaling(config, full["base"], model_name)
-        check_same_rope(older_full, ROPE_SCALING_KEY, full, full_where)
-    return Gemma3Rope(full=full, sliding=sliding)
+    entries = {}
+    for layer_type, kinds in ((FULL_ATTENTION, FULL_ROPE_KINDS), (SLIDING_ATTENTION, SLIDING_ROPE_KINDS)):
+        if rope_parameters.get(layer_type) is None:
+            raise config_unreadable(f"it has no {entry_where(layer_type)}")
+        check_rope_object(rope_parameters[layer_type], entry_where(layer_type), kinds, FAMILY_NAME, model_name)
+        entries[layer_type] = rope_parameters[layer_type]
+    return entries
 
 
-def read_layer_type_rope(
-    rope_parameters: dict, layer_type: str, kinds: tuple[str, ...], fallback_base: float | None, model_name: str
-) -> dict:
-    """One layer type's entry of rope_parameters, required (RRS-M1004 when missing or null)."""
-    where = f"{ROPE_PARAMETERS_KEY}.{layer_type}"
-    rope_object = read_present(named_fields(rope_parameters, ROPE_PARAMETERS_KEY), where)
-    return read_rope_parameters_entry(rope_object, where, kinds, fallback_base, FAMILY_NAME, model_name)
+def resolve_gemma3_rope(config: dict, entries: dict, rope_scaling: dict | None) -> tuple[ResolvedRope, ResolvedRope]:
+    """The full and sliding RoPE objects transformers 5.17.0 runs (Gemma3TextConfig.convert_rope_params_to_dict):
+    the rope_parameters entries, else an unscaled default each; rope_scaling merged into the full one key by key (its
+    keys win, and a `type` it names doesn't replace the `rope_type` already there); then the top-level rope_theta
+    fills the full one's missing base and rope_local_base_freq the sliding one's. transformers' own defaults for a
+    base the config never gives (1e6 and 1e4) are not taken: read_resolved_rope refuses a missing base."""
+    if entries:
+        full = start_resolved_rope(entries[FULL_ATTENTION], entry_where(FULL_ATTENTION))
+        sliding = start_resolved_rope(entries[SLIDING_ATTENTION], entry_where(SLIDING_ATTENTION))
+    else:
+        full = default_resolved_rope(DEFAULT_ROPE_FIELD)
+        sliding = default_resolved_rope(DEFAULT_ROPE_FIELD)
+    if rope_scaling is not None:
+        merge_rope_object(full, rope_scaling, ROPE_SCALING_KEY)
+    if config.get(ROPE_THETA_KEY) is not None:
+        fill_rope_value(full, ROPE_THETA_KEY, config[ROPE_THETA_KEY], ROPE_THETA_KEY)
+    if config.get(SLIDING_ROPE_BASE_KEY) is not None:
+        fill_rope_value(sliding, ROPE_THETA_KEY, config[SLIDING_ROPE_BASE_KEY], SLIDING_ROPE_BASE_KEY)
+    return full, sliding
+
+
+def entry_where(layer_type: str) -> str:
+    return f"{ROPE_PARAMETERS_KEY}.{layer_type}"
 
 
 # ---- the ModelSpec ----

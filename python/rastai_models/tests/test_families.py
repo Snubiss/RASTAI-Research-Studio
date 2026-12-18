@@ -31,6 +31,7 @@ from rastai_models.families.family import (
     MAX_WEIGHT_ELEMENTS,
     ROPE_PARAMETERS_KEY,
     ROPE_THETA_KEY,
+    UNNAMED_MODEL,
     Family,
 )
 from rastai_models.families.gemma3 import FULL_ATTENTION, SLIDING_ATTENTION, Gemma3Family, gemma3_parameter_name
@@ -151,7 +152,13 @@ LLAMA_INTERESTING_VALUES = INTERESTING_VALUES + (
 # RoPE fields, so the mutations reach the entry reader, its key check and the check that two layouts agree.
 ROPE_PARAMETERS_SEED_PREFIX = "rastai_models.gemma3_rope_parameters_mutations"
 LLAMA_ROPE_PARAMETERS_SEED_PREFIX = "rastai_models.llama_rope_parameters_mutations"
-OLDER_ROPE_KEYS = ("rope_theta", "rope_local_base_freq", "rope_scaling")
+OLDER_ROPE_KEYS = (
+    "rope_theta",
+    "rope_local_base_freq",
+    "rope_scaling",
+    "partial_rotary_factor",
+    "original_max_position_embeddings",
+)
 ROPE_ENTRY_VALUES = (
     {"rope_type": "default", "rope_theta": 1e4},
     {"rope_type": "linear", "rope_theta": 1e6, "factor": 8.0},
@@ -161,6 +168,12 @@ ROPE_ENTRY_VALUES = (
     {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
     {"rope_type": "default", "rope_theta": 1e-12},
     {"type": "default"},
+    # A rope_theta or partial_rotary_factor inside an object, and a kind by `type` alone (review round 1 of #362).
+    {"rope_type": "linear", "factor": 8.0, "rope_theta": 5.0},
+    {"rope_type": "linear", "factor": 8.0, "partial_rotary_factor": 1.0},
+    {"type": "linear", "factor": 8.0},
+    {"rope_type": "default", "rope_theta": None},
+    8192,
 )
 GEMMA3_ROPE_PARAMETERS_VALUES = (
     INTERESTING_VALUES
@@ -949,28 +962,51 @@ def test_both_layouts_that_agree_build_the_same_spec(fixtures_folder) -> None:
     assert model_spec_to_json(Gemma3Family().build_spec(both)) == model_spec_to_json(Gemma3Family().build_spec(older))
 
 
+def disagreement(written: str, used: str) -> str:
+    """The RRS-M1004 message for a RoPE value written where transformers uses another (#343, review round 1)."""
+    return (
+        f"The model configuration config.json can't be read: {written} but transformers uses {used}: the RoPE fields "
+        "disagree, so keep only one of them."
+    )
+
+
+def gemma3_refusal(config: dict, model_name: str = UNNAMED_MODEL) -> ModelError:
+    with pytest.raises(ModelError) as raised:
+        Gemma3Family().build_spec(config, model_name)
+    return raised.value
+
+
 @pytest.mark.parametrize(
-    ("older_fields", "message"),
+    ("older_fields", "written", "used"),
     [
-        ({"rope_theta": 5e5}, "rope_theta is 500000.0 but rope_parameters.full_attention.rope_theta is 1000000.0"),
         (
-            {"rope_local_base_freq": 5e3},
-            "rope_local_base_freq is 5000.0 but rope_parameters.sliding_attention.rope_theta is 10000.0",
+            {"rope_theta": 5e5},
+            "rope_theta is 500000.0",
+            "rope_parameters.full_attention.rope_theta, which is 1000000.0",
         ),
         (
+            {"rope_local_base_freq": 5e3},
+            "rope_local_base_freq is 5000.0",
+            "rope_parameters.sliding_attention.rope_theta, which is 10000.0",
+        ),
+        # rope_scaling is merged into full_attention, its keys winning (Gemma3TextConfig.convert_rope_params_to_dict).
+        (
             {"rope_scaling": {"rope_type": "linear", "factor": 4.0}},
-            "rope_scaling.factor is 4.0 but rope_parameters.full_attention.factor is 8.0",
+            "rope_parameters.full_attention.factor is 8.0",
+            "rope_scaling.factor, which is 4.0",
+        ),
+        # Review B2: a rope_theta inside rope_scaling is the full layers' base in transformers.
+        (
+            {"rope_scaling": {"rope_type": "linear", "factor": 8.0, "rope_theta": 5.0}},
+            "rope_parameters.full_attention.rope_theta is 1000000.0",
+            "rope_scaling.rope_theta, which is 5.0",
         ),
     ],
 )
-def test_both_layouts_that_disagree_are_refused_naming_both_fields(fixtures_folder, older_fields, message) -> None:
-    with pytest.raises(ModelError) as raised:
-        Gemma3Family().build_spec(saved_config(fixtures_folder, **older_fields))
-    assert raised.value.code == CONFIG_UNREADABLE_CODE
-    assert raised.value.message == (
-        f"The model configuration config.json can't be read: {message}: the older and the newer RoPE layout "
-        "disagree, so keep only one of them."
-    )
+def test_a_rope_value_transformers_overrides_with_another_is_refused(fixtures_folder, older_fields, written, used):
+    refusal = gemma3_refusal(saved_config(fixtures_folder, **older_fields))
+    assert refusal.code == CONFIG_UNREADABLE_CODE
+    assert refusal.message == disagreement(written, used)
 
 
 def test_a_scaled_older_layout_beside_an_unscaled_rope_parameters_disagrees(fixtures_folder) -> None:
@@ -978,12 +1014,75 @@ def test_a_scaled_older_layout_beside_an_unscaled_rope_parameters_disagrees(fixt
     config = saved_config(
         fixtures_folder, rope_parameters=rope_parameters, rope_scaling={"rope_type": "linear", "factor": 8.0}
     )
-    with pytest.raises(ModelError) as raised:
-        Gemma3Family().build_spec(config)
-    assert raised.value.code == CONFIG_UNREADABLE_CODE
-    assert "rope_scaling.rope_type is 'linear' but rope_parameters.full_attention.rope_type is 'default'" in (
-        raised.value.message
+    refusal = gemma3_refusal(config)
+    assert refusal.message == disagreement(
+        "rope_parameters.full_attention.rope_type is 'default'", "rope_scaling.rope_type, which is 'linear'"
     )
+
+
+def test_a_missing_entry_is_refused_even_when_the_older_field_could_fill_it(fixtures_folder) -> None:
+    """Review B3: transformers would build the missing sliding entry from rope_local_base_freq; the family requires
+    both entries of a rope_parameters it reads."""
+    rope_parameters = {"full_attention": saved_config(fixtures_folder)["rope_parameters"]["full_attention"]}
+    refusal = gemma3_refusal(saved_config(fixtures_folder, rope_parameters=rope_parameters, rope_local_base_freq=1e4))
+    assert refusal.code == CONFIG_UNREADABLE_CODE
+    assert refusal.message == (
+        "The model configuration config.json can't be read: it has no rope_parameters.sliding_attention."
+    )
+
+
+def test_a_rope_theta_inside_the_older_rope_scaling_is_the_full_layers_base(fixtures_folder) -> None:
+    """Review P1: transformers merges rope_scaling into the full layers' object before rope_theta fills a missing
+    base, so a rope_theta inside rope_scaling is the one it uses; alone it builds, and beside another rope_theta it is
+    refused."""
+    rope_scaling = {"rope_type": "linear", "factor": 8.0, "rope_theta": 5.0}
+    config = changed_config(fixtures_folder, rope_scaling=rope_scaling)
+    del config["rope_theta"]
+    spec = Gemma3Family().build_spec(config)
+    assert node_attributes(spec, "full_layer", "attention")["rope"] == {"base": 5.0, "scaling": "linear", "factor": 8.0}
+    refusal = gemma3_refusal(changed_config(fixtures_folder, rope_scaling=rope_scaling))
+    assert refusal.message == disagreement("rope_theta is 1000000.0", "rope_scaling.rope_theta, which is 5.0")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"partial_rotary_factor": 0.5},
+        {"rope_scaling": {"rope_type": "linear", "factor": 8.0, "partial_rotary_factor": 0.5}},
+    ],
+)
+@pytest.mark.parametrize("layout", ["older", "saved"])
+def test_a_partial_rotary_factor_anywhere_is_a_variant(fixtures_folder, changes, layout) -> None:
+    """Review P1 and P3: transformers rotates only part of each head of the linear full layers by a top-level
+    partial_rotary_factor or one inside rope_scaling."""
+    if layout == "older":
+        config = changed_config(fixtures_folder, **changes)
+    else:
+        config = saved_config(fixtures_folder, **changes)
+    assert gemma3_refusal(config).code == UNSUPPORTED_CODE
+
+
+def test_a_top_level_partial_rotary_factor_of_one_builds(fixtures_folder) -> None:
+    older = tiny_config(fixtures_folder)
+    config = changed_config(fixtures_folder, partial_rotary_factor=1.0)
+    assert model_spec_to_json(Gemma3Family().build_spec(config)) == model_spec_to_json(Gemma3Family().build_spec(older))
+
+
+def test_an_older_rope_scaling_that_names_its_kind_by_type_alone_is_refused(fixtures_folder) -> None:
+    """transformers merges it into an object whose rope_type is already default, so it runs no scaling at all; the
+    family used to build it linear. It is refused: the written kind isn't the one transformers runs."""
+    refusal = gemma3_refusal(changed_config(fixtures_folder, rope_scaling={"type": "linear", "factor": 8.0}))
+    assert refusal.message == disagreement(
+        "rope_scaling.type is 'linear'", "Gemma3TextConfig's default RoPE, which is 'default'"
+    )
+
+
+def test_dtype_wins_over_torch_dtype_as_in_transformers(fixtures_folder) -> None:
+    """Review N4: PreTrainedConfig keeps dtype when both are given."""
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, torch_dtype="float32", dtype="float16"))
+    assert model_spec_to_json(spec)["defaults"]["dtype"] == "fp16"
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, torch_dtype="float32", dtype=None))
+    assert model_spec_to_json(spec)["defaults"]["dtype"] == "fp32"
 
 
 def test_an_older_rope_scaling_gemma3_doesnt_build_stays_a_variant_beside_rope_parameters(fixtures_folder) -> None:
