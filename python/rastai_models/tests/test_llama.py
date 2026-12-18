@@ -43,6 +43,15 @@ from rastai_models.families.family import (
 )
 from rastai_models.families.llama import LlamaFamily, llama_parameter_name
 from rastai_models.families.registry import find_family
+from rastai_models.observation import (
+    ATTENTION_NODE_NAME,
+    ATTENTION_OUT_NAME,
+    FEEDFORWARD_OUT_NAME,
+    HEAD_OUTPUTS_OUTPUT,
+    attention_sibling_point,
+    block_point,
+    decoder_standard_points,
+)
 
 import rastai_formats
 from rastai_formats import FormatsValidationError
@@ -535,19 +544,33 @@ class RecordingHook:
         return tensor
 
 
-def test_the_standard_points_a_llama_layer_has_fall_out(fixtures_folder) -> None:
-    """A Llama layer has no norm after its sub-layers, so its points are the attention and feed-forward nodes' own
-    outputs; `attention_out` and `feedforward_out` (contracts 5.3, "after its norm") have no node: see the report."""
-    config = tiny_config(fixtures_folder, LLAMA3_2)
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_every_decoder_standard_point_exists(fixtures_folder, config_name) -> None:
+    config = tiny_config(fixtures_folder, config_name)
     model = source_model(config)
     hook = RecordingHook()
     with torch.inference_mode():
         model(prompt_tokens(config), context=ForwardContext(hook=hook))
-    for point in ("embedding", "final_norm_out", "unembed"):
-        assert point in hook.points
-    for layer_index in range(4):
-        for name in ("attention", "attention.head_outputs", "feedforward", "residual_out"):
-            assert f"blocks.{layer_index}.{name}" in hook.points
+    for point in decoder_standard_points(config["num_hidden_layers"]):
+        assert point in hook.points, point
+    for layer_index in range(config["num_hidden_layers"]):
+        assert attention_sibling_point(layer_index, HEAD_OUTPUTS_OUTPUT) in hook.points
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_each_sub_layer_point_is_its_nodes_own_output_bit_for_bit(fixtures_folder, config_name) -> None:
+    """No norm follows a Llama sub-layer, so attention_out and feedforward_out are the attention and feed-forward
+    nodes' outputs, passed on unchanged by their identity nodes (contracts 5.3)."""
+    config = tiny_config(fixtures_folder, config_name)
+    model = source_model(config, torch.bfloat16)
+    hook = RecordingHook()
+    with torch.inference_mode():
+        model(prompt_tokens(config), context=ForwardContext(hook=hook))
+    for layer_index in range(config["num_hidden_layers"]):
+        attention = hook.points[block_point(layer_index, ATTENTION_NODE_NAME)]
+        feedforward = hook.points[block_point(layer_index, "feedforward")]
+        assert torch.equal(hook.points[block_point(layer_index, ATTENTION_OUT_NAME)], attention)
+        assert torch.equal(hook.points[block_point(layer_index, FEEDFORWARD_OUT_NAME)], feedforward)
 
 
 # ---- RoPE ----

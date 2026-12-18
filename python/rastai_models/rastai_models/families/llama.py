@@ -4,13 +4,12 @@
 decoder layer, so each is a block instance `blocks.<i>` of the one body `decoder_layer`:
     hidden = hidden + attention(input_norm(hidden))
     hidden = hidden + feedforward(feedforward_norm(hidden))
+with an `identity` node after each sub-layer, `attention_out` and `feedforward_out`, so the decoder standard points
+(contracts 5.3) exist: no norm follows a Llama sub-layer to carry them (issue #337). Each passes the same tensor on,
+so `blocks.<i>.attention` and `blocks.<i>.attention_out` report one value, as do `blocks.<i>.feedforward` and
+`blocks.<i>.feedforward_out`.
 Hugging Face's `LlamaDecoderLayer` calls the second norm `post_attention_layernorm`; it is the norm before the
 feed-forward, and is mapped to `feedforward_norm` here.
-
-No norm follows a Llama sub-layer, so the decoder standard points `blocks.<i>.attention_out` and
-`blocks.<i>.feedforward_out` (contracts 5.3, "the sub-layer after its norm") have no node in a Llama spec: a Llama
-model doesn't report them. Whether Llama gets them, and how, is the owner's decision in issue #337; the attention and
-feed-forward nodes' own outputs are points as `blocks.<i>.attention` and `blocks.<i>.feedforward`.
 
 Fields: `num_key_value_heads`, `head_dim`, `rope_theta` and `tie_word_embeddings` take LlamaConfig's defaults when
 left out, because published configs (Llama 2's) leave them out. Every other field the spec needs is required, even
@@ -73,7 +72,7 @@ from rastai_models.families.family import (
     shown_value,
     validated_spec,
 )
-from rastai_models.observation import ATTENTION_NODE_NAME, RESIDUAL_OUT_NAME
+from rastai_models.observation import ATTENTION_NODE_NAME, ATTENTION_OUT_NAME, FEEDFORWARD_OUT_NAME, RESIDUAL_OUT_NAME
 
 FAMILY_NAME = "llama"
 LLAMA_MODEL_TYPE = "llama"
@@ -94,14 +93,17 @@ SUPPORTED_PARTIAL_ROTARY_FACTOR = 1.0
 SUPPORTED_ATTENTION_DROPOUT = 0.0
 SPEC_ID = "family_llama"
 
-# The block body's node ids, chosen so the decoder standard points that a Llama layer has fall out (contracts 5.3);
-# the top-level ones are family.py's.
+# The block body's node ids, chosen so the decoder standard points fall out (contracts 5.3); the top-level ones are
+# family.py's. No norm follows a Llama sub-layer, so `identity` nodes name each sub-layer's own output as its
+# standard point (attention_out, feedforward_out), the sub-layer's contribution to the residual stream.
 LAYER_BLOCK = "decoder_layer"
 INPUT_NORM_NODE = "input_norm"
 ATTENTION_NODE = ATTENTION_NODE_NAME
 ATTENTION_RESIDUAL_NODE = "attention_residual"
 FEEDFORWARD_NORM_NODE = "feedforward_norm"
 FEEDFORWARD_NODE = "feedforward"
+ATTENTION_OUT_NODE = ATTENTION_OUT_NAME
+FEEDFORWARD_OUT_NODE = FEEDFORWARD_OUT_NAME
 RESIDUAL_NODE = RESIDUAL_OUT_NAME
 
 # HF tensor names (transformers' LlamaForCausalLM) → graph parameter paths. `lm_head.weight` fills the untied
@@ -301,23 +303,28 @@ def top_level_graph(config: LlamaConfig) -> dict:
 
 
 def layer_body(config: LlamaConfig) -> dict:
-    """One decoder layer (LlamaDecoderLayer): a norm before each sub-layer and none after.
-    The layer's input reaches input_norm and the first residual add's input 0 because no body edge feeds them."""
+    """One decoder layer (LlamaDecoderLayer): a norm before each sub-layer and none after, each sub-layer's output
+    named by an identity node. The layer's input reaches input_norm and the first residual add's input 0 because no
+    body edge feeds them."""
     nodes = [
         node(INPUT_NORM_NODE, "rms_norm", norm_attributes(config)),
         node(ATTENTION_NODE, "attention", attention_attributes(config)),
+        node(ATTENTION_OUT_NODE, "identity", {}),
         node(ATTENTION_RESIDUAL_NODE, "residual_add", {}),
         node(FEEDFORWARD_NORM_NODE, "rms_norm", norm_attributes(config)),
         node(FEEDFORWARD_NODE, "feed_forward", feed_forward_attributes(config)),
+        node(FEEDFORWARD_OUT_NODE, "identity", {}),
         node(RESIDUAL_NODE, "residual_add", {}),
     ]
     edges = [
         edge(INPUT_NORM_NODE, ATTENTION_NODE),
-        edge(ATTENTION_NODE, ATTENTION_RESIDUAL_NODE, RESIDUAL_BRANCH_INPUT),
+        edge(ATTENTION_NODE, ATTENTION_OUT_NODE),
+        edge(ATTENTION_OUT_NODE, ATTENTION_RESIDUAL_NODE, RESIDUAL_BRANCH_INPUT),
         edge(ATTENTION_RESIDUAL_NODE, FEEDFORWARD_NORM_NODE),
         edge(FEEDFORWARD_NORM_NODE, FEEDFORWARD_NODE),
+        edge(FEEDFORWARD_NODE, FEEDFORWARD_OUT_NODE),
         edge(ATTENTION_RESIDUAL_NODE, RESIDUAL_NODE),
-        edge(FEEDFORWARD_NODE, RESIDUAL_NODE, RESIDUAL_BRANCH_INPUT),
+        edge(FEEDFORWARD_OUT_NODE, RESIDUAL_NODE, RESIDUAL_BRANCH_INPUT),
     ]
     return {"nodes": nodes, "edges": edges}
 
