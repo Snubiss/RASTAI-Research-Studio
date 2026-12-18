@@ -109,7 +109,8 @@ pub fn apply_event_record(transaction: &SqliteTransaction<'_>, record: &EventRec
         | Payload::DownloadFinished(_)
         | Payload::EgressActive(_)
         | Payload::HardwareSelfTestStarted(_)
-        | Payload::HardwareGpuSelfTested(_) => Ok(()),
+        | Payload::HardwareGpuSelfTested(_)
+        | Payload::HardwareGpuSelfTestBegun(_) => Ok(()),
     }
 }
 
@@ -209,7 +210,8 @@ fn run_log_may_carry(payload: &Payload) -> bool {
         | Payload::DiagnosticReported(_)
         | Payload::PluginEvent(_)
         | Payload::HardwareSelfTestStarted(_)
-        | Payload::HardwareGpuSelfTested(_) => true,
+        | Payload::HardwareGpuSelfTested(_)
+        | Payload::HardwareGpuSelfTestBegun(_) => true,
         Payload::JobStateChanged(_)
         | Payload::JobProgress(_)
         | Payload::JobLogLine(_)
@@ -335,6 +337,7 @@ fn payload_event_type(payload: &Payload) -> &'static str {
         Payload::EgressActive(_) => "egress.active",
         Payload::HardwareSelfTestStarted(_) => "hardware.self_test_started",
         Payload::HardwareGpuSelfTested(_) => "hardware.gpu_self_tested",
+        Payload::HardwareGpuSelfTestBegun(_) => "hardware.gpu_self_test_begun",
     }
 }
 

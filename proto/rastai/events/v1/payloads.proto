@@ -42,6 +42,7 @@ message EventPayload {
     SelfTestStarted hardware_self_test_started = 20;
     // hardware.gpu_self_tested carries one GPU's verdict as it is; it needs no message of its own.
     rastai.common.v1.SelfTestVerdict hardware_gpu_self_tested = 21;
+    GpuSelfTestBegun hardware_gpu_self_test_begun = 22;
   }
 }
 
@@ -246,11 +247,18 @@ message EgressActive {
 
 // hardware.self_test_started (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written once, before the
 // first GPU check: the GPUs the self-test will test, in the order it tests them, and the software it tests them with.
-// A hardware.gpu_self_tested record follows for each GPU the self-test finishes; the node gives a verdict to a GPU the
-// worker was testing when it died or was killed (contracts 4.4).
+// For each GPU a hardware.gpu_self_test_begun record comes before its checks and a hardware.gpu_self_tested record after
+// them; the node gives a verdict to a GPU that began and has none when the worker died or was killed (contracts 4.4).
 message SelfTestStarted {
   // Physical GPU indexes, ascending; empty on a CPU-only node.
   repeated uint32 gpu_indices = 1;
   // The environment, GPUs and torch build the checks ran with (contracts 4.1 lists each field's source).
   rastai.common.v1.HardwareFingerprint fingerprint = 2;
+}
+
+// hardware.gpu_self_test_begun (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written before the first
+// device call on one GPU, so the node knows which GPU a hang or a crash belongs to and when its watchdog starts.
+message GpuSelfTestBegun {
+  // The GPU's physical index.
+  uint32 gpu_index = 1;
 }

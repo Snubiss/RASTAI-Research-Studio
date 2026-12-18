@@ -4,7 +4,7 @@
 /// Numbers are never reused (layout rust-node-gateway-proto.md 3.3): a new payload takes the next free number.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EventPayload {
-    #[prost(oneof="event_payload::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21")]
+    #[prost(oneof="event_payload::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22")]
     pub payload: ::core::option::Option<event_payload::Payload>,
 }
 /// Nested message and enum types in `EventPayload`.
@@ -56,6 +56,8 @@ pub mod event_payload {
         /// hardware.gpu_self_tested carries one GPU's verdict as it is; it needs no message of its own.
         #[prost(message, tag="21")]
         HardwareGpuSelfTested(super::super::super::common::v1::SelfTestVerdict),
+        #[prost(message, tag="22")]
+        HardwareGpuSelfTestBegun(super::GpuSelfTestBegun),
     }
 }
 /// job.state_changed (durable, from the node). The transitions are contracts 9.1.
@@ -326,8 +328,8 @@ pub struct EgressActive {
 }
 /// hardware.self_test_started (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written once, before the
 /// first GPU check: the GPUs the self-test will test, in the order it tests them, and the software it tests them with.
-/// A hardware.gpu_self_tested record follows for each GPU the self-test finishes; the node gives a verdict to a GPU the
-/// worker was testing when it died or was killed (contracts 4.4).
+/// For each GPU a hardware.gpu_self_test_begun record comes before its checks and a hardware.gpu_self_tested record after
+/// them; the node gives a verdict to a GPU that began and has none when the worker died or was killed (contracts 4.4).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SelfTestStarted {
     /// Physical GPU indexes, ascending; empty on a CPU-only node.
@@ -336,6 +338,14 @@ pub struct SelfTestStarted {
     /// The environment, GPUs and torch build the checks ran with (contracts 4.1 lists each field's source).
     #[prost(message, optional, tag="2")]
     pub fingerprint: ::core::option::Option<super::super::common::v1::HardwareFingerprint>,
+}
+/// hardware.gpu_self_test_begun (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written before the first
+/// device call on one GPU, so the node knows which GPU a hang or a crash belongs to and when its watchdog starts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GpuSelfTestBegun {
+    /// The GPU's physical index.
+    #[prost(uint32, tag="1")]
+    pub gpu_index: u32,
 }
 /// Which output stream of a job's process a log line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

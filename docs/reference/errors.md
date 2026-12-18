@@ -1989,7 +1989,7 @@ Source: `catalog/errors/RRS-H.json`.
 - **Severity:** error
 - **Message:** GPU {gpu_index} has no passing self-test ({reason}); no job runs on it.
 - **In plain words:** Rastai hasn't confirmed this GPU computes correctly, so it doesn't run work on it.
-- **Fix:** Run the hardware check, then start the job again.
+- **Fix:** Run the hardware check, then start the job again. A GPU marked unsupported can't be used with this environment, and the check doesn't change that.
 - **Fix command:** `system.doctor`
 
 <a id="rrs-h2001"></a>

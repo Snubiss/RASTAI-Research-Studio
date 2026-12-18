@@ -1324,7 +1324,7 @@ sequenceDiagram
 - **The app, node and worker ship together** (spec §20), so the node bundle carries its own environment projects and lockfiles. `EnsureEnvironment` only names the environment and the expected hash; a mismatch means the node is the wrong version (C3).
 - **Fetch from the source:** the box downloads PyTorch itself (spike: CUDA 5.2 GB in 33 s, ROCm 16.5 GB in 91 s on the owner's link). Nothing is uploaded from the laptop except the small bundle from C1.
 - **The marker is written last** (`.rastai-ready`, contracts §16 row 12). A folder without it is deleted and synced again; the uv cache on the box makes the second attempt fast.
-- **The numerical self-test gates the backend** (spec §22, spike 05). A failed self-test marks that backend unusable in `HardwareProfile`, so jobs on it are refused instead of returning silently wrong numbers. ROCm is never forced with an override.
+- **The numerical self-test gates each GPU** (spec §22, spike 05; contracts 4.4). A failed self-test marks that GPU unusable in `HardwareProfile.self_tests`, so jobs naming it are refused (`RRS-H1005`) instead of returning silently wrong numbers; the environment pick, the other GPUs and the CPU stay. ROCm is never forced with an override.
 - **Plugin environments** follow the same path when a job needs a plugin's Python module: the daemon sends the plugin package as a blob (C7), and the node syncs the plugin's lockfile (`EnsureEnvironmentRequest.plugin_id`, `.plugin_version`). The namespace rules for the module itself are in C1.
 
 | Failure | User sees | State after |
@@ -1333,7 +1333,7 @@ sequenceDiagram
 | Not enough disk for the backend | `RRS-S3001` with the size needed | Nothing written |
 | kill -9 or reboot mid-sync | Next `EnsureEnvironment` resyncs | No marker |
 | Driver too old for `cuda13` (below 580) | `RRS-H4001` (warning) with the driver fix | The node uses `cuda126` instead |
-| Self-test wrong results | `RRS-H1001` | That backend disabled; CPU stays |
+| Self-test wrong results | `RRS-H1001` | That GPU gets no jobs; the other GPUs and the CPU stay |
 
 **Persisted:** on the box, `<data>/envs/<environment_id>-<lock_hash12>/` with its marker, and the uv cache; on the daemon, the `HardwareProfile` and capabilities in the `nodes` row. **Tests:** `tests/e2e/remote_env_sync.rs` (cold sync in the sshd container with the CPU backend; kill -9 mid-sync, then resync; a lock-hash mismatch is refused); `crates/rastai-node/tests/env_marker.rs`.
 

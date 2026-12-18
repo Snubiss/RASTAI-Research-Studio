@@ -187,7 +187,7 @@ sequenceDiagram
   - network or package index error → `RRS-H2004` (rerun resumes from the uv cache);
   - a wheel whose hash doesn't match the lockfile → `RRS-H2005`, the folder is deleted;
   - disk full mid-sync → `RRS-S3002` (recognised in uv's stderr), the folder is deleted;
-  - the import check fails, for example torch can't see the GPU → `RRS-H2003` with the check's JSON attached. No ready marker is written. The folder is kept until the next ensure, so `rastai doctor --bundle` can include its output.
+  - the import check fails, for example torch can't see the GPU → `RRS-H2003` with the check's JSON attached. No ready marker is written. The folder is kept until the next ensure, for inspection; the check's output is kept nowhere yet, so `rastai doctor --bundle` can't include it (contracts 14 row 31).
 - **A job whose environment isn't ready** stays `queued` with `RRS-H2006` and a fix button that runs `system.env.install`: the daemon's scheduler holds it, from the node's `GetHardware` list of environments, and never installs one on its own (contracts 4.4, M2-19). Admission in `rastai-node` never half-starts a job (layout/rust-node-gateway-proto.md 7.4). The scheduler tries the job again when the environment becomes ready. If the folder disappears between admission and spawn (GC, a manual delete), the job goes `starting → failed` with the same code (contracts §9.1).
 
 **Persisted:** `<data>/envs/<environment_id>-<lock_hash12>/` (durable once `.rastai-ready` exists); `<cache>/uv/` (safe to delete); the job row in `rastai.db`. Progress is ephemeral.
@@ -296,7 +296,7 @@ sequenceDiagram
 
 ### 1.6 `rastai doctor` and the numerical self-test
 
-Runs on `system.doctor` (CLI alias `rastai doctor`): at the end of First Run, on demand, and when the daemon starts it on its own after a node with GPUs connects without a current self-test (a first start, or a hardware, driver or environment change made the last one stale). The contract is contracts 4.4 ("The `doctor_selftest` job") and 6.7 (M2-20).
+Runs on `system.doctor` (CLI alias `rastai doctor`): at the end of First Run, on demand, and when the daemon starts it on its own after a node connects with a GPU that has no verdict (a first start, a GPU left untested, or a hardware, driver or environment change that made the last verdicts stale). The contract is contracts 4.4 ("The `doctor_selftest` job") and 6.7 (M2-20).
 
 ```mermaid
 sequenceDiagram
@@ -314,15 +314,18 @@ sequenceDiagram
   WK->>WK: CPU inputs and references (run state preparing)
   WK->>WK: append hardware.self_test_started (GPUs, fingerprint)
   loop each GPU, ascending, an equal share of the 20 s budget
+    WK->>WK: append hardware.gpu_self_test_begun (the node's 60 s watchdog starts)
+    WK->>WK: untimed warm-up on the device
     WK->>WK: matmuls in fp32, bf16, fp16 at 3 sizes vs CPU float64
     WK->>WK: run them twice, the two results must be identical
     WK->>WK: tiny random-weight model forward vs CPU fp32 logits
-    WK->>WK: capture one static decode step on this device's own stream
+    WK->>WK: (M3) capture one static decode step on this device's own stream
     WK->>WK: append run.metrics, then hardware.gpu_self_tested
   end
   WK->>WK: append run.state_changed completed
   WK-->>ND: exit 0
-  ND->>ND: read the verdicts from events.log, write hardware_profile.json
+  Note over ND,WK: a GPU that hangs or crashes the worker gets RRS-H1003 or RRS-H1002 from the node, and the node starts the next launch for the GPUs left
+  ND->>ND: apply the verdicts: live profile, then hardware_profile.json
   ND->>SRV: Heartbeat now, job succeeded
   SRV-->>C: job id and run id; verdicts in system.hardware
 ```
@@ -351,7 +354,8 @@ flowchart TD
 - Two checks catch the spike's failure: comparison with a CPU float64 reference (the forced iGPU had up to 100% error) and two identical runs (its results changed from run to run).
 - TF32 is switched off for the fp32 check; otherwise fp32 matmul error is around 1e-3 by design.
 - The capture check exists because the spike found that the default capture stream lives on whichever GPU was used first, which broke the second GPU.
-- The node kills the job at 60 s if a GPU hangs: the GPU in progress gets `RRS-H1003` and the job ends `failed`. A worker that crashes mid-test gives the GPU in progress `RRS-H1002`. GPUs not reached have no verdict and get no jobs until the next self-test.
+- The node kills the worker 60 s after a GPU's `hardware.gpu_self_test_begun` if that GPU hasn't got its verdict (a hang): the GPU gets `RRS-H1003`. A worker that crashes mid-GPU gives that GPU `RRS-H1002`. Either way the node then starts the next launch of the same job for the GPUs left, at most one per GPU, so one `system.doctor` ends with a verdict for every GPU (contracts 4.4 has the time bound).
+- The decode-capture check needs M3's `StaticDecoder`; until then no GPU gets `RRS-H1004`.
 - A failed GPU stays excluded across node restarts: the verdicts are kept in `hardware_profile.json` and reloaded while the GPUs, driver, backend and environment lock are unchanged. A change makes them stale, which leaves every GPU untested until the next self-test.
 - The environment pick doesn't change when a GPU fails: a CUDA or ROCm build runs CPU jobs too.
 - `rastai doctor --bundle` (`system.bundle`, sync) packs the newest logs, `hardware_profile.json`, the live hardware, versions, `settings.get` output and the stderr tails of the last 10 failed jobs into one zip at an absolute path the user picks, from a fixed allowlist of files (contracts 6.7). `<config>/auth/` and `<data>/plugin-data/` are never read. The compatibility-matrix row joins in M9.
@@ -2620,7 +2624,8 @@ Each lives at the top of the file that uses it, with a comment saying why.
 |---|---|---|---|
 | `DETECTION_TOOL_TIMEOUT_SECONDS` | 5 | `rastai-node` | a hung nvidia-smi must not block node start |
 | `SELF_TEST_BUDGET_SECONDS` | 20 | `rastai_worker` | spec §22 |
-| `SELF_TEST_JOB_TIMEOUT_SECONDS` | 60 | `rastai-node` | hard stop for a hung GPU |
+| `SELF_TEST_START_TIMEOUT_SECONDS` | 120 | `rastai-node` | a launch that hangs before its first record (interpreter, torch import, CPU references) |
+| `SELF_TEST_GPU_TIMEOUT_SECONDS` | 60 | `rastai-node` | hard stop for a hung GPU, from its `hardware.gpu_self_test_begun` (contracts 4.4) |
 | `WORKER_REGISTER_TIMEOUT_SECONDS` | 60 | `rastai-node` | contracts §9.1 |
 | `HOST_RECONNECT_TIMEOUT_SECONDS` | 300 | `rastai_worker` (the node waits as long) | a worker re-registers within this after a node or daemon restart; after it the node fails the job with `RRS-J3003` (2.3) |
 | `STOP_GRACE_SECONDS` | 120 | `rastai-node` | after `CANCEL`, `STOP` or `TERMINATE`, then `KILL` (SIGKILL to the group) with `RRS-J1003` |

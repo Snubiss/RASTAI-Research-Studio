@@ -75,7 +75,7 @@
     "title": "GPU not cleared by the self-test; no job runs on it",
     "message": "GPU {gpu_index} has no passing self-test ({reason}); no job runs on it.",
     "basic_text": "Rastai hasn't confirmed this GPU computes correctly, so it doesn't run work on it.",
-    "fix_text": "Run the hardware check, then start the job again.",
+    "fix_text": "Run the hardware check, then start the job again. A GPU marked unsupported can't be used with this environment, and the check doesn't change that.",
     "fix_command_id": "system.doctor",
     "docs_anchor": "rrs-h1005",
     "retired": false

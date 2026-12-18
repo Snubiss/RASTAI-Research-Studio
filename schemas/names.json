@@ -511,6 +511,7 @@
     "download.finished",
     "download.progress",
     "egress.active",
+    "hardware.gpu_self_test_begun",
     "hardware.gpu_self_tested",
     "hardware.self_test_started",
     "job.log_line",
