@@ -873,11 +873,11 @@ def classifier_head_attributes_to_json(value: ClassifierHeadAttributes) -> dict[
 class RopeSettings:
     "Rotary position embedding of an attention op's queries and keys."
 
-    # Base frequency, 1 or more (above 1 for yarn); 10000 by default.
+    # Base frequency, 0.000001 or more (not 1 for yarn); 10000 by default.
     base: float | None = None
     # none (the default), linear, llama3 or yarn.
     scaling: Literal["none", "linear", "llama3", "yarn"] | None = None
-    # How far the context is extended, 1 or more; 1 by default.
+    # How far the context is extended, 0.000001 or more; 1 by default.
     factor: float | None = None
     # Context length the model was trained on; required for llama3 and yarn.
     original_max_position: int | None = None
@@ -885,9 +885,9 @@ class RopeSettings:
     low_freq_factor: float | None = None
     # llama3: the high frequency band's factor, from 0.000001 to 1000000; 4 by default.
     high_freq_factor: float | None = None
-    # yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.
+    # yarn: the fast rotation bound, above 0; 32 by default.
     beta_fast: float | None = None
-    # yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.
+    # yarn: the slow rotation bound, above 0; 1 by default.
     beta_slow: float | None = None
 
 
