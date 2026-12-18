@@ -476,6 +476,35 @@ def find_end_of_whole_frames(file_descriptor: int, path: Path) -> tuple[int, int
         next_sequence += 1
 
 
+def read_log_records(path: Path) -> list[EventRecord]:
+    """The whole records of a log, in order, read without the lock: a job reads the log its own writer holds, which
+    the writer's open already recovered (the doctor self-test finds an earlier launch's records this way). A missing
+    log has none. Reading stops at the first frame that isn't a whole record."""
+    try:
+        file_descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise read_error(path, error) from error
+    try:
+        return whole_records(LogFile(file_descriptor, path, file_size(file_descriptor, path)))
+    finally:
+        os.close(file_descriptor)
+
+
+def whole_records(log: LogFile) -> list[EventRecord]:
+    records = []
+    if check_file_header(log) is not None:
+        return records
+    offset = len(EVENT_LOG_HEADER)
+    while True:
+        frame = read_next_frame(log, offset, FIRST_SEQUENCE + len(records))
+        if frame.kind != FRAME_RECORD:
+            return records
+        records.append(frame.record)
+        offset = frame.offset
+
+
 def check_file_header(log: LogFile) -> str | None:
     """None when the 8-byte header is there. A header the writer hasn't finished (a prefix of RRSEVLG1, or zeros)
     is incomplete; anything else isn't an event log."""

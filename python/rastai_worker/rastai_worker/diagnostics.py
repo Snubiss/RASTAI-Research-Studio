@@ -26,6 +26,7 @@ from collections.abc import Callable
 
 from rastai_plugin.catalog import find_catalog_entry
 from rastai_plugin.catalog.generated import RRS_H3007, RRS_J1005
+from rastai_proto.node.v1.jobs_pb2 import JobKind
 
 from rastai_plugin import JobControl, WorkerHost
 from rastai_worker.errors import WorkerError
@@ -46,6 +47,8 @@ RUN_STATE_CANCELLED = "RUN_STATE_CANCELLED"
 RUN_STATE_PREEMPTED = "RUN_STATE_PREEMPTED"
 # The reason of a run completed by STOP (contracts 4.4 and 9.5).
 STOPPED_REASON = "stopped"
+# Job kinds that are never resumed, so a preemption ends their run cancelled, not preempted (contracts 4.4 and 9.5).
+NEVER_RESUMED_KINDS = (JobKind.JOB_KIND_DOCTOR_SELFTEST,)
 # torch's module name: its out-of-memory error (torch.OutOfMemoryError, the same class as
 # torch.cuda.OutOfMemoryError) can only have been raised once torch is imported.
 TORCH_MODULE_NAME = "torch"
@@ -80,7 +83,7 @@ def finish_job(
     try:
         if failure is not None:
             return report_failure(launch, events, failure)
-        return report_end(events, control)
+        return report_end(launch, events, control)
     except WorkerError:
         if not events.log_is_unwritable:
             raise
@@ -96,10 +99,14 @@ def report_failure(launch: WorkerLaunch, events: WorkerJobEvents, failure: BaseE
     return EXIT_FAILED
 
 
-def report_end(events: WorkerJobEvents, control: JobControl) -> int:
-    """The final run state of an entry that returned, from the flags it was asked to honor."""
+def report_end(launch: WorkerLaunch, events: WorkerJobEvents, control: JobControl) -> int:
+    """The final run state of an entry that returned, from the flags it was asked to honor. A kind that is never
+    resumed records SIGTERM as cancelled, still with exit 75 (contracts 4.4)."""
     if control.preempt_requested:
-        events.emit_durable(RUN_STATE_CHANGED, {"run_state": RUN_STATE_PREEMPTED})
+        run_state = RUN_STATE_PREEMPTED
+        if launch.job_spec.kind in NEVER_RESUMED_KINDS:
+            run_state = RUN_STATE_CANCELLED
+        events.emit_durable(RUN_STATE_CHANGED, {"run_state": run_state})
         return EXIT_PREEMPTED
     if control.cancel_requested:
         events.emit_durable(RUN_STATE_CHANGED, {"run_state": RUN_STATE_CANCELLED})
