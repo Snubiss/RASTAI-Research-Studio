@@ -12,7 +12,7 @@ from rastai_formats.generated.command_hf_login import HfLoginArgs, hf_login_args
 from rastai_formats.generated.command_job_cancel import JobCancelArgs, job_cancel_args_from_json, job_cancel_args_to_json, JobCancelResult, job_cancel_result_from_json, job_cancel_result_to_json
 from rastai_formats.generated.command_job_get import JobGetArgs, job_get_args_from_json, job_get_args_to_json, JobGetResult, job_get_result_from_json, job_get_result_to_json
 from rastai_formats.generated.command_job_list import JobListArgs, job_list_args_from_json, job_list_args_to_json, JobListResult, job_list_result_from_json, job_list_result_to_json, JobSummary, job_summary_from_json, job_summary_to_json
-from rastai_formats.generated.command_model_download import ModelDownloadArgs, model_download_args_from_json, model_download_args_to_json, ModelDownloadResult, model_download_result_from_json, model_download_result_to_json, ModelDownloadFile, model_download_file_from_json, model_download_file_to_json, ModelDownloadPlan, model_download_plan_from_json, model_download_plan_to_json
+from rastai_formats.generated.command_model_download import ModelDownloadArgs, model_download_args_from_json, model_download_args_to_json, ModelDownloadResult, model_download_result_from_json, model_download_result_to_json, ModelDownloadFile, model_download_file_from_json, model_download_file_to_json, ModelDownloadPlan, model_download_plan_from_json, model_download_plan_to_json, ModelDownloadPlanFile, model_download_plan_file_from_json, model_download_plan_file_to_json
 from rastai_formats.generated.command_model_inspect import ModelInspectArgs, model_inspect_args_from_json, model_inspect_args_to_json, ModelInspectResult, model_inspect_result_from_json, model_inspect_result_to_json, GpuFit, gpu_fit_from_json, gpu_fit_to_json
 from rastai_formats.generated.command_model_list import ModelListArgs, model_list_args_from_json, model_list_args_to_json, ModelListResult, model_list_result_from_json, model_list_result_to_json, ModelSummary, model_summary_from_json, model_summary_to_json
 from rastai_formats.generated.command_node_list import NodeListArgs, node_list_args_from_json, node_list_args_to_json, NodeListResult, node_list_result_from_json, node_list_result_to_json, NodeSummary, node_summary_from_json, node_summary_to_json
@@ -97,6 +97,9 @@ __all__ = [
     "ModelDownloadPlan",
     "model_download_plan_from_json",
     "model_download_plan_to_json",
+    "ModelDownloadPlanFile",
+    "model_download_plan_file_from_json",
+    "model_download_plan_file_to_json",
     "ModelInspectArgs",
     "model_inspect_args_from_json",
     "model_inspect_args_to_json",

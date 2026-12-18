@@ -1434,6 +1434,8 @@ async fn environment_info(plan: &EnvironmentPlan, marker: &ReadyMarker) -> Envir
         torch_version: marker.torch_version.clone(),
         size_bytes,
         ready: true,
+        // The expected download joins with M2-19's code (contracts 4.4); 0 until then.
+        expected_download_bytes: 0,
     }
 }
 

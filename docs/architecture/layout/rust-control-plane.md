@@ -1923,7 +1923,7 @@ A run's log is untrusted (contracts 7.1): the job writes it, and a remote run's 
 | `checkpoint.saved` | `checkpoints` |
 | `artifact.created` | `artifacts`, `artifact_copies` (home node), `lineage` from the payload's parents |
 | `transfer.finished` | `transfers` |
-| `download.finished` | `models` (ref, revision, `model_hash`, `size_bytes` from the payload: the node hashes each file with BLAKE3 and computes the model hash when the download ends, flows/platform.md 1.5) |
+| `download.finished` | `models` (ref, revision, `model_hash`, `size_bytes`, `license`, `gated` from the payload: the node hashes each file with BLAKE3 and computes the model hash when the download ends, flows/platform.md 1.5; contracts 8.2) |
 | `node.state_changed` | `nodes.state` |
 | `plugin.state_changed` | nothing: `plugins.state` is the user's decision, saved with `UpsertPlugin` when it is made (a load that enables the plugin, `disable_plugin`); the host's own outcomes are decided again at every start (12.1) |
 | `document.changed` | `documents` hash and time |
@@ -1943,7 +1943,7 @@ Then the same transaction inserts the batch's `HandlerCall` rows into `plugin_ev
 
 A run's `archive_state` moves `local` → `archived` when the archiver's cursor passed its log and rows and its archived blobs are verified (contracts §9.9). The archiver writes that as `IndexWrite::MarkRunsArchived` in the same `Batch` as its `SetArchiveCursor`, so the state and the cursor can't disagree. Neither is rebuilt: a rebuilt run starts `local`, `archive_cursors` starts empty, and the next sync re-sends everything (the upserts absorb it) and marks the runs again.
 
-Models found only by scanning the HF cache (the rebuild, `model.list`) still get `model_hash` lazily from `model.inspect`, since the HF cache names blobs by SHA-256, not BLAKE3.
+Models found only by scanning the HF cache (`model.list`) have no `models` row and no `model_hash` (the HF cache names blobs by SHA-256, not BLAKE3); `model.inspect` reads headers only and never hashes, so the hash comes from a `model.download` of the same commit, which fetches nothing and hashes what is there (contracts 6.6, M2-19).
 
 **Free space** (ADR-0033). Std has no free-space API, so `disk_space.rs` holds the workspace's only `unsafe`: one `libc::statvfs` call inside one small function marked `#[allow(unsafe_code)]`. Everything else keeps `unsafe_code` denied, and `check-unsafe` fails on `unsafe` in any other file.
 
@@ -3451,7 +3451,7 @@ pub fn rebuild_index(paths: &DataPaths, options: &RebuildOptions) -> Result<Rebu
 | `artifacts`, `artifact_copies`, `lineage` | `artifact.created` in run logs and the daemon log; copies from `transfer.finished`; `pinned` from `pin.changed`; rows whose blob is missing locally and whose home is this machine are dropped with `RRS-S1002`; a row whose blob hash is listed in an `archive.pruned` record is kept (its bytes are in the archive and come back on use, flows/platform.md 8.9, 8.11) |
 | `command_journal` | `command.finished` (commands that never finished are not rebuilt) |
 | `documents` | a scan of the projects in `projects`, reading each document's header through `rastai-formats` |
-| `models` | `download.finished` (with `model_hash` and `size_bytes`) plus a scan of the HF cache; `model_hash` filled lazily only for models the scan found |
+| `models` | `download.finished` records with `ok: true` (`model_hash`, `license`, `gated`, `size_bytes`; contracts 8.2); the HF cache scan is `model.list`'s, not the index's |
 | `undo_steps`, `transfers` | not rebuilt (flows/platform.md 6.4): undo stacks start empty; transfers restart from their partial files |
 | `plugin_event_deliveries` | not rebuilt: starts empty, so a rebuild never re-runs plugin handlers on old events (12.5). Calls pending at the time of the loss are dropped |
 | `archive_cursors` (M11) | not rebuilt: starts empty, so the next sync re-sends from the start, which the idempotent upserts absorb; `archive_state` of synced runs is set again by that sync |

@@ -175,8 +175,8 @@
     "severity": "error",
     "title": "Job ran inside the node and stopped with it",
     "message": "Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
-    "basic_text": "This download stopped when Rastai stopped. Nothing it had fetched was lost.",
-    "fix_text": "Start the same download again: it resumes from the partial file.",
+    "basic_text": "This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.",
+    "fix_text": "If Rastai didn't send it again on its own, start it again: it continues from what was saved.",
     "docs_anchor": "rrs-j3007",
     "retired": false
   }

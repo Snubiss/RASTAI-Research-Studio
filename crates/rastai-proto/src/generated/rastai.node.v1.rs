@@ -53,6 +53,10 @@ pub struct EnvironmentInfo {
     /// True only once the environment's marker is written, which happens last (contracts 16 row 12).
     #[prost(bool, tag="7")]
     pub ready: bool,
+    /// The bytes a sync of this environment is expected to download (environments.json's expected_download_gib; one not
+    /// measured yet counts as the largest measured locked one), the figure the node's own disk check uses (M2-19).
+    #[prost(uint64, tag="8")]
+    pub expected_download_bytes: u64,
 }
 /// One item of the EnsureEnvironment stream: progress first, the environment's info last.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -432,5 +436,10 @@ pub struct GetHardwareResponse {
     pub hardware: ::core::option::Option<super::super::common::v1::HardwareProfile>,
     #[prost(message, optional, tag="2")]
     pub telemetry: ::core::option::Option<super::super::common::v1::NodeTelemetry>,
+    /// Every environment this node can run jobs in on its hardware (M2-19; contracts 4.4): each uv environment its bundle
+    /// ships for a backend the hardware can use, ready or not, and each environment its starter named. system.env.list
+    /// returns them and system.env.install plans from them.
+    #[prost(message, repeated, tag="3")]
+    pub environments: ::prost::alloc::vec::Vec<EnvironmentInfo>,
 }
 // @@protoc_insertion_point(module)

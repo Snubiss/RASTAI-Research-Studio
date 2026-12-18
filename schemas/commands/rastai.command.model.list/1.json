@@ -4,8 +4,16 @@
       "additionalProperties": false,
       "description": "One model in model.list.",
       "properties": {
+        "gated": {
+          "description": "True when the index says the repository is gated.",
+          "type": "boolean"
+        },
         "license": {
           "description": "The license the model names, if any.",
+          "type": "string"
+        },
+        "model_hash": {
+          "description": "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
           "type": "string"
         },
         "model_ref": {

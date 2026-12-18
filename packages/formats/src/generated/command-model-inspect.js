@@ -8,14 +8,17 @@
  */
 
 /**
- * A model's config, family, size and fit.
+ * A model's config, family, size, license and fit.
  * @typedef {object} ModelInspectResult
- * @property {string} model_ref The model inspected.
- * @property {string} family The model family, such as llama.
- * @property {number} size_bytes The bytes the model's weights take.
+ * @property {string} model_ref The model inspected, with the commit its revision resolved to.
+ * @property {string} family The in-house family that builds the model_type, such as llama; empty when none does.
+ * @property {string} model_type The config.json model_type, as it is; empty when it has none.
+ * @property {number} size_bytes The bytes the model's weights take, from their safetensors headers.
  * @property {string} license The license the model names, or empty.
+ * @property {boolean} gated True when the index says the repository is gated.
+ * @property {string} [model_hash] The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
  * @property {string} [replay_twin] The full-precision model a quantized one replays on; empty when there is none.
- * @property {GpuFit[]} fits Whether the weights fit on each visible GPU.
+ * @property {GpuFit[]} fits Whether the weights fit on each GPU of the embedded node.
  * @property {any} config The model's config.json, as it is.
  */
 
@@ -23,8 +26,8 @@
  * One GPU's fit for a model.
  * @typedef {object} GpuFit
  * @property {number} gpu_index The GPU's physical index.
- * @property {number} vram_bytes_needed The VRAM the weights need on that GPU.
- * @property {boolean} fits True when that GPU has the VRAM free.
+ * @property {number} vram_bytes_needed The VRAM the weights need on that GPU: their bytes plus 15 percent.
+ * @property {boolean} fits True when that GPU has that much VRAM free now.
  */
 
 export {};

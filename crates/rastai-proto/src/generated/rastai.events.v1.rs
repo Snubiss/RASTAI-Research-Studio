@@ -293,6 +293,13 @@ pub struct DownloadFinished {
     /// succeeded. Unset when the download was clean.
     #[prost(message, optional, tag="6")]
     pub diagnostic: ::core::option::Option<super::super::common::v1::Diagnostic>,
+    /// The license id the repository's model card names, from the same Hub answer that fixed the commit (several ids
+    /// joined with ", "); empty when it names none or the download failed before that answer (M2-19).
+    #[prost(string, tag="7")]
+    pub license: ::prost::alloc::string::String,
+    /// True when that answer said the repository is gated; false when it isn't or the download failed before it (M2-19).
+    #[prost(bool, tag="8")]
+    pub gated: bool,
 }
 /// egress.active (ephemeral, from the daemon or a node's EgressReport): one outbound connection that carries data.
 /// The egress badge reads these three fields and nothing else.

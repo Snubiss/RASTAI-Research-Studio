@@ -63,6 +63,10 @@ class ModelSummary:
     size_bytes: int
     # The license the model names, if any.
     license: str | None = None
+    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+    model_hash: str | None = None
+    # True when the index says the repository is gated.
+    gated: bool | None = None
 
 
 def model_summary_from_json(data: dict[str, Any]) -> ModelSummary:
@@ -72,6 +76,8 @@ def model_summary_from_json(data: dict[str, Any]) -> ModelSummary:
         source=data["source"],
         size_bytes=data["size_bytes"],
         license=None if "license" not in data else data["license"],
+        model_hash=None if "model_hash" not in data else data["model_hash"],
+        gated=None if "gated" not in data else data["gated"],
     )
 
 
@@ -83,4 +89,8 @@ def model_summary_to_json(value: ModelSummary) -> dict[str, Any]:
     data["size_bytes"] = value.size_bytes
     if value.license is not None:
         data["license"] = value.license
+    if value.model_hash is not None:
+        data["model_hash"] = value.model_hash
+    if value.gated is not None:
+        data["gated"] = value.gated
     return data

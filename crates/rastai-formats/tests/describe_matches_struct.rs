@@ -16,6 +16,10 @@ use rastai_formats::commands::command::{CommandListArgs, CommandListResult};
 use rastai_formats::commands::job::{
     JobCancelArgs, JobCancelResult, JobGetArgs, JobGetResult, JobListArgs, JobListResult, JobSummary,
 };
+use rastai_formats::commands::model::{
+    GpuFit, ModelDownloadArgs, ModelDownloadFile, ModelDownloadResult, ModelInspectArgs, ModelInspectResult,
+    ModelListArgs, ModelListResult, ModelSummary,
+};
 use rastai_formats::commands::node::{NodeListArgs, NodeListResult, NodeStatusArgs, NodeStatusResult, NodeSummary};
 use rastai_formats::commands::plugin::{PluginListArgs, PluginListResult, PluginSummary};
 use rastai_formats::commands::secret::{
@@ -26,7 +30,8 @@ use rastai_formats::commands::settings::{
     SettingKeySource, SettingsGetArgs, SettingsGetResult, SettingsSetArgs, SettingsSetResult,
 };
 use rastai_formats::commands::system::{
-    SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
+    SystemEnvInstallArgs, SystemEnvInstallResult, SystemEnvListArgs, SystemEnvListResult, SystemHardwareArgs,
+    SystemHardwareResult, SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
 };
 use rastai_formats::commands::token::{
     TokenCreateArgs, TokenCreateResult, TokenListArgs, TokenListResult, TokenLoginCodeCreateArgs,
@@ -51,6 +56,7 @@ use rastai_formats::documents::plugin_manifest::{
     PluginContributions, PluginEngines, PluginManifest, PluginProvider, PluginPython, PluginUi, PluginUiKind,
     SectionContribution, SettingsPageContribution, ThemeContribution,
 };
+use rastai_formats::documents::plans::{EnvironmentInstallPlan, ModelDownloadPlan, ModelDownloadPlanFile};
 use rastai_formats::documents::project::Project;
 use rastai_formats::documents::resume::{ResumeDataloader, ResumeState};
 use rastai_formats::documents::run_record::{
@@ -1282,6 +1288,121 @@ fn the_secret_types_match_their_descriptions() {
         ]}),
         "secret.list writes a name and a store per row and nothing else"
     );
+}
+
+/// The First Run's model commands (contracts 6.5, M2-19): a plan with its files' sizes, its license and the disk
+/// check, and an inspection with its family, model_type, gated flag, model hash and fit per GPU.
+#[test]
+fn the_model_types_match_their_descriptions() {
+    assert_description_matches(&ModelListArgs {}, "ModelListArgs");
+    let summary = ModelSummary {
+        model_ref: "hf:google/gemma-3-1b-it@dcc83ea841ab6100d6b47a070329e1ba4cf78752".to_string(),
+        source: "hf_cache".to_string(),
+        size_bytes: 1_999_811_208,
+        license: "gemma".to_string(),
+        model_hash: "blake3:1ddbbf9e7ade48fcdbfca73f5f0297600240a53ea6128ccbe0cd9c0bdaf3dac8".to_string(),
+        gated: true,
+    };
+    assert_description_matches(&summary, "ModelSummary");
+    let listed = ModelListResult { models: vec![summary] };
+    assert_description_matches(&listed, "ModelListResult");
+    let inspect_args = ModelInspectArgs {
+        model_ref: "hf:google/gemma-3-1b-it".to_string(),
+    };
+    assert_description_matches(&inspect_args, "ModelInspectArgs");
+    let fit = GpuFit {
+        gpu_index: 1,
+        vram_bytes_needed: 2_299_782_889,
+        fits: true,
+    };
+    assert_description_matches(&fit, "GpuFit");
+    let inspected = ModelInspectResult {
+        model_ref: "hf:google/gemma-3-1b-it@dcc83ea841ab6100d6b47a070329e1ba4cf78752".to_string(),
+        family: "gemma3".to_string(),
+        model_type: "gemma3_text".to_string(),
+        size_bytes: 1_999_811_208,
+        license: "gemma".to_string(),
+        gated: true,
+        model_hash: "blake3:1ddbbf9e7ade48fcdbfca73f5f0297600240a53ea6128ccbe0cd9c0bdaf3dac8".to_string(),
+        replay_twin: "hf:google/gemma-3-1b-it@main".to_string(),
+        fits: vec![fit],
+        config: json!({"model_type": "gemma3_text", "num_hidden_layers": 26}),
+    };
+    assert_description_matches(&inspected, "ModelInspectResult");
+    let file = ModelDownloadFile {
+        name: "layer_7/params.safetensors".to_string(),
+        url: "https://example.org/layer_7.json".to_string(),
+        hash: "blake3:1ddbbf9e7ade48fcdbfca73f5f0297600240a53ea6128ccbe0cd9c0bdaf3dac8".to_string(),
+    };
+    assert_description_matches(&file, "ModelDownloadFile");
+    let download_args = ModelDownloadArgs {
+        model_ref: "google/gemma-3-1b-it".to_string(),
+        revision: "main".to_string(),
+        files: vec![file],
+        headers_only: true,
+    };
+    assert_description_matches(&download_args, "ModelDownloadArgs");
+    let plan_file = ModelDownloadPlanFile {
+        name: "model.safetensors".to_string(),
+        size_bytes: 1_999_811_208,
+    };
+    assert_description_matches(&plan_file, "ModelDownloadPlanFile");
+    let plan = ModelDownloadPlan {
+        model_ref: "google/gemma-3-1b-it".to_string(),
+        revision: "dcc83ea841ab6100d6b47a070329e1ba4cf78752".to_string(),
+        files: vec![plan_file],
+        headers_only: true,
+        size_bytes: 1_999_811_208,
+        download_bytes: 999_905_604,
+        free_bytes: 1_099_511_627_776,
+        enough_space: true,
+        license: "gemma".to_string(),
+        license_url: "https://huggingface.co/google/gemma-3-1b-it".to_string(),
+        gated: true,
+    };
+    assert_description_matches(&plan, "ModelDownloadPlan");
+    let downloaded = ModelDownloadResult { plan };
+    assert_description_matches(&downloaded, "ModelDownloadResult");
+}
+
+/// The First Run's hardware and environment commands (contracts 6.5, M2-19): the profile and the environments as
+/// protobuf JSON, and an install's plan with the disk check.
+#[test]
+fn the_hardware_and_environment_types_match_their_descriptions() {
+    let hardware_args = SystemHardwareArgs {
+        node_id: "node_example".to_string(),
+    };
+    assert_description_matches(&hardware_args, "SystemHardwareArgs");
+    let hardware = SystemHardwareResult {
+        node_id: "node_example".to_string(),
+        hardware: json!({"cpu_count": 32, "backend": "cuda13"}),
+    };
+    assert_description_matches(&hardware, "SystemHardwareResult");
+    let list_args = SystemEnvListArgs {
+        node_id: "node_example".to_string(),
+    };
+    assert_description_matches(&list_args, "SystemEnvListArgs");
+    let listed = SystemEnvListResult {
+        environments: vec![json!({"environment_id": "cpu", "ready": false, "expected_download_bytes": "794568294"})],
+    };
+    assert_description_matches(&listed, "SystemEnvListResult");
+    let install_args = SystemEnvInstallArgs {
+        node_id: "node_example".to_string(),
+        backend: "cpu".to_string(),
+    };
+    assert_description_matches(&install_args, "SystemEnvInstallArgs");
+    let plan = EnvironmentInstallPlan {
+        environment_id: "cpu".to_string(),
+        backend: "cpu".to_string(),
+        lock_hash: "blake3:a76c73298caa55e868782537caf9ea82e9b405937d255601e006956bb886b133".to_string(),
+        size_bytes: 794_568_294,
+        free_bytes: 1_099_511_627_776,
+        ready: true,
+        enough_space: true,
+    };
+    assert_description_matches(&plan, "EnvironmentInstallPlan");
+    let installed = SystemEnvInstallResult { plan };
+    assert_description_matches(&installed, "SystemEnvInstallResult");
 }
 
 // The closed sets of contracts 6.5 are enum fields, so layer 2, the schemas and the generated types all refuse a

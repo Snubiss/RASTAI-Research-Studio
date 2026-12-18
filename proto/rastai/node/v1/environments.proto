@@ -42,6 +42,9 @@ message EnvironmentInfo {
   uint64 size_bytes = 6;
   // True only once the environment's marker is written, which happens last (contracts 16 row 12).
   bool ready = 7;
+  // The bytes a sync of this environment is expected to download (environments.json's expected_download_gib; one not
+  // measured yet counts as the largest measured locked one), the figure the node's own disk check uses (M2-19).
+  uint64 expected_download_bytes = 8;
 }
 
 // One item of the EnsureEnvironment stream: progress first, the environment's info last.

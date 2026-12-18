@@ -32,17 +32,17 @@
       "schema_id": "rastai.command.job.list/1"
     },
     {
-      "content_hash": "blake3:9109799c177a4b1e4773a537922d5d0ed9620c60b93d9f3485a30b013f87cf84",
+      "content_hash": "blake3:b0f6746b083cab5049243b922837da6da1888b7b668cb68503ad3a2d88f8193c",
       "file": "commands/rastai.command.model.download/1.json",
       "schema_id": "rastai.command.model.download/1"
     },
     {
-      "content_hash": "blake3:f1d19eb35e0cac14faf0658d6b76ce17969df212608054c7391856ab5569b9b3",
+      "content_hash": "blake3:e13975ebfc65e569923b7eacc3408e488a56065fd09a0da2b0f8e5b774ba0ee4",
       "file": "commands/rastai.command.model.inspect/1.json",
       "schema_id": "rastai.command.model.inspect/1"
     },
     {
-      "content_hash": "blake3:d42929c73d795abd1f0e788a1494083654c6afc5eb30f3e7d65c9a4342c53085",
+      "content_hash": "blake3:c23e70ee11c83932ac14fb3c60c2464fe13c843a109ab4088704ca96d547c758",
       "file": "commands/rastai.command.model.list/1.json",
       "schema_id": "rastai.command.model.list/1"
     },
@@ -97,7 +97,7 @@
       "schema_id": "rastai.command.system.doctor/1"
     },
     {
-      "content_hash": "blake3:2ebc4b933130d88e984a4f92065b381faf5d840b9f2dbbff79da240ea49d76e3",
+      "content_hash": "blake3:ce229bf0920e5b958e0d6e22745e7530805b7c29df83eaaecec7301593c5b32d",
       "file": "commands/rastai.command.system.env.install/1.json",
       "schema_id": "rastai.command.system.env.install/1"
     },

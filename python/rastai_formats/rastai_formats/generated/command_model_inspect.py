@@ -37,19 +37,25 @@ def model_inspect_args_to_json(value: ModelInspectArgs) -> dict[str, Any]:
 
 @dataclass(frozen=True, kw_only=True)
 class ModelInspectResult:
-    "A model's config, family, size and fit."
+    "A model's config, family, size, license and fit."
 
-    # The model inspected.
+    # The model inspected, with the commit its revision resolved to.
     model_ref: str
-    # The model family, such as llama.
+    # The in-house family that builds the model_type, such as llama; empty when none does.
     family: str
-    # The bytes the model's weights take.
+    # The config.json model_type, as it is; empty when it has none.
+    model_type: str
+    # The bytes the model's weights take, from their safetensors headers.
     size_bytes: int
     # The license the model names, or empty.
     license: str
+    # True when the index says the repository is gated.
+    gated: bool
+    # The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.
+    model_hash: str | None = None
     # The full-precision model a quantized one replays on; empty when there is none.
     replay_twin: str | None = None
-    # Whether the weights fit on each visible GPU.
+    # Whether the weights fit on each GPU of the embedded node.
     fits: list[GpuFit]
     # The model's config.json, as it is.
     config: Any
@@ -60,8 +66,11 @@ def model_inspect_result_from_json(data: dict[str, Any]) -> ModelInspectResult:
     return ModelInspectResult(
         model_ref=data["model_ref"],
         family=data["family"],
+        model_type=data["model_type"],
         size_bytes=data["size_bytes"],
         license=data["license"],
+        gated=data["gated"],
+        model_hash=None if "model_hash" not in data else data["model_hash"],
         replay_twin=None if "replay_twin" not in data else data["replay_twin"],
         fits=[gpu_fit_from_json(item) for item in data["fits"]],
         config=data["config"],
@@ -73,8 +82,12 @@ def model_inspect_result_to_json(value: ModelInspectResult) -> dict[str, Any]:
     data: dict[str, Any] = {}
     data["model_ref"] = value.model_ref
     data["family"] = value.family
+    data["model_type"] = value.model_type
     data["size_bytes"] = value.size_bytes
     data["license"] = value.license
+    data["gated"] = value.gated
+    if value.model_hash is not None:
+        data["model_hash"] = value.model_hash
     if value.replay_twin is not None:
         data["replay_twin"] = value.replay_twin
     data["fits"] = [gpu_fit_to_json(item) for item in value.fits]
@@ -88,9 +101,9 @@ class GpuFit:
 
     # The GPU's physical index.
     gpu_index: int
-    # The VRAM the weights need on that GPU.
+    # The VRAM the weights need on that GPU: their bytes plus 15 percent.
     vram_bytes_needed: int
-    # True when that GPU has the VRAM free.
+    # True when that GPU has that much VRAM free now.
     fits: bool
 
 

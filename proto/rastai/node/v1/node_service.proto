@@ -78,4 +78,8 @@ message GetHardwareRequest {}
 message GetHardwareResponse {
   rastai.common.v1.HardwareProfile hardware = 1;
   rastai.common.v1.NodeTelemetry telemetry = 2;
+  // Every environment this node can run jobs in on its hardware (M2-19; contracts 4.4): each uv environment its bundle
+  // ships for a backend the hardware can use, ready or not, and each environment its starter named. system.env.list
+  // returns them and system.env.install plans from them.
+  repeated EnvironmentInfo environments = 3;
 }

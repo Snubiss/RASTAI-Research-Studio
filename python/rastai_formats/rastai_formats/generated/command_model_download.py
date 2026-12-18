@@ -106,28 +106,46 @@ def model_download_file_to_json(value: ModelDownloadFile) -> dict[str, Any]:
 
 @dataclass(frozen=True, kw_only=True)
 class ModelDownloadPlan:
-    "What a model download would fetch, with the disk check."
+    "What a model download would fetch, with its license and the disk check."
 
-    # The model that would be downloaded.
+    # The repository that would be downloaded, a Hugging Face repository id.
     model_ref: str
-    # The files the download fetches, in order.
-    files: list[str]
+    # The commit the requested revision resolved to; the job downloads exactly this commit.
+    revision: str
+    # The files the download fetches, in order, with their sizes.
+    files: list[ModelDownloadPlanFile]
     # True when only the safetensors headers would be fetched.
     headers_only: bool
-    # The bytes the files need in total.
+    # The bytes the files take in total.
     size_bytes: int
+    # The bytes still to fetch: the total less what the cache already holds.
+    download_bytes: int
     # The free space on the cache's disk before the download starts.
     free_bytes: int
+    # True when the bytes to fetch and the free-space margin fit on the disk; a real run that doesn't fit is refused with RRS-S3001.
+    enough_space: bool
+    # The license id the model card names; empty when it names none. The repository's own text, shown as text.
+    license: str
+    # The page with the license's text, or the model's page for a gated repository; empty when there is none.
+    license_url: str
+    # True when the repository is gated: a real run needs hf.license.check to answer accepted first.
+    gated: bool
 
 
 def model_download_plan_from_json(data: dict[str, Any]) -> ModelDownloadPlan:
     """A ModelDownloadPlan from its JSON object."""
     return ModelDownloadPlan(
         model_ref=data["model_ref"],
-        files=data["files"],
+        revision=data["revision"],
+        files=[model_download_plan_file_from_json(item) for item in data["files"]],
         headers_only=data["headers_only"],
         size_bytes=data["size_bytes"],
+        download_bytes=data["download_bytes"],
         free_bytes=data["free_bytes"],
+        enough_space=data["enough_space"],
+        license=data["license"],
+        license_url=data["license_url"],
+        gated=data["gated"],
     )
 
 
@@ -135,8 +153,40 @@ def model_download_plan_to_json(value: ModelDownloadPlan) -> dict[str, Any]:
     """The JSON object of a ModelDownloadPlan; optional fields that are None are left out."""
     data: dict[str, Any] = {}
     data["model_ref"] = value.model_ref
-    data["files"] = value.files
+    data["revision"] = value.revision
+    data["files"] = [model_download_plan_file_to_json(item) for item in value.files]
     data["headers_only"] = value.headers_only
     data["size_bytes"] = value.size_bytes
+    data["download_bytes"] = value.download_bytes
     data["free_bytes"] = value.free_bytes
+    data["enough_space"] = value.enough_space
+    data["license"] = value.license
+    data["license_url"] = value.license_url
+    data["gated"] = value.gated
+    return data
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelDownloadPlanFile:
+    "One file of a download's plan."
+
+    # The file's name in the repository.
+    name: str
+    # The file's size as the Hub lists it.
+    size_bytes: int
+
+
+def model_download_plan_file_from_json(data: dict[str, Any]) -> ModelDownloadPlanFile:
+    """A ModelDownloadPlanFile from its JSON object."""
+    return ModelDownloadPlanFile(
+        name=data["name"],
+        size_bytes=data["size_bytes"],
+    )
+
+
+def model_download_plan_file_to_json(value: ModelDownloadPlanFile) -> dict[str, Any]:
+    """The JSON object of a ModelDownloadPlanFile; optional fields that are None are left out."""
+    data: dict[str, Any] = {}
+    data["name"] = value.name
+    data["size_bytes"] = value.size_bytes
     return data

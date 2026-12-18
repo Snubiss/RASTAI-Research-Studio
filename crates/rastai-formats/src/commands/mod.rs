@@ -226,6 +226,7 @@ const COMMAND_PART_TYPES: &[fn() -> TypeDescription] = &[
     model::describe_gpu_fit,
     model::describe_model_download_file,
     plans::describe_model_download_plan,
+    plans::describe_model_download_plan_file,
     plans::describe_environment_install_plan,
 ];
 
