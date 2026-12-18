@@ -29,8 +29,7 @@ from pathlib import Path
 import torch
 from rastai_plugin.catalog.generated import RRS_M2001, RRS_M2005, RRS_M2006, RRS_M2007
 
-from rastai_models.errors import ModelError
-from rastai_models.families.family import shown_text
+from rastai_models.errors import ModelError, shown_text
 from rastai_models.io.safetensors_reader import SafetensorsFile
 from rastai_models.io.safetensors_writer import PARTIAL_SUFFIX, sync_folder, write_safetensors
 

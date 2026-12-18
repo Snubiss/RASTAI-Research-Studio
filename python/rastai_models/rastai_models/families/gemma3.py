@@ -26,13 +26,14 @@ from dataclasses import dataclass
 
 from rastai_formats.generated.model import ModelSpec
 
-from rastai_models.errors import ModelError
+from rastai_models.errors import ModelError, shown_text
 from rastai_models.families import family
 from rastai_models.families.family import (
     EMBEDDING_NODE,
     FINAL_NORM_NODE,
     MODEL_TYPE_KEY,
     RESIDUAL_BRANCH_INPUT,
+    ROPE_PARAMETERS_FEATURE,
     ROPE_PARAMETERS_KEY,
     UNNAMED_MODEL,
     Family,
@@ -55,7 +56,6 @@ from rastai_models.families.family import (
     read_rope_type,
     read_spec_dtype,
     read_string,
-    shown_text,
     shown_value,
     validated_spec,
 )
@@ -187,6 +187,9 @@ def read_score_scale(config: dict) -> float:
     """query_pre_attn_scalar ** -0.5, the reference's own expression, so the scale is the same double before it
     reaches the kernel; refused (RRS-M1004) outside the range the spec allows."""
     scale = read_positive_number(config, "query_pre_attn_scalar") ** -0.5
+    # The config number bounds (MIN_CONFIG_NUMBER to MAX_CONFIG_NUMBER) keep the scale inside this range today, so
+    # this check can't fail now. It stays as the guard: contracts 5.3's score_scale range is the rule, and the number
+    # bounds only imply it while they keep their present values.
     if not MIN_SCORE_SCALE <= scale <= MAX_SCORE_SCALE:
         raise config_unreadable(
             f"query_pre_attn_scalar gives the score scale {scale}, outside {MIN_SCORE_SCALE} to {MAX_SCORE_SCALE}"
@@ -205,10 +208,7 @@ def check_supported(config: dict, model_name: str) -> None:
         )
     # A config with rope_parameters and no rope_theta is valid, just newer: "no rope_theta" would call it damaged.
     if config.get("rope_theta") is None and ROPE_PARAMETERS_KEY in config:
-        raise unsupported(
-            f"its RoPE settings in the newer {ROPE_PARAMETERS_KEY} layout (transformers 5), which isn't supported yet",
-            model_name,
-        )
+        raise unsupported(ROPE_PARAMETERS_FEATURE, model_name)
     activation = read_string(config, "hidden_activation")
     if activation != SUPPORTED_ACTIVATION:
         raise unsupported(f"the activation {shown_text(activation)}", model_name)
