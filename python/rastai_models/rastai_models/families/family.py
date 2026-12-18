@@ -23,7 +23,7 @@ from rastai_formats.generated.model import ModelSpec, model_spec_from_json
 from rastai_plugin.catalog.generated import RRS_M1004, RRS_M1005
 
 import rastai_formats
-from rastai_models.errors import ModelError
+from rastai_models.errors import ModelError, shown_text
 from rastai_models.observation import EMBEDDING_POINT, FINAL_NORM_POINT
 
 # The file a family's fields come from, named in every RRS-M1004 message.
@@ -33,9 +33,6 @@ MODEL_TYPE_KEY = "model_type"
 # The largest whole number a config field may hold. Sizes, head counts and lengths of real models are far below it,
 # and a bigger one (or one Python would happily hold with a thousand digits) is refused before it sizes anything.
 MAX_CONFIG_INTEGER = 2**31 - 1
-# A string from the config shown in a message is cut to this many characters: the file is untrusted, and a message
-# must stay readable.
-MAX_SHOWN_CHARACTERS = 64
 # The range of a number a config field may hold. The upper end matches the integers'; the lower end keeps a tiny or
 # subnormal value from reaching a reciprocal or a power and coming back infinite. Every real field (epsilons near
 # 1e-6, RoPE bases near 1e6, scalars near 256) is well inside it.
@@ -70,6 +67,9 @@ SPEC_BATCH_SIZE = 1
 # transformers 5 writes RoPE settings under this key in place of rope_theta and rope_scaling. Its exact layout can't be
 # checked from here, so a family refuses it as a variant rather than guess at it.
 ROPE_PARAMETERS_KEY = "rope_parameters"
+# How an RRS-M1005 message names that layout, as the feature in "<model> is a <family> model with <feature>, which
+# Rastai's <family> family doesn't support."
+ROPE_PARAMETERS_FEATURE = f"RoPE settings in the newer {ROPE_PARAMETERS_KEY} layout (transformers 5)"
 # The key a rope_scaling object names its kind with; older configs wrote `type` (transformers reads both, in this
 # order).
 ROPE_TYPE_KEYS = ("rope_type", "type")
@@ -198,13 +198,6 @@ def positive_number(key: str, value: object) -> float:
     if number < MIN_CONFIG_NUMBER or number > MAX_CONFIG_NUMBER:
         raise config_unreadable(f"{key} is {value}, outside {MIN_CONFIG_NUMBER} to {MAX_CONFIG_NUMBER}")
     return number
-
-
-def shown_text(text: str) -> str:
-    """An untrusted string as a message shows it: quoted with its control characters escaped (repr), and cut."""
-    if len(text) > MAX_SHOWN_CHARACTERS:
-        return repr(text[:MAX_SHOWN_CHARACTERS]) + "..."
-    return repr(text)
 
 
 def kind_name(value: object) -> str:

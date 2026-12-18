@@ -55,6 +55,18 @@ def repo_folder_name(repo_id: str) -> str:
     return MODEL_FOLDER_PREFIX + repo_id.replace(NAME_SEPARATOR, REPOSITORY_SEPARATOR)
 
 
+def repo_id_of_snapshot(folder: Path) -> str | None:
+    """`<org>/<name>` for a snapshot folder `.../models--<org>--<name>/snapshots/<revision>`, or None for any other
+    folder. The reverse of repo_folder_name, so a model read from the cache is named as its repository."""
+    repository_folder = folder.parent.parent
+    if folder.parent.name != SNAPSHOTS_FOLDER or not repository_folder.name.startswith(MODEL_FOLDER_PREFIX):
+        return None
+    folder_name = repository_folder.name[len(MODEL_FOLDER_PREFIX) :]
+    if not folder_name:
+        return None
+    return folder_name.replace(REPOSITORY_SEPARATOR, NAME_SEPARATOR)
+
+
 def find_snapshot(repo_id: str, revision: str = DEFAULT_REVISION, hub_cache: Path | None = None) -> Path:
     """The snapshot folder of `repo_id` at `revision` (a branch, a tag or a commit) in the hub cache, `hub_cache` or
     the user's. Raises ModelError RRS-M2001 when it isn't there."""

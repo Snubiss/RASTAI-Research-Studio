@@ -1,8 +1,13 @@
-"""ModelError: the one error class of rastai_models (layout python.md section 1.4 rule 5)."""
+"""ModelError: the one error class of rastai_models (layout python.md section 1.4 rule 5), and `shown_text`, how its
+messages show an untrusted string."""
 
 import json
 
 from rastai_formats import FormatsValidationError
+
+# An untrusted string shown in a message (a config value, a file name) is cut to this many characters: a message must
+# stay readable.
+MAX_SHOWN_CHARACTERS = 64
 
 
 class ModelError(Exception):
@@ -16,6 +21,13 @@ class ModelError(Exception):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def shown_text(text: str) -> str:
+    """An untrusted string as a message shows it: quoted with its control characters escaped (repr), and cut."""
+    if len(text) > MAX_SHOWN_CHARACTERS:
+        return repr(text[:MAX_SHOWN_CHARACTERS]) + "..."
+    return repr(text)
 
 
 def model_error_from_refusal(error: FormatsValidationError, file_name: str) -> ModelError:

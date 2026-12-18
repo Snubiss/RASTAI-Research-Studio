@@ -29,9 +29,10 @@ from rastai_plugin.catalog.generated import RRS_M1001
 from rastai_models.compiler.compile import META_DEVICE, compile_model
 from rastai_models.compiler.compiled_model import CompiledModel
 from rastai_models.compiler.weights import bind_weights
-from rastai_models.errors import ModelError
-from rastai_models.families.family import CONFIG_FILE_NAME, MODEL_TYPE_KEY, Family, config_unreadable, shown_text
+from rastai_models.errors import ModelError, shown_text
+from rastai_models.families.family import CONFIG_FILE_NAME, MODEL_TYPE_KEY, UNNAMED_MODEL, Family, config_unreadable
 from rastai_models.families.registry import find_family
+from rastai_models.hf_cache import repo_id_of_snapshot
 from rastai_models.io.weight_files import close_weight_files, open_weight_files, refuse_repeated_keys
 
 # Real configs are a few kilobytes; a classifier's label map can reach hundreds. Anything past this is not a config.
@@ -61,9 +62,16 @@ def load_model(
 
 
 def model_display_name(model_folder: str | Path) -> str:
-    """How an RRS-M1001 or RRS-M1005 message names the model: the folder's own name, escaped and cut, never its full
-    path, as the catalog's {model_name} asks."""
-    return shown_text(Path(model_folder).name)
+    """How an RRS-M1001 or RRS-M1005 message names the model, escaped and cut, never its full path, as the catalog's
+    {model_name} asks: the repository (`<org>/<name>`) for a Hugging Face cache snapshot, else the folder's own name
+    once the path is resolved (so `.` is the current folder's name, never an empty one)."""
+    folder = Path(model_folder).resolve()
+    repo_id = repo_id_of_snapshot(folder)
+    name = folder.name if repo_id is None else repo_id
+    if not name:
+        # Only a file system root has no name.
+        return UNNAMED_MODEL
+    return shown_text(name)
 
 
 def family_for(config: dict, model_name: str) -> Family:

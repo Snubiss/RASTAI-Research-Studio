@@ -866,9 +866,12 @@ def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fix
         del config[key]
     config["rope_parameters"] = dict(LLAMA3_SCALING, rope_theta=500000.0)
     with pytest.raises(ModelError) as raised:
-        LlamaFamily().build_spec(config)
+        LlamaFamily().build_spec(config, "'tiny'")
     assert raised.value.code == UNSUPPORTED_CODE
-    assert "rope_parameters" in raised.value.message
+    assert raised.value.message == (
+        "'tiny' is a llama model with RoPE settings in the newer rope_parameters layout (transformers 5), "
+        "which Rastai's llama family doesn't support."
+    )
 
 
 def test_load_model_names_the_folder_in_an_unsupported_variant(tmp_path, fixtures_folder) -> None:
