@@ -72,15 +72,45 @@ CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
 SPEC_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
 DEFAULT_SPEC_DTYPE = "bf16"
 SPEC_BATCH_SIZE = 1
-# transformers 5 writes RoPE settings under this key in place of rope_theta and rope_scaling. Its exact layout can't be
-# checked from here, so a family refuses it as a variant rather than guess at it.
+# The older RoPE layout: the base in rope_theta (and, for Gemma 3's sliding layers, rope_local_base_freq) and the
+# scaling in a rope_scaling object.
+ROPE_THETA_KEY = "rope_theta"
+ROPE_SCALING_KEY = "rope_scaling"
+# The newer layout, which transformers 5's save_pretrained writes in place of the older fields (5.17.0 drops them):
+# one object holding the kind, the base and the scaling numbers for a model whose layers share one RoPE (Llama), or
+# one such object per layer type for a model whose layers don't (Gemma 3). Both layouts are read
+# (read_rope_parameters_entry); a config that gives both is read from this one and refused when they disagree.
 ROPE_PARAMETERS_KEY = "rope_parameters"
-# How an RRS-M1005 message names that layout, as the feature in "<model> is a <family> model with <feature>, which
-# Rastai's <family> family doesn't support."
-ROPE_PARAMETERS_FEATURE = f"RoPE settings in the newer {ROPE_PARAMETERS_KEY} layout (transformers 5)"
-# The key a rope_scaling object names its kind with; older configs wrote `type` (transformers reads both, in this
-# order).
+# The key a RoPE object names its kind with; older configs wrote `type` (transformers reads both, in this order).
 ROPE_TYPE_KEYS = ("rope_type", "type")
+# The RoPE kinds a family may build: transformers' names for no scaling, linear scaling and Llama 3.1's scaling. Each
+# is a RopeSettings scaling of contracts 5.3 (none for default).
+DEFAULT_ROPE_KIND = "default"
+LINEAR_ROPE_KIND = "linear"
+LLAMA3_ROPE_KIND = "llama3"
+# The keys a rope_parameters object may hold besides its kind's own, whatever its kind: transformers 5.17.0's
+# _check_received_keys accepts these with every kind.
+ROPE_PARAMETERS_SHARED_KEYS = ROPE_TYPE_KEYS + (ROPE_THETA_KEY, "partial_rotary_factor")
+# Each kind's own keys, as transformers 5.17.0's validators name them (modeling_rope_utils, _validate_<kind>_rope_
+# parameters). A key no list holds is refused (RRS-M1005), never ignored: it would change the RoPE in transformers and
+# not here.
+ROPE_KIND_KEYS = {
+    DEFAULT_ROPE_KIND: (),
+    LINEAR_ROPE_KIND: ("factor",),
+    LLAMA3_ROPE_KIND: ("factor", "original_max_position_embeddings", "low_freq_factor", "high_freq_factor"),
+}
+# A partial rotary factor below one rotates only part of each head, which no RopeSettings expresses: only rotating it
+# whole is supported.
+FULL_ROTARY_FACTOR = 1.0
+# Each RopeSettings field but the base, with the key a RoPE object gives it under, in the order two layouts are
+# compared (check_same_rope): the kind first, so a message names the first real difference.
+ROPE_SETTING_KEYS = {
+    "scaling": "rope_type",
+    "factor": "factor",
+    "original_max_position": "original_max_position_embeddings",
+    "low_freq_factor": "low_freq_factor",
+    "high_freq_factor": "high_freq_factor",
+}
 
 # Each weight a decoder family's spec holds, by the config fields whose product is its size (check_weight_sizes).
 DECODER_WEIGHTS = {
@@ -328,17 +358,151 @@ def checked_head_dim(head_dim: int) -> int:
     return head_dim
 
 
-def read_rope_type(rope_scaling: dict) -> object:
-    """The kind a rope_scaling object names, as written (any JSON value but null). RRS-M1004 when it names none, or
-    when its rope_type and type disagree: transformers lets one overwrite the other, so the config contradicts itself
-    and neither is guessed at."""
-    kinds = [rope_scaling[key] for key in ROPE_TYPE_KEYS if key in rope_scaling]
+# ---- RoPE settings, in either layout ----
+
+
+def read_optional_rope_base(config: dict, key: str) -> float | None:
+    """A RoPE base (read_rope_base), or None when the key is missing or null."""
+    if config.get(key) is None:
+        return None
+    return read_rope_base(config, key)
+
+
+def read_rope_type(rope_object: dict, where: str = ROPE_SCALING_KEY) -> object:
+    """The kind a RoPE object names, as written (any JSON value but null). RRS-M1004 when it names none, or when its
+    rope_type and type disagree: transformers lets one overwrite the other, so the config contradicts itself and
+    neither is guessed at. `where` names the object in a message: rope_scaling, or rope_parameters or one of its
+    entries."""
+    kinds = [rope_object[key] for key in ROPE_TYPE_KEYS if key in rope_object]
     if len(kinds) == len(ROPE_TYPE_KEYS) and kinds[0] != kinds[1]:
         first, second = (shown_value(kind) for kind in kinds)
-        raise config_unreadable(f"rope_scaling's rope_type ({first}) and type ({second}) disagree")
+        raise config_unreadable(f"{where}'s rope_type ({first}) and type ({second}) disagree")
     if not kinds or kinds[0] is None:
-        raise config_unreadable("rope_scaling names no kind: it has no rope_type or type")
+        raise config_unreadable(f"{where} names no kind: it has no rope_type or type")
     return kinds[0]
+
+
+def rope_settings(base: float, kind: str, rope_object: dict, where: str) -> dict:
+    """The attention op's RopeSettings of a kind in ROPE_KIND_KEYS: `base`, and the scaling numbers `rope_object`
+    holds, each read with contracts 5.3's bounds (RRS-M1004) and named `<where>.<key>` in a message. The older
+    rope_scaling and a rope_parameters object hold them under the same keys, so both layouts are read here."""
+    if kind == DEFAULT_ROPE_KIND:
+        return {"base": base}
+    fields = named_fields(rope_object, where)
+    factor = read_rope_factor(fields, f"{where}.factor")
+    if kind == LINEAR_ROPE_KIND:
+        return {"base": base, "scaling": LINEAR_ROPE_KIND, "factor": factor}
+    return llama3_rope_settings(base, factor, fields, where)
+
+
+def llama3_rope_settings(base: float, factor: float, fields: dict, where: str) -> dict:
+    """Llama 3.1's scaling, every field required as transformers requires it. The low band's factor must be below the
+    high band's: the blend between them divides by their difference, so equal factors give NaN frequencies."""
+    low_freq_factor = read_rope_band_factor(fields, f"{where}.low_freq_factor")
+    high_freq_factor = read_rope_band_factor(fields, f"{where}.high_freq_factor")
+    if low_freq_factor >= high_freq_factor:
+        raise config_unreadable(
+            f"{where}.low_freq_factor ({low_freq_factor}) isn't below {where}.high_freq_factor ({high_freq_factor})"
+        )
+    return {
+        "base": base,
+        "scaling": LLAMA3_ROPE_KIND,
+        "factor": factor,
+        "original_max_position": read_integer(fields, f"{where}.original_max_position_embeddings"),
+        "low_freq_factor": low_freq_factor,
+        "high_freq_factor": high_freq_factor,
+    }
+
+
+def named_fields(rope_object: dict, where: str) -> dict:
+    """The object's fields under the names a message gives them, `<where>.<key>`, so the shared readers name each
+    field where it is (`rope_parameters.full_attention.factor`)."""
+    fields = {}
+    for key, value in rope_object.items():
+        fields[f"{where}.{key}"] = value
+    return fields
+
+
+def read_rope_parameters_entry(
+    rope_object: object,
+    where: str,
+    kinds: tuple[str, ...],
+    fallback_base: float | None,
+    family_name: str,
+    model_name: str,
+) -> dict:
+    """One RoPE object of the rope_parameters layout (the whole of it for Llama, one layer type's for Gemma 3) as
+    RopeSettings. Its kind must be one of `kinds` and each of its keys one that kind has (ROPE_PARAMETERS_SHARED_KEYS
+    and ROPE_KIND_KEYS): anything else is the family's RRS-M1005, never ignored. Without a rope_theta of its own its
+    base is `fallback_base` (the older field the family names, or its default, as transformers fills it); with
+    neither it is RRS-M1004."""
+    if not isinstance(rope_object, dict):
+        raise config_unreadable(f"{where} is {kind_name(rope_object)}, not an object")
+    kind = read_rope_type(rope_object, where)
+    if kind not in kinds:
+        raise unsupported(family_name, f"the RoPE type {shown_value(kind)} in {where}", model_name)
+    check_rope_parameters_keys(rope_object, kind, where, family_name, model_name)
+    check_full_rotation(rope_object, where, family_name, model_name)
+    base = read_optional_rope_base(named_fields(rope_object, where), f"{where}.{ROPE_THETA_KEY}")
+    if base is None:
+        base = fallback_base
+    if base is None:
+        raise config_unreadable(f"it has no {where}.{ROPE_THETA_KEY}")
+    return rope_settings(base, kind, rope_object, where)
+
+
+def check_rope_parameters_keys(rope_object: dict, kind: str, where: str, family_name: str, model_name: str) -> None:
+    """RRS-M1005 for a key a rope_parameters object of this kind doesn't have, named in a message as written."""
+    known_keys = ROPE_PARAMETERS_SHARED_KEYS + ROPE_KIND_KEYS[kind]
+    for key in sorted(rope_object):
+        if key not in known_keys:
+            feature = f"the key {shown_text(key)} in {where}, which a {kind} RoPE doesn't have"
+            raise unsupported(family_name, feature, model_name)
+
+
+def check_full_rotation(rope_object: dict, where: str, family_name: str, model_name: str) -> None:
+    """A partial_rotary_factor may be missing, null or FULL_ROTARY_FACTOR. Another number in range is RRS-M1005 (part
+    of each head rotated); anything that isn't a number above zero RRS-M1004."""
+    value = rope_object.get("partial_rotary_factor")
+    if value is None:
+        return
+    key = f"{where}.partial_rotary_factor"
+    if positive_number(key, value) != FULL_ROTARY_FACTOR:
+        raise unsupported(family_name, f"{key} {shown_number(value)}, not {FULL_ROTARY_FACTOR}", model_name)
+
+
+def check_same_rope_base(older_key: str, older_base: float | None, newer_key: str, newer_base: float) -> None:
+    """RRS-M1004 when the older layout's base, if the config gives one, isn't the newer layout's."""
+    if older_base is not None and older_base != newer_base:
+        raise layouts_disagree(older_key, shown_number(older_base), newer_key, shown_number(newer_base))
+
+
+def check_same_rope(older: dict, older_where: str, newer: dict, newer_where: str) -> None:
+    """RRS-M1004 naming the first RopeSettings field (ROPE_SETTING_KEYS, the kind first) in which the older layout's
+    settings differ from the newer's. The bases are compared on their own (check_same_rope_base)."""
+    for setting, key in ROPE_SETTING_KEYS.items():
+        older_value = older.get(setting, DEFAULT_ROPE_KIND)
+        newer_value = newer.get(setting, DEFAULT_ROPE_KIND)
+        if older_value != newer_value:
+            raise layouts_disagree(
+                f"{older_where}.{key}", shown_setting(older_value), f"{newer_where}.{key}", shown_setting(newer_value)
+            )
+
+
+def layouts_disagree(older_key: str, older_shown: str, newer_key: str, newer_shown: str) -> ModelError:
+    """RRS-M1004 for a config that gives a RoPE setting in both layouts with two values. transformers would let one
+    layout overwrite the other by rules that differ per field and per family, so neither is guessed at."""
+    return config_unreadable(
+        f"{older_key} is {older_shown} but {newer_key} is {newer_shown}: the older and the newer RoPE layout "
+        f"disagree, so keep only one of them"
+    )
+
+
+def shown_setting(value: object) -> str:
+    """A RopeSettings value as a message shows it: a kind escaped, a number as shown_number shows it."""
+    if isinstance(value, str):
+        return shown_text(value)
+    return shown_number(value)
 
 
 def read_spec_dtype(config: dict) -> str:

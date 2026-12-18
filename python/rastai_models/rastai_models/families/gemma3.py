@@ -18,7 +18,9 @@ The precision details that made the spike's fp32 bit-identical to the Hugging Fa
 - The softmax in float32, cast back (attention_kernel.py); RoPE inverse frequencies on the CPU in float32 and float32
   angles (blocks/rope.py); queries and keys normalized before they are rotated (blocks/attention.py).
 - Sliding layers rotate with rope_local_base_freq and no scaling; full layers with rope_theta and the config's linear
-  scaling (`read_layer_kinds`, `sliding_rope`, `full_rope` here).
+  scaling (`read_layer_kinds`, `sliding_rope`, `full_rope` here). transformers 5 writes the same settings as
+  rope_parameters, one object per layer type (`full_attention`, `sliding_attention`), read by `read_gemma3_rope`
+  (#343).
 - The feed-forward is gated with GELU's tanh approximation, `gelu_tanh` (blocks/basic_ops.py).
 """
 
@@ -29,15 +31,20 @@ from rastai_formats.generated.model import ModelSpec
 from rastai_models.errors import ModelError, shown_text
 from rastai_models.families import family
 from rastai_models.families.family import (
+    DEFAULT_ROPE_KIND,
     EMBEDDING_NODE,
     FINAL_NORM_NODE,
+    LINEAR_ROPE_KIND,
     MODEL_TYPE_KEY,
     RESIDUAL_BRANCH_INPUT,
-    ROPE_PARAMETERS_FEATURE,
     ROPE_PARAMETERS_KEY,
+    ROPE_SCALING_KEY,
+    ROPE_THETA_KEY,
     UNNAMED_MODEL,
     Family,
     check_decoder_weight_sizes,
+    check_same_rope,
+    check_same_rope_base,
     checked_head_dim,
     config_unreadable,
     decoder_graph,
@@ -45,18 +52,22 @@ from rastai_models.families.family import (
     hf_parameter_name,
     kind_name,
     model_spec_document,
+    named_fields,
     node,
     read_integer,
     read_layer_count,
     read_optional_bool,
     read_optional_object,
     read_optional_positive_number,
+    read_optional_rope_base,
     read_positive_number,
+    read_present,
     read_rope_base,
-    read_rope_factor,
+    read_rope_parameters_entry,
     read_rope_type,
     read_spec_dtype,
     read_string,
+    rope_settings,
     shown_value,
     validated_spec,
 )
@@ -69,7 +80,13 @@ MULTIMODAL_MODEL_TYPE = "gemma3"
 SUPPORTED_ACTIVATION = "gelu_pytorch_tanh"
 SLIDING_ATTENTION = "sliding_attention"
 FULL_ATTENTION = "full_attention"
-LINEAR_ROPE_SCALING = "linear"
+# The older layout's base of the sliding layers; rope_theta is the full layers'.
+SLIDING_ROPE_BASE_KEY = "rope_local_base_freq"
+# The RoPE kinds each layer type may have: Gemma 3 scales its full layers linearly (or not at all) and never its
+# sliding ones. The older rope_scaling applies to the full layers and may only be linear.
+FULL_ROPE_KINDS = (DEFAULT_ROPE_KIND, LINEAR_ROPE_KIND)
+SLIDING_ROPE_KINDS = (DEFAULT_ROPE_KIND,)
+ROPE_SCALING_KINDS = (LINEAR_ROPE_KIND,)
 # The query and key norms of the attention op have no epsilon attribute, so they use the rms_norm default, Gemma 3's
 # 1e-6 (contracts 5.3). A config with another epsilon would normalize them differently from its other norms.
 SUPPORTED_NORM_EPSILON = 1e-6
@@ -163,6 +180,7 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
             f"num_key_value_heads ({kv_head_count}) doesn't divide num_attention_heads ({head_count})"
         )
     head_dim = checked_head_dim(read_integer(config, "head_dim"))
+    rope = read_gemma3_rope(config, model_name)
     gemma3_config = Gemma3Config(
         vocab_size=read_integer(config, "vocab_size"),
         hidden_size=read_integer(config, "hidden_size"),
@@ -173,9 +191,9 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
         head_dim=head_dim,
         layer_kinds=read_layer_kinds(config, layer_count, model_name),
         sliding_window=read_integer(config, "sliding_window"),
-        full_rope_base=read_rope_base(config, "rope_theta"),
-        sliding_rope_base=read_rope_base(config, "rope_local_base_freq"),
-        full_rope_linear_factor=read_linear_rope_factor(config, model_name),
+        full_rope_base=rope.full["base"],
+        sliding_rope_base=rope.sliding["base"],
+        full_rope_linear_factor=rope.full.get("factor"),
         score_scale=read_score_scale(config),
         norm_epsilon=read_positive_number(config, "rms_norm_eps"),
         final_softcap=read_optional_positive_number(config, "final_logit_softcapping"),
@@ -202,16 +220,13 @@ def read_score_scale(config: dict) -> float:
 
 def check_supported(config: dict, model_name: str) -> None:
     """Refuses the variants this family can't build (RRS-M1005): the spike's check_supported, plus the multimodal
-    config, untied embeddings, another norm epsilon, bidirectional attention (EmbeddingGemma) and the transformers 5
-    rope_parameters layout."""
+    config, untied embeddings, another norm epsilon and bidirectional attention (EmbeddingGemma). RoPE variants are
+    refused where the RoPE is read (read_gemma3_rope)."""
     model_type = config.get(MODEL_TYPE_KEY)
     if model_type == MULTIMODAL_MODEL_TYPE:
         raise unsupported(
             "an image encoder (model_type gemma3); only the text model, gemma3_text, is built", model_name
         )
-    # A config with rope_parameters and no rope_theta is valid, just newer: "no rope_theta" would call it damaged.
-    if config.get("rope_theta") is None and ROPE_PARAMETERS_KEY in config:
-        raise unsupported(ROPE_PARAMETERS_FEATURE, model_name)
     activation = read_string(config, "hidden_activation")
     if activation != SUPPORTED_ACTIVATION:
         raise unsupported(f"the activation {shown_text(activation)}", model_name)
@@ -260,15 +275,81 @@ def listed_layer_kinds(layer_types: object, layer_count: int, model_name: str) -
     return tuple(layer_types)
 
 
-def read_linear_rope_factor(config: dict, model_name: str) -> float | None:
-    """The full layers' linear RoPE factor, or None without rope_scaling. Only linear scaling is Gemma 3's."""
-    rope_scaling = read_optional_object(config, "rope_scaling")
+@dataclass(frozen=True)
+class Gemma3Rope:
+    """The RopeSettings of each layer type (contracts 5.3), whichever layout they were read from."""
+
+    full: dict
+    sliding: dict
+
+
+def read_gemma3_rope(config: dict, model_name: str) -> Gemma3Rope:
+    """Each layer type's RoPE: from transformers 5's rope_parameters when the config has it, else from the older
+    rope_theta, rope_local_base_freq and rope_scaling (read_older_rope)."""
+    if config.get(ROPE_PARAMETERS_KEY) is None:
+        return read_older_rope(config, model_name)
+    return read_layered_rope(config, model_name)
+
+
+def read_older_rope(config: dict, model_name: str) -> Gemma3Rope:
+    """Full layers rotate with rope_theta and rope_scaling's linear factor, sliding ones with rope_local_base_freq;
+    both bases are required."""
+    full = read_full_rope_scaling(config, read_rope_base(config, ROPE_THETA_KEY), model_name)
+    sliding = {"base": read_rope_base(config, SLIDING_ROPE_BASE_KEY)}
+    return Gemma3Rope(full=full, sliding=sliding)
+
+
+def read_full_rope_scaling(config: dict, base: float, model_name: str) -> dict:
+    """The full layers' RopeSettings in the older layout: `base`, and rope_scaling's linear factor when it has one.
+    Only linear scaling is Gemma 3's."""
+    rope_scaling = read_optional_object(config, ROPE_SCALING_KEY)
     if rope_scaling is None:
-        return None
+        return {"base": base}
     rope_type = read_rope_type(rope_scaling)
-    if rope_type != LINEAR_ROPE_SCALING:
+    if rope_type not in ROPE_SCALING_KINDS:
         raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
-    return read_rope_factor(rope_scaling, "factor")
+    return rope_settings(base, rope_type, rope_scaling, ROPE_SCALING_KEY)
+
+
+def read_layered_rope(config: dict, model_name: str) -> Gemma3Rope:
+    """rope_parameters as transformers 5 writes it for Gemma 3: one RoPE object per layer type, under
+    `full_attention` and `sliding_attention`, both required. An entry under another name is RRS-M1005 (a layer type
+    this family doesn't build, or a single object for every layer, which isn't Gemma 3's). Each entry is read
+    strictly (read_rope_parameters_entry); its base falls back on the older field of its layer type, as in
+    transformers, and an older field the config also gives must agree with it (RRS-M1004)."""
+    rope_parameters = read_optional_object(config, ROPE_PARAMETERS_KEY)
+    for key in sorted(rope_parameters):
+        if key not in (FULL_ATTENTION, SLIDING_ATTENTION):
+            feature = (
+                f"the entry {shown_text(key)} in {ROPE_PARAMETERS_KEY}, where it reads only {FULL_ATTENTION} and "
+                f"{SLIDING_ATTENTION}"
+            )
+            raise unsupported(feature, model_name)
+    older_full_base = read_optional_rope_base(config, ROPE_THETA_KEY)
+    older_sliding_base = read_optional_rope_base(config, SLIDING_ROPE_BASE_KEY)
+    full = read_layer_type_rope(rope_parameters, FULL_ATTENTION, FULL_ROPE_KINDS, older_full_base, model_name)
+    sliding = read_layer_type_rope(
+        rope_parameters, SLIDING_ATTENTION, SLIDING_ROPE_KINDS, older_sliding_base, model_name
+    )
+    full_where = f"{ROPE_PARAMETERS_KEY}.{FULL_ATTENTION}"
+    sliding_where = f"{ROPE_PARAMETERS_KEY}.{SLIDING_ATTENTION}"
+    check_same_rope_base(ROPE_THETA_KEY, older_full_base, f"{full_where}.{ROPE_THETA_KEY}", full["base"])
+    check_same_rope_base(
+        SLIDING_ROPE_BASE_KEY, older_sliding_base, f"{sliding_where}.{ROPE_THETA_KEY}", sliding["base"]
+    )
+    if config.get(ROPE_SCALING_KEY) is not None:
+        older_full = read_full_rope_scaling(config, full["base"], model_name)
+        check_same_rope(older_full, ROPE_SCALING_KEY, full, full_where)
+    return Gemma3Rope(full=full, sliding=sliding)
+
+
+def read_layer_type_rope(
+    rope_parameters: dict, layer_type: str, kinds: tuple[str, ...], fallback_base: float | None, model_name: str
+) -> dict:
+    """One layer type's entry of rope_parameters, required (RRS-M1004 when missing or null)."""
+    where = f"{ROPE_PARAMETERS_KEY}.{layer_type}"
+    rope_object = read_present(named_fields(rope_parameters, ROPE_PARAMETERS_KEY), where)
+    return read_rope_parameters_entry(rope_object, where, kinds, fallback_base, FAMILY_NAME, model_name)
 
 
 # ---- the ModelSpec ----

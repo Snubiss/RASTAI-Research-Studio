@@ -63,6 +63,8 @@ CONFIG_NAMES = ("llama2", "llama3_2")
 LLAMA2 = "llama2"
 LLAMA3_2 = "llama3_2"
 CONFIG_FILE = "config.json"
+# Beside each tiny config, the same config as transformers 5.17.0's save_pretrained writes it (#343).
+ROPE_PARAMETERS_FOLDER = "rope_parameters"
 COUNTS_FILE = "expected_counts.json"
 SEED = 63
 BATCH_SIZE = 2
@@ -842,7 +844,6 @@ def llama3_scaling_without(key: str) -> dict:
         ({"rope_scaling": {"rope_type": "yarn", "factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": "longrope", "factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": 3}}, UNSUPPORTED_CODE),
-        ({"rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}}, UNSUPPORTED_CODE),
     ],
 )
 def test_a_config_the_family_cant_build_gives_its_code(fixtures_folder, config_name, changes, code) -> None:
@@ -977,18 +978,198 @@ def test_heads_that_dont_split_the_hidden_size_without_a_head_dim_are_a_variant(
     assert "head_dim" in raised.value.message
 
 
-def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fixtures_folder) -> None:
-    config = tiny_config(fixtures_folder, LLAMA3_2)
-    for key in ("rope_theta", "rope_scaling"):
-        del config[key]
-    config["rope_parameters"] = dict(LLAMA3_SCALING, rope_theta=500000.0)
+# ---- the transformers 5 rope_parameters layout (#343) ----
+
+
+# Changes that make either saved rope_parameters a linear one: the llama3 keys removed (a change to None removes it).
+LINEAR_ONLY = {
+    "rope_type": "linear",
+    "factor": 4.0,
+    "low_freq_factor": None,
+    "high_freq_factor": None,
+    "original_max_position_embeddings": None,
+}
+
+
+def saved_config(fixtures_folder: Path, config_name: str, **changes) -> dict:
+    """The tiny config as transformers 5.17.0's save_pretrained writes it (rope_parameters, dtype, no rope_theta or
+    rope_scaling): fixtures/models/llama/<name>/rope_parameters/config.json, which tests/parity checks against the
+    library itself."""
+    path = fixtures_folder / LLAMA_FIXTURES / config_name / ROPE_PARAMETERS_FOLDER / CONFIG_FILE
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.update(changes)
+    return config
+
+
+def saved_rope_parameters(fixtures_folder: Path, config_name: str, **changes) -> dict:
+    """The saved config's rope_parameters with `changes` applied; a change to None removes the key."""
+    rope_parameters = dict(saved_config(fixtures_folder, config_name)["rope_parameters"])
+    for key, value in changes.items():
+        if value is None:
+            rope_parameters.pop(key, None)
+        else:
+            rope_parameters[key] = value
+    return rope_parameters
+
+
+def spec_rope(spec) -> dict:
+    return body_attributes(spec, "attention")["rope"]
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_the_saved_config_builds_the_spec_of_the_older_layout(fixtures_folder, config_name) -> None:
+    """The same model from either layout: the whole spec, its dtype default (the saved config's dtype, Llama 2's
+    float16, where the older one wrote torch_dtype) and its RoPE settings included."""
+    older = LlamaFamily().build_spec(tiny_config(fixtures_folder, config_name))
+    newer = LlamaFamily().build_spec(saved_config(fixtures_folder, config_name))
+    assert model_spec_to_json(newer) == model_spec_to_json(older)
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+@pytest.mark.parametrize(
+    ("rope_changes", "code"),
+    [
+        # Not an object, or one that names no kind or two kinds that disagree: unreadable.
+        ("default", CONFIG_UNREADABLE_CODE),
+        ({"rope_type": None}, CONFIG_UNREADABLE_CODE),
+        ({"type": "linear", "rope_type": "default"}, CONFIG_UNREADABLE_CODE),
+        # A base or factor of the wrong kind or out of contracts 5.3's range, or a linear one without its factor.
+        ({"rope_theta": "500000"}, CONFIG_UNREADABLE_CODE),
+        ({"rope_theta": 9.99e-7}, CONFIG_UNREADABLE_CODE),
+        (dict(LINEAR_ONLY, factor=0), CONFIG_UNREADABLE_CODE),
+        (dict(LINEAR_ONLY, factor=None), CONFIG_UNREADABLE_CODE),
+        ({"partial_rotary_factor": "1"}, CONFIG_UNREADABLE_CODE),
+        ({"partial_rotary_factor": 0}, CONFIG_UNREADABLE_CODE),
+        # A kind the family doesn't build, a key no kind has, a key of another kind, a part of each head rotated.
+        ({"rope_type": "yarn"}, UNSUPPORTED_CODE),
+        ({"rope_type": "dynamic", "factor": 2.0}, UNSUPPORTED_CODE),
+        ({"rope_type": 3}, UNSUPPORTED_CODE),
+        ({"beta_fast": 32.0}, UNSUPPORTED_CODE),
+        ({"mrope_section": [8, 8]}, UNSUPPORTED_CODE),
+        ({"partial_rotary_factor": 0.5}, UNSUPPORTED_CODE),
+        # One entry per layer type is Gemma 3's layout, not Llama's.
+        ({"full_attention": {"rope_type": "default", "rope_theta": 10000.0}}, UNSUPPORTED_CODE),
+    ],
+)
+def test_a_rope_parameters_the_family_cant_read_gives_its_code(fixtures_folder, config_name, rope_changes, code):
+    if isinstance(rope_changes, dict):
+        rope_parameters = saved_rope_parameters(fixtures_folder, config_name, **rope_changes)
+    else:
+        rope_parameters = rope_changes
     with pytest.raises(ModelError) as raised:
-        LlamaFamily().build_spec(config, "'tiny'")
+        LlamaFamily().build_spec(saved_config(fixtures_folder, config_name, rope_parameters=rope_parameters))
+    assert raised.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("rope_changes", "code"),
+    [
+        ({"factor": "32"}, CONFIG_UNREADABLE_CODE),
+        ({"low_freq_factor": None}, CONFIG_UNREADABLE_CODE),
+        ({"high_freq_factor": None}, CONFIG_UNREADABLE_CODE),
+        ({"original_max_position_embeddings": None}, CONFIG_UNREADABLE_CODE),
+        ({"original_max_position_embeddings": 8192.0}, CONFIG_UNREADABLE_CODE),
+        ({"low_freq_factor": 4.0}, CONFIG_UNREADABLE_CODE),
+        ({"high_freq_factor": 1.000001e6}, CONFIG_UNREADABLE_CODE),
+        ({"rope_type": "default"}, UNSUPPORTED_CODE),  # a default RoPE has no factor
+        ({"attention_factor": 1.0}, UNSUPPORTED_CODE),
+    ],
+)
+def test_a_llama3_rope_parameters_is_read_as_strictly_as_rope_scaling(fixtures_folder, rope_changes, code) -> None:
+    rope_parameters = saved_rope_parameters(fixtures_folder, LLAMA3_2, **rope_changes)
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(saved_config(fixtures_folder, LLAMA3_2, rope_parameters=rope_parameters))
+    assert raised.value.code == code
+
+
+def test_an_unknown_rope_parameters_key_is_named_and_refused_as_a_variant(fixtures_folder) -> None:
+    rope_parameters = saved_rope_parameters(fixtures_folder, LLAMA3_2, beta_fast=32.0)
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(saved_config(fixtures_folder, LLAMA3_2, rope_parameters=rope_parameters), "'tiny'")
     assert raised.value.code == UNSUPPORTED_CODE
     assert raised.value.message == (
-        "'tiny' is a llama model with RoPE settings in the newer rope_parameters layout (transformers 5), "
+        "'tiny' is a llama model with the key 'beta_fast' in rope_parameters, which a llama3 RoPE doesn't have, "
         "which Rastai's llama family doesn't support."
     )
+
+
+@pytest.mark.parametrize(
+    ("rope_parameters", "expected_rope"),
+    [
+        ({"rope_type": "default", "rope_theta": 20000.0}, {"base": 20000.0}),
+        (
+            {"type": "linear", "rope_theta": 20000.0, "factor": 4.0},
+            {"base": 20000.0, "scaling": "linear", "factor": 4.0},
+        ),
+        ({"rope_type": "default", "rope_theta": 20000.0, "partial_rotary_factor": 1.0}, {"base": 20000.0}),
+        # Without a rope_theta of its own, LlamaConfig's default base, as transformers fills it.
+        ({"rope_type": "default"}, {"base": 10000.0}),
+    ],
+)
+def test_each_kind_of_rope_parameters_builds_its_settings(fixtures_folder, rope_parameters, expected_rope) -> None:
+    spec = LlamaFamily().build_spec(saved_config(fixtures_folder, LLAMA2, rope_parameters=rope_parameters))
+    assert spec_rope(spec) == expected_rope
+
+
+def test_a_rope_parameters_without_a_base_takes_the_older_rope_theta(fixtures_folder) -> None:
+    config = saved_config(fixtures_folder, LLAMA2, rope_theta=20000.0, rope_parameters={"rope_type": "default"})
+    assert spec_rope(LlamaFamily().build_spec(config)) == {"base": 20000.0}
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_both_layouts_that_agree_build_the_same_spec(fixtures_folder, config_name) -> None:
+    """A config that gives the older fields beside rope_parameters, with the same values, builds; transformers 4's
+    configs written by hand or by an older tool look like this."""
+    older = tiny_config(fixtures_folder, config_name)
+    both = dict(older, rope_parameters=saved_config(fixtures_folder, config_name)["rope_parameters"])
+    assert model_spec_to_json(LlamaFamily().build_spec(both)) == model_spec_to_json(LlamaFamily().build_spec(older))
+
+
+@pytest.mark.parametrize(
+    ("config_name", "older_fields", "message"),
+    [
+        (
+            LLAMA2,
+            {"rope_theta": 20000.0},
+            "rope_theta is 20000.0 but rope_parameters.rope_theta is 10000.0",
+        ),
+        (
+            LLAMA2,
+            {"rope_scaling": {"rope_type": "linear", "factor": 4.0}},
+            "rope_scaling.rope_type is 'linear' but rope_parameters.rope_type is 'default'",
+        ),
+        (
+            LLAMA3_2,
+            {"rope_scaling": dict(LLAMA3_SCALING, factor=8.0)},
+            "rope_scaling.factor is 8.0 but rope_parameters.factor is 32.0",
+        ),
+        (
+            LLAMA3_2,
+            {"rope_scaling": dict(LLAMA3_SCALING, original_max_position_embeddings=4096)},
+            "rope_scaling.original_max_position_embeddings is 4096 but "
+            "rope_parameters.original_max_position_embeddings is 8192",
+        ),
+        (
+            LLAMA3_2,
+            {"rope_scaling": {"rope_type": "default"}},
+            "rope_scaling.rope_type is 'default' but rope_parameters.rope_type is 'llama3'",
+        ),
+    ],
+)
+def test_both_layouts_that_disagree_are_refused_naming_both_fields(fixtures_folder, config_name, older_fields, message):
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(saved_config(fixtures_folder, config_name, **older_fields))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert raised.value.message == (
+        f"The model configuration config.json can't be read: {message}: the older and the newer RoPE layout "
+        "disagree, so keep only one of them."
+    )
+
+
+def test_a_null_rope_parameters_reads_the_older_layout(fixtures_folder) -> None:
+    config = changed_config(fixtures_folder, LLAMA3_2, rope_parameters=None)
+    older = LlamaFamily().build_spec(tiny_config(fixtures_folder, LLAMA3_2))
+    assert model_spec_to_json(LlamaFamily().build_spec(config)) == model_spec_to_json(older)
 
 
 def test_load_model_names_the_folder_in_an_unsupported_variant(tmp_path, fixtures_folder) -> None:
