@@ -53,6 +53,14 @@ MAX_LAYER_COUNT = 1024
 # constant reaches Python from there, so it is mirrored here to refuse the config field by name (RRS-M1004) before a
 # spec is built. tests/test_families.py checks the two agree.
 MAX_HEAD_DIM = 4096
+# Contracts 5.3's RoPE ranges, mirrored from crates/rastai-formats/src/documents/model_ops.rs (MIN_ROPE_BASE,
+# MIN_ROPE_FACTOR, MIN_ROPE_BAND_NUMBER, MAX_ROPE_BAND_NUMBER) so a config field outside them is refused by name
+# (RRS-M1004) before a spec is built. A base below 1 or a factor below 1 can overflow a frequency; a band factor is a
+# divisor of the llama3 blend.
+MIN_ROPE_BASE = 1.0
+MIN_ROPE_FACTOR = 1.0
+MIN_ROPE_BAND_FACTOR = 1e-6
+MAX_ROPE_BAND_FACTOR = 1e6
 # A Hugging Face config names its weights' dtype under torch_dtype (or dtype, transformers 5); the spec's defaults
 # keep it as a number format. Anything else is bf16, the dtype the decoder families publish their weights in.
 CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
@@ -238,6 +246,30 @@ def read_layer_count(config: dict) -> int:
     if layer_count > MAX_LAYER_COUNT:
         raise config_unreadable(f"num_hidden_layers is {layer_count}, more than the {MAX_LAYER_COUNT} layers allowed")
     return layer_count
+
+
+def read_rope_base(config: dict, key: str) -> float:
+    """A RoPE base: a number of at least MIN_ROPE_BASE (contracts 5.3). RRS-M1004 otherwise."""
+    return at_least(key, read_positive_number(config, key), MIN_ROPE_BASE)
+
+
+def read_rope_factor(config: dict, key: str) -> float:
+    """A RoPE scaling factor: a number of at least MIN_ROPE_FACTOR (contracts 5.3). RRS-M1004 otherwise."""
+    return at_least(key, read_positive_number(config, key), MIN_ROPE_FACTOR)
+
+
+def read_rope_band_factor(config: dict, key: str) -> float:
+    """A llama3 band factor: from MIN_ROPE_BAND_FACTOR to MAX_ROPE_BAND_FACTOR (contracts 5.3). RRS-M1004 otherwise."""
+    value = read_positive_number(config, key)
+    if value < MIN_ROPE_BAND_FACTOR or value > MAX_ROPE_BAND_FACTOR:
+        raise config_unreadable(f"{key} is {value}, outside {MIN_ROPE_BAND_FACTOR} to {MAX_ROPE_BAND_FACTOR}")
+    return value
+
+
+def at_least(key: str, value: float, minimum: float) -> float:
+    if value < minimum:
+        raise config_unreadable(f"{key} is {value}, below {minimum}")
+    return value
 
 
 def checked_head_dim(head_dim: int) -> int:
