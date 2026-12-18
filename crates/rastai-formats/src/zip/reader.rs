@@ -579,7 +579,7 @@ fn entry_name(bytes: &[u8]) -> Result<String, FormatsError> {
 /// Zip slip: a name is refused when it starts with `/`, contains a backslash (a separator on Windows), has a drive
 /// letter's colon in its first part, or has a `..` part. A name that stays inside the folder is still refused when
 /// it uses `..`, because readers disagree about what such a name lands on.
-fn check_entry_name(name: &str) -> Result<(), FormatsError> {
+pub(crate) fn check_entry_name(name: &str) -> Result<(), FormatsError> {
     if name.is_empty() || name.contains('\0') {
         return Err(malformed(REASON_NAME_EMPTY));
     }
