@@ -14,6 +14,10 @@ The node agent. It runs embedded in the daemon (its own tokio runtime, serving `
   is parsed, never trusted. A failure is a note (`RRS-H0002`), never an error that stops the node. Nothing here sets
   `HSA_OVERRIDE_GFX_VERSION` or picks an environment: that is `environments.rs` (M2-16), which never forces ROCm on
   an unsupported chip.
+- **uv runs only in `environments.rs`.** A fixed argument list, `env_clear` plus an allowlist, its own process group
+  (killed when the `EnsureEnvironment` call is dropped, or by the next ensure from the sync record after a kill -9),
+  untrusted output read a bounded line at a time, the disk check before uv and the `.rastai-ready` marker written
+  last. A folder without the marker is never a job's environment. The tests use a stand-in uv (`tests/environments.rs`).
 - **Locks are short.** Each table in `NodeState` has its own `std::sync::Mutex`, taken by a small function that
   copies or changes and lets go; never across an `.await`.
 - **The edge turns errors into diagnostics.** Library functions return `NodeError`; the tonic service puts a refusal

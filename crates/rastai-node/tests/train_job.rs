@@ -20,6 +20,7 @@ mod on_linux {
 
     use rastai_core::ids::{IdPrefix, new_id};
     use rastai_core::paths::{DataPaths, run_dir, run_events_log_path};
+    use rastai_node::environments::production_environment_options;
     use rastai_node::error::NodeError;
     use rastai_node::jobs::download_job::production_download_job_options;
     use rastai_node::jobs::supervisor::{JobEnvironment, JobOptions};
@@ -103,6 +104,7 @@ mod on_linux {
                 folder: environment_folder,
             }],
             downloads: production_download_job_options(),
+            uv_environments: production_environment_options(),
         };
         let (node, client) = start_node(options).await;
         TrainNode {

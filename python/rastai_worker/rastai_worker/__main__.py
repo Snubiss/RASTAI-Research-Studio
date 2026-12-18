@@ -5,7 +5,8 @@ A thin main: parse the command line, then run the mode. The exit code is the job
 
 import sys
 
-from rastai_worker.arguments import MODE_PLUGIN, USAGE, parse_arguments
+from rastai_worker.arguments import MODE_CHECK, MODE_PLUGIN, USAGE, parse_arguments
+from rastai_worker.check import run_check
 from rastai_worker.diagnostics import error_line, print_diagnostic_line
 from rastai_worker.errors import WorkerError
 from rastai_worker.exit_codes import EXIT_BAD_LAUNCH
@@ -20,6 +21,8 @@ def main(argv: list[str]) -> int:
         print(USAGE, file=sys.stderr)
         print_diagnostic_line(error_line(error))
         return EXIT_BAD_LAUNCH
+    if arguments.mode == MODE_CHECK:
+        return run_check()
     if arguments.mode == MODE_PLUGIN:
         return run_plugin_process(arguments.plugin_id, arguments.job_file)
     return run_job_process(arguments.job_file)

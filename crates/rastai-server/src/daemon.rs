@@ -232,8 +232,9 @@ pub async fn stop_embedded_node(mut node: EmbeddedNode) {
     }
 }
 
-/// The environments the embedded node runs jobs in, one per folder of `<data>/envs/`. uv environments replace this
-/// with M2-16; until then a developer links the cpu environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`).
+/// Named environments for the embedded node, one per folder of `<data>/envs/`: how a developer links the cpu
+/// environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`). The node prefers its own ready uv environment and never
+/// uses one of its uv folders without a marker from this list (environments.rs, M2-16).
 fn local_environments(paths: &DataPaths) -> Vec<JobEnvironment> {
     let Ok(entries) = std::fs::read_dir(environments_dir(paths)) else {
         return Vec::new();

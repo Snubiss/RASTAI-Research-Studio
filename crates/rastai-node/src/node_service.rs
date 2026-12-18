@@ -2,13 +2,13 @@
 //! (layout: rust-node-gateway-proto.md section 7.1). A refusal comes back as a `Diagnostic` in the response with
 //! gRPC status OK, because the call itself ran (contracts 4).
 //!
-//! The two streams run on a task of their own each, feeding a small channel that tonic drains: `WatchRunEvents`
-//! (run_events.rs) and `WatchLive` (live.rs). When the daemon drops a stream, the channel closes and its task ends.
+//! The three streams run on a task of their own each, feeding a small channel that tonic drains: `WatchRunEvents`
+//! (run_events.rs), `WatchLive` (live.rs) and `EnsureEnvironment` (environments.rs). When the daemon drops a stream,
+//! the channel closes and its task ends; an environment sync ends with it, its uv killed.
 
 use std::sync::Arc;
 
 use rastai_core::wire::diagnostic_to_proto;
-use rastai_diag::diagnostic::diagnostic;
 use rastai_proto::events::v1::EventRecord;
 use rastai_proto::node::v1::node_service_server::NodeService;
 use rastai_proto::node::v1::{
@@ -18,10 +18,12 @@ use rastai_proto::node::v1::{
 };
 use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
+use tonic::codegen::tokio_stream::StreamExt;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
-use tonic::codegen::tokio_stream::{StreamExt, once};
 use tonic::{Request, Response, Status};
 
+use crate::environments::ensure_environment;
+use crate::error::{NodeError, node_error_diagnostic};
 use crate::handshake::answer_handshake;
 use crate::jobs::supervisor::{list_jobs, signal_job, start_job};
 use crate::live::watch_live;
@@ -31,11 +33,6 @@ use crate::run_events::watch_run_events;
 /// How many records or events a stream holds before its task waits for the daemon to read. The file is the buffer for
 /// records, and the live queues for events, so this only smooths the hand-over.
 const STREAM_CHANNEL_CAPACITY: usize = 64;
-/// The environment sync arrives with M2-16. Until then the node answers with the area's "not available yet" code
-/// (catalog/README.md), as a Diagnostic in the stream, not as a gRPC error (contracts 4).
-const ENVIRONMENT_NOT_AVAILABLE_CODE: &str = "RRS-H0003";
-/// The command the stream's "not available yet" message names.
-const ENSURE_ENVIRONMENT_CALL: &str = "system.env.install";
 
 /// The NodeService server's handle on the node's state.
 pub(crate) struct NodeServiceHandler {
@@ -112,21 +109,78 @@ impl NodeService for NodeServiceHandler {
         &self,
         request: Request<EnsureEnvironmentRequest>,
     ) -> Result<Response<Self::EnsureEnvironmentStream>, Status> {
-        let environment_id = request.into_inner().environment_id;
-        let refusal = diagnostic(
-            ENVIRONMENT_NOT_AVAILABLE_CODE,
-            &[("command_id", ENSURE_ENVIRONMENT_CALL)],
-        );
-        let progress = EnvironmentProgress {
-            environment_id,
-            state: String::new(),
-            fraction: 0.0,
-            message: String::new(),
-            diagnostic: Some(diagnostic_to_proto(&refusal)),
-        };
-        let event = EnsureEnvironmentEvent {
-            payload: Some(ensure_environment_event::Payload::Progress(progress)),
-        };
-        Ok(Response::new(Box::pin(once(Ok(event)))))
+        let message = request.into_inner();
+        let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            stream_environment(&state, message, sender).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver).map(Ok))))
+    }
+}
+
+/// Runs `ensure_environment` and forwards its progress, then the info or the failure, onto the stream. When the
+/// daemon drops the stream the ensure is dropped with it, which kills a running uv (environments.rs).
+async fn stream_environment(
+    state: &NodeState,
+    request: EnsureEnvironmentRequest,
+    outgoing: mpsc::Sender<EnsureEnvironmentEvent>,
+) {
+    let environment_id = request.environment_id.clone();
+    let (progress_sender, mut progress) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let ensure = ensure_environment(state, request, progress_sender);
+    tokio::pin!(ensure);
+    let mut last_progress: Option<EnvironmentProgress> = None;
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut ensure => break outcome,
+            Some(item) = progress.recv() => {
+                last_progress = Some(item.clone());
+                if outgoing.send(progress_event(item)).await.is_err() {
+                    return;
+                }
+            }
+            _ = outgoing.closed() => return,
+        }
+    };
+    // Progress sent just before the ensure ended is still in the channel.
+    while let Ok(item) = progress.try_recv() {
+        last_progress = Some(item.clone());
+        if outgoing.send(progress_event(item)).await.is_err() {
+            return;
+        }
+    }
+    let last_event = match outcome {
+        Ok(info) => EnsureEnvironmentEvent {
+            payload: Some(ensure_environment_event::Payload::Info(info)),
+        },
+        Err(error) => progress_event(failure_progress(&environment_id, last_progress, &error)),
+    };
+    let _ = outgoing.send(last_event).await;
+}
+
+/// The stream's last item for a failure: the step that failed (the last one sent; empty for a refusal before any) with
+/// the error's diagnostic (contracts 4.4).
+fn failure_progress(
+    requested_environment_id: &str,
+    last_progress: Option<EnvironmentProgress>,
+    error: &NodeError,
+) -> EnvironmentProgress {
+    let (environment_id, step) = match last_progress {
+        Some(progress) => (progress.environment_id, progress.state),
+        None => (requested_environment_id.to_string(), String::new()),
+    };
+    EnvironmentProgress {
+        environment_id,
+        state: step,
+        fraction: 0.0,
+        message: String::new(),
+        diagnostic: Some(diagnostic_to_proto(&node_error_diagnostic(error))),
+    }
+}
+
+fn progress_event(progress: EnvironmentProgress) -> EnsureEnvironmentEvent {
+    EnsureEnvironmentEvent {
+        payload: Some(ensure_environment_event::Payload::Progress(progress)),
     }
 }
