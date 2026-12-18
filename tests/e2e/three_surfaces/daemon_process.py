@@ -24,9 +24,10 @@ PORT_VARIABLE = "RASTAI_DAEMON__PORT"
 ANY_FREE_PORT = "0"
 # Variables a developer's shell may hold that would point a surface at another daemon or another token.
 VARIABLES_TO_DROP = ("RASTAI_TOKEN", "RASTAI_URL", "RASTAI_DAEMON_SOCKET")
-# `<data>/envs/<environment_id>-<lock_hash12>/`: the embedded node runs jobs in the folders the daemon finds there
-# (a stand-in, not a synced uv environment; M2-16). The same stand-in as crates/rastai-server/tests/train_jobs.rs.
-ENVIRONMENT_FOLDER = "data/envs/cpu-000000000000"
+# A developer-named folder of `<data>/envs/`: the embedded node runs jobs in the folders the daemon finds there (a
+# stand-in, not a synced uv environment, so not uv-named: that would need its own `.rastai-ready`; M2-16). The same
+# stand-in as crates/rastai-server/tests/train_jobs.rs.
+ENVIRONMENT_FOLDER = "data/envs/cpu-dev"
 ENVIRONMENT_LAUNCHER_MODE = 0o755
 PORT_FILE = "runtime/daemon.port"
 OWNER_TOKEN_FILE = "config/auth/owner.token"

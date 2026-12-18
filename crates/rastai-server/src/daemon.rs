@@ -36,6 +36,7 @@ use rastai_core::settings::{
 };
 use rastai_diag::diagnostic::Diagnostic;
 use rastai_diag::logger::{LogLevel, LoggerSettings, init_logger, log_diagnostic, log_info, log_warn};
+use rastai_node::environments::is_usable_named_environment;
 use rastai_node::error::node_error_diagnostic;
 use rastai_node::handshake::pin_daemon_key;
 use rastai_node::hardware::system_hardware_sources;
@@ -232,9 +233,10 @@ pub async fn stop_embedded_node(mut node: EmbeddedNode) {
     }
 }
 
-/// Named environments for the embedded node, one per folder of `<data>/envs/`: how a developer links the cpu
-/// environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`). The node prefers its own ready uv environment and never
-/// uses one of its uv folders without a marker from this list (environments.rs, M2-16).
+/// Named environments for the embedded node, one per id from the folders of `<data>/envs/`: how a developer links the
+/// cpu environment there (`<data>/envs/cpu-dev` → `.dev/envs/cpu`). A folder is listed only when the node would use it
+/// (`is_usable_named_environment`, the node's one rule): a uv-named folder without its own marker isn't an environment,
+/// so it never hides a developer's folder of the same id. The node still prefers its own ready uv environment.
 fn local_environments(paths: &DataPaths) -> Vec<JobEnvironment> {
     let Ok(entries) = std::fs::read_dir(environments_dir(paths)) else {
         return Vec::new();
@@ -248,6 +250,9 @@ fn local_environments(paths: &DataPaths) -> Vec<JobEnvironment> {
         let Some(environment_id) = environment_id_of(&folder) else {
             continue;
         };
+        if !is_usable_named_environment(&folder) {
+            continue;
+        }
         if environments.iter().all(|known| known.environment_id != environment_id) {
             environments.push(JobEnvironment { environment_id, folder });
         }
@@ -472,6 +477,7 @@ fn listen_address(settings: &ResolvedSettings) -> IpAddr {
 mod tests {
     use super::*;
     use rastai_core::settings::{default_settings, resolve_settings};
+    use rastai_node::environments::READY_MARKER_FILE;
     use serde_json::json;
 
     fn settings_with(values: serde_json::Value) -> ResolvedSettings {
@@ -544,7 +550,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    // `<data>/envs/<environment_id>-<lock_hash12>/` (contracts 8.1): one environment per id, the first folder of it.
+    // `<data>/envs/<environment_id>-<lock_hash12>/` (contracts 8.1): one environment per id, the first folder of it the
+    // node would use. A uv-named folder counts only with its own marker, so an unmarked `cpu-<hash12>` that sorts first
+    // doesn't hide the developer's `cpu-dev`.
     #[test]
     fn each_environment_folder_names_its_environment() {
         let folder = temporary_folder("envs");
@@ -556,13 +564,30 @@ mod tests {
             runtime: folder.join("run"),
         };
         assert!(local_environments(&paths).is_empty(), "no envs folder, no environments");
-        for name in ["cpu-0123456789ab", "cpu-ffffffffffff", "cuda13-0123456789ab", "stray"] {
+        for name in [
+            "cpu-0123456789ab",
+            "cpu-dev",
+            "cuda13-0123456789ab",
+            "cuda13-ffffffffffff",
+            "stray",
+        ] {
             std::fs::create_dir_all(environments_dir(&paths).join(name)).unwrap_or_default();
         }
+        let marker = |lock_hash12: &str| {
+            format!(
+                r#"{{"format_version": 1, "lock_hash": "blake3:{lock_hash12}{}", "python_version": "3.12.3", "torch_version": "2.14.1", "backend": "cuda"}}"#,
+                "0".repeat(52)
+            )
+        };
+        let cuda13 = environments_dir(&paths).join("cuda13-0123456789ab");
+        std::fs::write(cuda13.join(READY_MARKER_FILE), marker("0123456789ab")).unwrap_or_default();
+        let other_lock = environments_dir(&paths).join("cuda13-ffffffffffff");
+        std::fs::write(other_lock.join(READY_MARKER_FILE), marker("0123456789ab")).unwrap_or_default();
         let environments = local_environments(&paths);
         let ids: Vec<&str> = environments.iter().map(|known| known.environment_id.as_str()).collect();
         assert_eq!(ids, ["cpu", "cuda13"]);
-        assert!(environments[0].folder.ends_with("cpu-0123456789ab"));
+        assert!(environments[0].folder.ends_with("cpu-dev"));
+        assert!(environments[1].folder.ends_with("cuda13-0123456789ab"));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

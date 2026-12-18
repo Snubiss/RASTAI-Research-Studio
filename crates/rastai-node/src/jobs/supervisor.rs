@@ -60,7 +60,7 @@ use tokio::process::Child;
 use tonic::transport::Channel;
 
 use crate::environments::{
-    EnvironmentOptions, is_uv_environment_folder, production_environment_options, ready_environment_folder,
+    EnvironmentOptions, is_usable_named_environment, production_environment_options, ready_environment_folder,
 };
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
@@ -661,20 +661,20 @@ fn new_job_token() -> Result<String, String> {
     Ok(hex.concat())
 }
 
-/// A ready uv environment's folder (one whose `.rastai-ready` holds the bundle's lock), else a named environment's.
-/// A named folder that is the node's own uv folder without a marker (a sync that failed or was killed) is never used.
+/// A ready uv environment's folder (one whose `.rastai-ready` holds the bundle's lock), else the first named folder
+/// of this id that is an environment at all: a folder named like a uv folder only with its own marker
+/// (`is_usable_named_environment`), so a folder a failed or killed sync left is never a job's environment.
 fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
     if let Some(folder) = ready_environment_folder(state, environment_id) {
         return Some(folder);
     }
-    let environments = &state.job_options.environments;
-    let found = environments
+    state
+        .job_options
+        .environments
         .iter()
-        .find(|environment| environment.environment_id == environment_id)?;
-    if is_uv_environment_folder(state, environment_id, &found.folder) {
-        return None;
-    }
-    Some(found.folder.clone())
+        .filter(|environment| environment.environment_id == environment_id)
+        .find(|environment| is_usable_named_environment(&environment.folder))
+        .map(|environment| environment.folder.clone())
 }
 
 // ---- Watching a running job ----

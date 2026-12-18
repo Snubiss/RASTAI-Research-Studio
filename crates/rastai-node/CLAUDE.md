@@ -17,7 +17,10 @@ The node agent. It runs embedded in the daemon (its own tokio runtime, serving `
 - **uv runs only in `environments.rs`.** A fixed argument list, `env_clear` plus an allowlist, its own process group
   (killed when the `EnsureEnvironment` call is dropped, or by the next ensure from the sync record after a kill -9),
   untrusted output read a bounded line at a time, the disk check before uv and the `.rastai-ready` marker written
-  last. A folder without the marker is never a job's environment. The tests use a stand-in uv (`tests/environments.rs`).
+  last. A folder without the marker is never a job's environment, and a uv-named folder (`<id>-<12 hex>`) is one only
+  with its own marker, whoever lists it (`is_usable_named_environment`, the one rule the daemon asks too). A sync
+  record's group is killed only when its pid is above 1, leads its group and isn't in the node's own group
+  (`leads_own_group`, as `recorded_process`). The tests use a stand-in uv (`tests/environments.rs`).
 - **Locks are short.** Each table in `NodeState` has its own `std::sync::Mutex`, taken by a small function that
   copies or changes and lets go; never across an `.await`.
 - **The edge turns errors into diagnostics.** Library functions return `NodeError`; the tonic service puts a refusal

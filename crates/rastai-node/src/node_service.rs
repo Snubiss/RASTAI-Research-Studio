@@ -119,8 +119,10 @@ impl NodeService for NodeServiceHandler {
     }
 }
 
-/// Runs `ensure_environment` and forwards its progress, then the info or the failure, onto the stream. When the
-/// daemon drops the stream the ensure is dropped with it, which kills a running uv (environments.rs).
+/// Runs `ensure_environment` and forwards its progress, then the info or the failure, onto the stream. The ensure is
+/// polled the whole time, also while an item waits for room on a slow daemon's stream, so uv's output keeps draining
+/// (environments.rs drops uv lines a full channel can't take). When the daemon drops the stream the ensure is dropped
+/// with it, which kills a running uv.
 async fn stream_environment(
     state: &NodeState,
     request: EnsureEnvironmentRequest,
@@ -131,19 +133,28 @@ async fn stream_environment(
     let ensure = ensure_environment(state, request, progress_sender);
     tokio::pin!(ensure);
     let mut last_progress: Option<EnvironmentProgress> = None;
+    let mut waiting: Option<EnvironmentProgress> = None;
     let outcome = loop {
         tokio::select! {
             outcome = &mut ensure => break outcome,
-            Some(item) = progress.recv() => {
-                last_progress = Some(item.clone());
-                if outgoing.send(progress_event(item)).await.is_err() {
+            Some(item) = progress.recv(), if waiting.is_none() => waiting = Some(item),
+            permit = outgoing.reserve(), if waiting.is_some() => {
+                let (Ok(permit), Some(item)) = (permit, waiting.take()) else {
                     return;
-                }
+                };
+                last_progress = Some(item.clone());
+                permit.send(progress_event(item));
             }
             _ = outgoing.closed() => return,
         }
     };
-    // Progress sent just before the ensure ended is still in the channel.
+    // An item that was waiting for room, and progress sent just before the ensure ended, are still to go.
+    if let Some(item) = waiting.take() {
+        last_progress = Some(item.clone());
+        if outgoing.send(progress_event(item)).await.is_err() {
+            return;
+        }
+    }
     while let Ok(item) = progress.try_recv() {
         last_progress = Some(item.clone());
         if outgoing.send(progress_event(item)).await.is_err() {

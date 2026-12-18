@@ -63,6 +63,8 @@ const NODE_PROCESS_TEST: &str = "node_process_for_environment_tests";
 const GFX_OVERRIDE: &str = "HSA_OVERRIDE_GFX_VERSION";
 /// A user's own uv setting, which must not reach the node's uv either.
 const USER_UV_SETTING: &str = "UV_INDEX_URL";
+/// What a waiting ensure is told (environments.rs).
+const WAITING_MESSAGE: &str = "waiting for another ensure of this environment";
 /// What the stand-in check prints by default: a CPU torch.
 const GOOD_CHECK_LINE: &str = r#"{"format_version": 1, "python_version": "3.12.3", "torch_version": "2.14.1+cpu", "backend": "cpu", "backend_version": "", "visible_devices": []}"#;
 
@@ -77,6 +79,14 @@ enum UvMode {
     /// Like Succeed, a second later, so a second call can arrive meanwhile.
     Slow,
     HashMismatch,
+    /// uv's error for a lock with no wheel for this platform (RRS-H2002).
+    WrongPlatform,
+    /// uv's error for a full disk (RRS-S3002).
+    DiskFull,
+    /// Like Stall, with a background child of its own (uv's grandchild of the node) that must die with the group.
+    StallWithChild,
+    /// Prints far more lines than a pipe, a channel and a stream window hold, then succeeds.
+    Chatty,
 }
 
 fn mode_word(mode: UvMode) -> &'static str {
@@ -85,6 +95,10 @@ fn mode_word(mode: UvMode) -> &'static str {
         UvMode::Stall => "stall",
         UvMode::Slow => "slow",
         UvMode::HashMismatch => "hash-mismatch",
+        UvMode::WrongPlatform => "wrong-platform",
+        UvMode::DiskFull => "disk-full",
+        UvMode::StallWithChild => "stall-with-child",
+        UvMode::Chatty => "chatty",
     }
 }
 
@@ -106,6 +120,7 @@ record='{folder}'
 echo "$*" >> "$record/uv-calls.txt"
 env > "$record/uv-env.txt"
 echo $$ > "$record/uv-pid.txt"
+pwd > "$record/uv-cwd.txt"
 mode=$(cat "$record/uv-mode")
 echo "Using CPython 3.12.3 interpreter at: /usr/bin/python3.12" >&2
 echo "Creating virtual environment at: $UV_PROJECT_ENVIRONMENT" >&2
@@ -116,9 +131,25 @@ case "$mode" in
     echo partial > "$UV_PROJECT_ENVIRONMENT/partial-wheel"
     echo "Downloading torch (870.1MiB)" >&2
     exec sleep 600 ;;
+  stall-with-child)
+    echo partial > "$UV_PROJECT_ENVIRONMENT/partial-wheel"
+    sleep 600 &
+    echo $! > "$record/uv-child-pid.txt"
+    echo "Downloading torch (870.1MiB)" >&2
+    exec sleep 600 ;;
   hash-mismatch)
     echo 'error: Hash mismatch for `torch==2.14.1+cpu`' >&2
     exit 2 ;;
+  wrong-platform)
+    echo 'error: Distribution `torch==2.14.1+cpu @ registry+https://download.pytorch.org/whl/cpu` can'"'"'t be installed because it doesn'"'"'t have a source distribution or wheel for the current platform' >&2
+    exit 1 ;;
+  disk-full)
+    echo partial > "$UV_PROJECT_ENVIRONMENT/partial-wheel"
+    echo "error: Failed to install: torch-2.14.1+cpu-cp312-cp312-linux_x86_64.whl (torch==2.14.1+cpu)" >&2
+    echo "  Caused by: failed to write to file: No space left on device (os error 28)" >&2
+    exit 2 ;;
+  chatty)
+    yes "Downloading part (1.0MiB)" | head -n 200000 >&2 ;;
   slow)
     sleep 1 ;;
 esac
@@ -128,6 +159,7 @@ echo "Prepared 53 packages in 33.1s" >&2
 cp "$record/fake-python" "$UV_PROJECT_ENVIRONMENT/bin/python"
 echo "Installed 53 packages in 1.2s" >&2
 echo " + torch==2.14.1+cpu" >&2
+touch "$record/uv-done"
 "#
     )
 }
@@ -140,6 +172,8 @@ fn fake_python_script(folder: &Path) -> String {
         r#"#!/bin/sh
 record='{folder}'
 echo "$*" >> "$record/check-calls.txt"
+pwd > "$record/check-cwd.txt"
+if [ -e "$record/check-sleeps" ]; then echo $$ > "$record/check-pid.txt"; exec sleep 600; fi
 if [ -e "$(dirname "$0")/../{READY_MARKER_FILE}" ]; then echo present >> "$record/marker-at-check.txt"; else echo absent >> "$record/marker-at-check.txt"; fi
 cat "$record/check-output"
 exit "$(cat "$record/check-exit")"
@@ -209,11 +243,11 @@ fn uv_variable(folder: &Path, name: &str) -> Option<String> {
 }
 
 fn uv_pid(folder: &Path) -> u32 {
-    fs::read_to_string(folder.join("uv-pid.txt"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    read_pid(&folder.join("uv-pid.txt"))
+}
+
+fn read_pid(path: &Path) -> u32 {
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
 }
 
 /// Whether `pid` still runs (an exited process nobody reaped yet doesn't).
@@ -403,6 +437,7 @@ async fn a_sync_streams_progress_writes_the_marker_after_the_check_and_is_reused
     assert_layout_variables(&folder, &info.path);
     let check_calls = fs::read_to_string(folder.join("check-calls.txt")).unwrap();
     assert_eq!(check_calls.trim(), "-I -m rastai_worker check");
+    assert_run_in_project(&folder, &project);
     assert_eq!(
         fs::read_to_string(folder.join("marker-at-check.txt")).unwrap().trim(),
         "absent"
@@ -419,6 +454,14 @@ async fn a_sync_streams_progress_writes_the_marker_after_the_check_and_is_reused
     assert_eq!(uv_calls(&folder).len(), 1, "a ready environment is reused without uv");
 }
 
+/// uv and the check run in the bundle's project folder, never wherever the node was started.
+fn assert_run_in_project(folder: &Path, project: &Path) {
+    let project_text = project.display().to_string();
+    for name in ["uv-cwd.txt", "check-cwd.txt"] {
+        assert_eq!(fs::read_to_string(folder.join(name)).unwrap().trim(), project_text);
+    }
+}
+
 /// Layout 7.6's variables, as the stand-in uv saw them.
 fn assert_layout_variables(folder: &Path, environment_path: &str) {
     let paths = test_paths(folder);
@@ -430,6 +473,10 @@ fn assert_layout_variables(folder: &Path, environment_path: &str) {
     );
     assert_eq!(uv_variable(folder, "UV_CACHE_DIR"), Some(cache));
     assert_eq!(uv_variable(folder, "UV_PYTHON").as_deref(), Some("3.12"));
+    assert_eq!(
+        uv_variable(folder, "UV_PYTHON_PREFERENCE").as_deref(),
+        Some("only-managed")
+    );
     assert_eq!(uv_variable(folder, "UV_PYTHON_INSTALL_DIR"), Some(python_installs));
     assert_eq!(uv_variable(folder, "UV_NO_CONFIG").as_deref(), Some("1"));
 }
@@ -489,6 +536,42 @@ async fn a_job_never_runs_in_a_folder_without_a_marker() {
     let started = node.client.start_job(job_spec()).await.unwrap().into_inner();
     let refusal = started.last_error.as_ref().map(|diagnostic| diagnostic.code.clone());
     assert_ne!(refusal.as_deref(), Some("RRS-N0004"), "{started:?}");
+}
+
+// B2 (review round 1): a named folder shaped like a uv folder, `cpu-<12 hex>`, without its own marker (one a sync of an
+// older bundle left, say) is no environment: the job is refused and its interpreter never runs. With its own marker it
+// is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_uv_named_folder_without_its_marker_never_runs_a_job() {
+    let mut node = start_test_node_with(NO_GPU, |options, folder| {
+        let named = test_paths(folder).data.join("envs/cpu-aaaaaaaaaaaa");
+        fs::create_dir_all(named.join("bin")).unwrap();
+        fs::copy(folder.join("fake-python"), named.join("bin/python")).unwrap();
+        options.jobs.environments = vec![JobEnvironment {
+            environment_id: "cpu".to_string(),
+            folder: named,
+        }];
+    })
+    .await;
+    let folder = node.folder.path.clone();
+    let named = test_paths(&folder).data.join("envs/cpu-aaaaaaaaaaaa");
+    let refused = node.client.start_job(job_spec()).await.unwrap().into_inner();
+    assert_eq!(refused.last_error.unwrap().code, "RRS-N0004");
+    let calls = || fs::read_to_string(folder.join("check-calls.txt")).unwrap_or_default();
+    assert!(!calls().contains("rastai_worker run"));
+
+    let marker = format!(
+        r#"{{"format_version": 1, "lock_hash": "blake3:aaaaaaaaaaaa{}", "python_version": "3.12.3", "torch_version": "2.14.1+cpu", "backend": "cpu"}}"#,
+        "0".repeat(52)
+    );
+    fs::write(named.join(READY_MARKER_FILE), marker).unwrap();
+    let started = node.client.start_job(job_spec()).await.unwrap().into_inner();
+    let refusal = started.last_error.as_ref().map(|diagnostic| diagnostic.code.clone());
+    assert_ne!(refusal.as_deref(), Some("RRS-N0004"), "{started:?}");
+    wait_until("the worker to start in the marked folder", || {
+        calls().contains("rastai_worker run")
+    })
+    .await;
 }
 
 fn job_spec() -> JobSpec {
@@ -574,6 +657,69 @@ async fn a_hash_mismatch_is_rrs_h2005_and_deletes_the_folder() {
     assert!(!cpu_folder(&node.folder.path).exists());
 }
 
+// uv's platform error is RRS-H2002 naming the platform, at the step uv was in, and the folder goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_without_wheels_for_this_platform_is_rrs_h2002() {
+    let mut node = start_test_node(NO_GPU).await;
+    set_uv_mode(&node.folder.path, UvMode::WrongPlatform);
+    let outcome = ensure(&mut node.client, cpu_request()).await;
+    assert_eq!(outcome.failure_code().as_deref(), Some("RRS-H2002"));
+    let message = &outcome.failure().diagnostic.as_ref().unwrap().message;
+    assert!(message.contains(std::env::consts::OS), "{message}");
+    assert_eq!(outcome.failure().state, "resolving");
+    assert!(!cpu_folder(&node.folder.path).exists());
+}
+
+// A disk that fills during the sync is RRS-S3002, and the half-written folder goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disk_that_fills_mid_sync_is_rrs_s3002_and_deletes_the_folder() {
+    let mut node = start_test_node(NO_GPU).await;
+    set_uv_mode(&node.folder.path, UvMode::DiskFull);
+    let outcome = ensure(&mut node.client, cpu_request()).await;
+    assert_eq!(outcome.failure_code().as_deref(), Some("RRS-S3002"));
+    assert!(!cpu_folder(&node.folder.path).exists());
+}
+
+// A check that doesn't finish is RRS-H2003 after the timeout, its process group is killed, and no marker is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_hangs_is_killed_at_its_timeout() {
+    let mut node = start_test_node_with(NO_GPU, |options, _| {
+        options.jobs.uv_environments.check_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let folder = node.folder.path.clone();
+    fs::write(folder.join("check-sleeps"), "").unwrap();
+    let outcome = ensure(&mut node.client, cpu_request()).await;
+    assert_eq!(outcome.failure_code().as_deref(), Some("RRS-H2003"));
+    assert_eq!(outcome.failure().state, "verifying");
+    let message = &outcome.failure().diagnostic.as_ref().unwrap().message;
+    assert!(message.contains("didn't finish within 1 s"), "{message}");
+    let check = read_pid(&folder.join("check-pid.txt"));
+    wait_until("the hung check to be killed", || !is_alive(check)).await;
+    assert!(!cpu_folder(&folder).join(READY_MARKER_FILE).exists());
+}
+
+// uv is looked for in order, and only a copy with the pinned hash runs: a bundle uv with another hash is passed over
+// (never run) for the right one later on the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_uv_with_the_pinned_hash_runs_and_no_other() {
+    let mut node = start_test_node_with(NO_GPU, |options, folder| {
+        let wrong = folder.join("wrong-uv-bin");
+        fs::create_dir_all(&wrong).unwrap();
+        let script = format!("#!/bin/sh\ntouch '{}'\nexit 0\n", folder.join("wrong-uv-ran").display());
+        write_tool(&wrong.join("uv"), &script);
+        options.jobs.uv_environments.uv_folders.insert(0, wrong);
+    })
+    .await;
+    let outcome = ensure(&mut node.client, cpu_request()).await;
+    assert!(outcome.info.is_some(), "{:?}", outcome.progress);
+    assert!(
+        !node.folder.path.join("wrong-uv-ran").exists(),
+        "a uv with another hash ran"
+    );
+    assert_eq!(uv_calls(&node.folder.path).len(), 1);
+}
+
 // A uv whose SHA-256 isn't the pinned one is never run: RRS-H2001 naming it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_uv_with_another_hash_is_never_run() {
@@ -656,8 +802,43 @@ async fn two_ensures_at_once_run_one_sync() {
     );
     assert_eq!(first.info.clone().unwrap(), second.info.clone().unwrap());
     assert_eq!(uv_calls(&node.folder.path).len(), 1);
-    let one_of_them_waited = first.states() == ["ready"] || second.states() == ["ready"];
-    assert!(one_of_them_waited, "{:?} {:?}", first.states(), second.states());
+    // The calls overlapped: the second found the lock held (it was told it waits) and then the marker.
+    let waited = |outcome: &EnsureOutcome| {
+        outcome.states() == ["resolving", "ready"] && outcome.progress[0].message == WAITING_MESSAGE
+    };
+    assert!(waited(&first) || waited(&second), "{first:?}\n{second:?}");
+}
+
+// A daemon that reads slowly never stalls uv: lines the stream can't take yet are dropped, uv's output keeps draining
+// and uv finishes while nobody reads; the reader then gets the rest, the last step uv was in, and the info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_reader_never_blocks_uv() {
+    let mut node = start_test_node(NO_GPU).await;
+    let folder = node.folder.path.clone();
+    set_uv_mode(&folder, UvMode::Chatty);
+    let mut stream = node
+        .client
+        .ensure_environment(cpu_request())
+        .await
+        .unwrap()
+        .into_inner();
+    stream.message().await.unwrap().unwrap();
+    wait_until("uv to finish while nobody reads", || folder.join("uv-done").exists()).await;
+    let mut states = Vec::new();
+    let mut info = None;
+    while let Some(event) = stream.message().await.unwrap() {
+        match event.payload {
+            Some(Payload::Progress(progress)) => states.push(progress.state),
+            Some(Payload::Info(environment)) => info = Some(environment),
+            None => {}
+        }
+    }
+    assert!(info.is_some(), "{states:?}");
+    assert!(states.len() < 200_000, "lines were dropped, not queued");
+    assert!(
+        states.contains(&"installing".to_string()),
+        "the step uv ended in is sent"
+    );
 }
 
 // A daemon that drops the stream mid-sync stops uv: its process group is killed, the sync record goes, and no marker
@@ -666,7 +847,7 @@ async fn two_ensures_at_once_run_one_sync() {
 async fn a_dropped_stream_kills_uv() {
     let mut node = start_test_node(NO_GPU).await;
     let folder = node.folder.path.clone();
-    set_uv_mode(&folder, UvMode::Stall);
+    set_uv_mode(&folder, UvMode::StallWithChild);
     let mut stream = node
         .client
         .ensure_environment(cpu_request())
@@ -682,9 +863,11 @@ async fn a_dropped_stream_kills_uv() {
         }
     }
     let pid = uv_pid(&folder);
-    assert!(is_alive(pid));
+    let child = read_pid(&folder.join("uv-child-pid.txt"));
+    assert!(is_alive(pid) && is_alive(child));
     drop(stream);
     wait_until("uv to be killed", || !is_alive(pid)).await;
+    wait_until("uv's own child to be killed with its group", || !is_alive(child)).await;
     let record = environment_sync_record_path(&test_paths(&folder), "cpu", &cpu_lock_hash()[7..19]);
     wait_until("the sync record to go", || !record.exists()).await;
     assert!(!cpu_folder(&folder).join(READY_MARKER_FILE).exists());
