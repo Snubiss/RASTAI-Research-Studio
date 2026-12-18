@@ -12,7 +12,7 @@
 //!   `HF_HUB_OFFLINE` (`RRS-N3006`, no request at all), and arguments that aren't a repository download.
 //! - **Cancel** stops the transfer at once and keeps the `.incomplete` file.
 //! - **kill -9 of the node mid-file**: the node runs as a process of its own (this binary started again with
-//!   `RASTAI_TEST_NODE_FOLDER` set, as in reattach.rs). After the restart the old job is `failed` with `RRS-J3004`, and
+//!   `RASTAI_TEST_NODE_FOLDER` set, as in reattach.rs). After the restart the old job is `failed` with `RRS-J3007`, and
 //!   the same download submitted again resumes with a Range request from the `.incomplete` size.
 //!
 //! Unix only: the node serves a Unix socket and the snapshot links are symbolic links.
@@ -47,7 +47,7 @@ use rastai_formats::byte_source::SliceSource;
 use rastai_formats::hashing::model_hash;
 use rastai_node::downloads::{DOWNLOAD_RETRY_LIMIT, RetryPolicy};
 use rastai_node::hf_cache;
-use rastai_node::jobs::download_job::{DownloadJobOptions, HF_TOKEN_RENEW_MARGIN_SECONDS};
+use rastai_node::jobs::download_job::{DownloadJobOptions, HF_TOKEN_RENEW_MARGIN_SECONDS, HF_TOKEN_RETRY_SECONDS};
 use rastai_node::jobs::job_file::JOB_FILE;
 use rastai_node::node::{NodeOptions, run_node};
 use rastai_proto::common::v1::JobState;
@@ -202,6 +202,7 @@ fn node_options_in(folder: &Path, hub_port: u16) -> NodeOptions {
         lock_wait: Duration::ZERO,
         lock_poll: Duration::from_millis(10),
         token_renew_margin: Duration::from_secs(HF_TOKEN_RENEW_MARGIN_SECONDS),
+        token_retry_interval: Duration::from_secs(HF_TOKEN_RETRY_SECONDS),
     };
     options
 }
@@ -212,12 +213,17 @@ fn cache_in(folder: &Path) -> PathBuf {
 
 /// Starts a node on its own task, with a daemon that handshook, so the job can ask it for the token.
 async fn start_download_node(hub: &FakeHub, hf_offline: bool) -> DownloadNode {
+    start_download_node_with(hub, |options| options.settings.hf_offline = hf_offline).await
+}
+
+/// The same, with the test's own change to the node's options.
+async fn start_download_node_with(hub: &FakeHub, change: impl FnOnce(&mut NodeOptions)) -> DownloadNode {
     start_shared_log();
     let folder = new_test_folder(TEST_FOLDER_PREFIX);
     let hub_socket = node_hub_socket_path(&test_paths(&folder.path));
     let daemon = start_fake_hub(&hub_socket);
     let mut options = node_options_in(&folder.path, hub.port());
-    options.settings.hf_offline = hf_offline;
+    change(&mut options);
     let (node, mut client) = start_node(options).await;
     let handshake = paired_daemon_handshake(&folder.path, &hub_socket);
     let answer = client.handshake(handshake).await.unwrap().into_inner();
@@ -447,7 +453,8 @@ async fn a_download_job_fetches_the_model_and_reports_its_end() {
 }
 
 // An empty answer is no token: the download goes on without an Authorization header, and the answer's code is the
-// note on download.finished. The same for a refusal of the secret to the job.
+// note on download.finished. The same for a refusal of the secret to the job, and for an answer whose value came
+// with a code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_answer_downloads_without_a_token_and_keeps_its_code() {
     let unreadable: &[(&str, &str)] = &[("path", "secrets.enc"), ("reason", "damaged")];
@@ -456,11 +463,17 @@ async fn an_empty_answer_downloads_without_a_token_and_keeps_its_code() {
         ("job_id", "job_x"),
         ("reason", "not allowed"),
     ];
-    for (code, placeholders) in [("RRS-S4006", unreadable), ("RRS-S4007", refused)] {
+    // The last case carries a value beside its code: an answer with a code is no token, so the value is discarded.
+    let cases = [
+        ("RRS-S4006", unreadable, ""),
+        ("RRS-S4007", refused, ""),
+        ("RRS-S4006", unreadable, WRONG_TOKEN),
+    ];
+    for (code, placeholders, value) in cases {
         let hub = FakeHub::start(vec![tiny_repo(None)]).await;
         let mut node = start_download_node(&hub, false).await;
         node.daemon
-            .answer_get_secret(secret_answer("", LONG_LIFETIME_MS, Some((code, placeholders))));
+            .answer_get_secret(secret_answer(value, LONG_LIFETIME_MS, Some((code, placeholders))));
 
         let (_spec, info) = run_download(&mut node, &model_arguments(MODEL)).await;
 
@@ -493,6 +506,74 @@ async fn a_token_that_expires_within_the_margin_is_asked_for_again() {
     let events = live_events_of(&mut node.client, &spec.job_id).await;
     let job_file = job_file_text(&node.folder.path, &spec);
     assert_secret_hidden(SHORT_LIVED_TOKEN, &job_file, &info, &events);
+}
+
+// A call that gets no answer isn't final: the listing goes without a token, and the next request asks again and
+// uses the token it gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_secret_call_is_asked_again_and_its_token_used() {
+    let mut gate = gated_by(HAPPY_TOKEN);
+    gate.resolve_only = true;
+    let hub = FakeHub::start(vec![tiny_repo(Some(gate))]).await;
+    let mut node = start_download_node_with(&hub, |options| {
+        options.jobs.downloads.token_retry_interval = Duration::ZERO
+    })
+    .await;
+    node.daemon
+        .answer_get_secret(secret_answer(HAPPY_TOKEN, LONG_LIFETIME_MS, None));
+    node.daemon.fail_get_secret_calls(&[0]);
+
+    let (_spec, info) = run_download(&mut node, &model_arguments(MODEL)).await;
+
+    assert_eq!(info.state(), JobState::Succeeded, "{info:?}");
+    assert_eq!(node.daemon.secret_requests().len(), 2);
+    let requests = hub.requests();
+    assert_eq!(
+        requests[0].authorization, None,
+        "the listing went before the token: {:?}",
+        requests[0]
+    );
+    let files = [hub.file_requests(CONFIG_NAME), hub.file_requests(WEIGHTS_NAME)].concat();
+    assert!(!files.is_empty());
+    for request in files {
+        assert_eq!(request.authorization, bearer(HAPPY_TOKEN), "{request:?}");
+    }
+}
+
+// A renewal that gets no answer keeps the token the job holds, which hasn't expired: every request still carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_renewal_keeps_the_held_token_until_it_expires() {
+    let hub = FakeHub::start(vec![tiny_repo(Some(gated_by(SHORT_LIVED_TOKEN)))]).await;
+    let mut node = start_download_node_with(&hub, |options| {
+        options.jobs.downloads.token_retry_interval = Duration::ZERO
+    })
+    .await;
+    node.daemon
+        .answer_get_secret(secret_answer(SHORT_LIVED_TOKEN, SHORT_LIFETIME_MS, None));
+    let every_call_after_the_first: Vec<usize> = (1..100).collect();
+    node.daemon.fail_get_secret_calls(&every_call_after_the_first);
+
+    let (_spec, info) = run_download(&mut node, &model_arguments(MODEL)).await;
+
+    assert_eq!(info.state(), JobState::Succeeded, "{info:?}");
+    let requests = hub.requests();
+    for request in &requests {
+        assert_eq!(request.authorization, bearer(SHORT_LIVED_TOKEN), "{request:?}");
+    }
+    // The value expires within the margin, so each request tried to renew it and kept the old one.
+    assert_eq!(node.daemon.secret_requests().len(), requests.len());
+}
+
+// After a call that got no answer the job doesn't ask again within HF_TOKEN_RETRY_SECONDS: a public download asks once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_secret_call_isnt_repeated_within_the_retry_interval() {
+    let hub = FakeHub::start(vec![tiny_repo(None)]).await;
+    let mut node = start_download_node(&hub, false).await;
+    // No answer is set, so every call fails.
+    let (_spec, info) = run_download(&mut node, &model_arguments(MODEL)).await;
+    assert_eq!(info.state(), JobState::Succeeded, "{info:?}");
+    assert!(hub.requests().len() >= 3);
+    assert_eq!(node.daemon.secret_requests().len(), 1);
 }
 
 // ---- Refusals ----
@@ -748,7 +829,7 @@ async fn hf_hub_offline_in_the_nodes_environment_refuses_with_no_request() {
 }
 
 // The crash row: kill -9 of the node while the weights are half fetched. After the restart the old job is failed
-// with RRS-J3004 and has no download.finished; the same download submitted again asks only for the rest of the file
+// with RRS-J3007 and has no download.finished; the same download submitted again asks only for the rest of the file
 // (a Range from the .incomplete size), and the finished file matches its SHA-256 with the snapshot link in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_download_resumes_from_the_partial_file_after_kill_9_of_the_node() {
@@ -771,7 +852,7 @@ async fn a_download_resumes_from_the_partial_file_after_kill_9_of_the_node() {
     let mut node = start_node_process(&folder.path, hub.port(), &[]).await;
     let lost = list_job(&mut node.client, &first.job_id).await;
     assert_eq!(lost.state(), JobState::Failed, "{lost:?}");
-    assert_eq!(lost.last_error.unwrap().code, "RRS-J3004");
+    assert_eq!(lost.last_error.unwrap().code, "RRS-J3007");
     assert_eq!(lost.download_finished, None);
 
     let again = download_spec(&run_id, &arguments);

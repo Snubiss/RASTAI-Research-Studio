@@ -55,13 +55,14 @@ use rastai_proto::worker::v1::worker_service_client::WorkerServiceClient;
 use rastai_proto::worker::v1::{HelloRequest, WorkerInfo};
 use rastai_transport::grpc_channel::connect_grpc_channel;
 use tokio::process::Child;
-use tokio::sync::oneshot;
 use tonic::transport::Channel;
 
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
 use crate::heartbeat::request_heartbeat;
-use crate::jobs::download_job::{DownloadJobOptions, launch_download_job, production_download_job_options};
+use crate::jobs::download_job::{
+    DownloadJobOptions, DownloadStop, launch_download_job, production_download_job_options,
+};
 use crate::jobs::exit_cause::{
     EXIT_EVENT_LOG_LOCKED, ExitFacts, JobOutcome, NodeKill, OomWatch, ProcessExit, RunLogFacts, StderrTail,
     VanishedFacts, classify_exit, classify_vanished, exit_code_for_info, oom_kill_rose, process_exit_from_status,
@@ -166,8 +167,9 @@ pub struct JobRecord {
     pub start_refusal: Option<Diagnostic>,
     /// True from admission until the terminal `job.json` is written: the run is this job's.
     pub holds_run: bool,
-    /// A running `download` job's stop handle: `CANCEL`, `TERMINATE` or `KILL` is sent on it once (download_job.rs).
-    pub download_stop: Option<oneshot::Sender<JobSignal>>,
+    /// A `download` job's stop request (download_job.rs), made with the record so a signal is honoured from the
+    /// moment the job is listed; taken away once the job's outcome is fixed.
+    pub download_stop: Option<Arc<DownloadStop>>,
 }
 
 /// The node's line to a registered worker. Debug is hand-written: it never prints the token (spawn.rs,
@@ -476,7 +478,15 @@ fn new_record(state: &NodeState, spec: &JobSpec) -> JobRecord {
         node_kill: None,
         start_refusal: None,
         holds_run: false,
-        download_stop: None,
+        download_stop: new_download_stop(spec),
+    }
+}
+
+fn new_download_stop(spec: &JobSpec) -> Option<Arc<DownloadStop>> {
+    if spec.kind() == JobKind::Download {
+        Some(Arc::new(DownloadStop::default()))
+    } else {
+        None
     }
 }
 
@@ -1025,21 +1035,33 @@ fn signal_download_job(state: &NodeState, job_id: &str, signal: JobSignal) -> Op
             "a download job takes only CANCEL, TERMINATE and KILL",
         ));
     }
-    let stop = {
-        let mut table = lock_jobs(state);
-        find_record_mut(&mut table, job_id).and_then(|record| record.download_stop.take())
+    // The request is made under the table's lock, so it can't pass `close_download_stop` unseen.
+    let refusal = {
+        let table = lock_jobs(state);
+        download_stop_refusal(find_record(&table, job_id), signal)
     };
-    let Some(stop) = stop else {
-        return Some(not_delivered(
-            job_id,
-            signal,
-            "the download has already ended or is stopping",
-        ));
-    };
-    if stop.send(signal).is_err() {
-        return Some(not_delivered(job_id, signal, "the download has already ended"));
+    if let Some(reason) = refusal {
+        return Some(not_delivered(job_id, signal, reason));
     }
+    // Only a running job moves to stopping; one still queued or starting ends before its transfer begins.
     set_job_state(state, job_id, JobState::Stopping, "", None);
+    None
+}
+
+/// Asks a download to stop, or says why it can't be: None when the request was made.
+fn download_stop_refusal(record: Option<&JobRecord>, signal: JobSignal) -> Option<&'static str> {
+    let Some(record) = record else {
+        return Some("no such job");
+    };
+    if is_terminal_job_state(record.info.state()) {
+        return Some("the download has ended");
+    }
+    let Some(stop) = &record.download_stop else {
+        return Some("the download has finished and its outcome is being recorded");
+    };
+    if !stop.request(signal) {
+        return Some("the download is already stopping");
+    }
     None
 }
 
@@ -1280,19 +1302,26 @@ pub(crate) fn job_info_of(state: &NodeState, job_id: &str) -> Option<JobInfo> {
     job_info(state, job_id)
 }
 
-/// Keeps a starting download's stop handle in its record, for `signal_job`, with the time its transfer starts (a
-/// download has no process whose start would set it).
-pub(crate) fn record_download_stop(
-    state: &NodeState,
-    job_id: &str,
-    stop: oneshot::Sender<JobSignal>,
-    started_unix_ms: i64,
-) {
+/// Records when a download's transfer starts (a download has no process whose start would set it).
+pub(crate) fn record_download_start(state: &NodeState, job_id: &str, started_unix_ms: i64) {
     let mut table = lock_jobs(state);
     if let Some(record) = find_record_mut(&mut table, job_id) {
-        record.download_stop = Some(stop);
         record.info.started_unix_ms = started_unix_ms;
     }
+}
+
+/// A download job's stop request, while it can still be asked for.
+pub(crate) fn download_stop_of(state: &NodeState, job_id: &str) -> Option<Arc<DownloadStop>> {
+    let table = lock_jobs(state);
+    find_record(&table, job_id).and_then(|record| record.download_stop.clone())
+}
+
+/// Fixes a download's outcome: later signals are refused, and the signal asked for until now, if any, is returned
+/// for the job to end `cancelled` with.
+pub(crate) fn close_download_stop(state: &NodeState, job_id: &str) -> Option<JobSignal> {
+    let mut table = lock_jobs(state);
+    let stop = find_record_mut(&mut table, job_id).and_then(|record| record.download_stop.take())?;
+    stop.requested_signal()
 }
 
 /// Whether the job's permissions (from its kind, permissions.rs) let it ask `GetSecret` for `purpose`.
@@ -1591,6 +1620,34 @@ exec sleep 60
         assert_eq!(info.state(), JobState::Cancelled);
         assert_eq!(info.exit_code, Some(75));
         assert!(info.last_error.is_none());
+    }
+
+    // A download's stop is asked for from the moment it is listed (even queued), the first signal decides, and once
+    // its outcome is fixed a signal is refused with a true reason; the signal asked for until then is the job's end.
+    #[test]
+    fn a_download_stop_is_honoured_until_the_outcome_is_fixed() {
+        let (_folder, state) = test_state("download-stop");
+        let spec = JobSpec {
+            job_id: new_id(IdPrefix::Job).unwrap(),
+            run_id: new_id(IdPrefix::Run).unwrap(),
+            kind: JobKind::Download as i32,
+            ..JobSpec::default()
+        };
+        let job_id = spec.job_id.clone();
+        assert!(matches!(admit_job(&state, &spec), Admission::Admitted));
+
+        assert_eq!(signal_download_job(&state, &job_id, JobSignal::Terminate), None);
+        let again = signal_download_job(&state, &job_id, JobSignal::Kill).unwrap();
+        assert_eq!(again.code, "RRS-J0004");
+        assert!(again.message.contains("already stopping"), "{}", again.message);
+        let stop = download_stop_of(&state, &job_id).unwrap();
+        assert_eq!(stop.requested_signal(), Some(JobSignal::Terminate));
+
+        assert_eq!(close_download_stop(&state, &job_id), Some(JobSignal::Terminate));
+        let late = signal_download_job(&state, &job_id, JobSignal::Cancel).unwrap();
+        assert!(late.message.contains("being recorded"), "{}", late.message);
+        let paused = signal_download_job(&state, &job_id, JobSignal::Pause).unwrap();
+        assert!(paused.message.contains("only CANCEL"), "{}", paused.message);
     }
 
     fn ended_record(number: usize) -> JobRecord {

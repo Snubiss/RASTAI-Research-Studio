@@ -11,7 +11,7 @@
 use rastai_proto::node::v1::{JobKind, JobSpec};
 
 /// The purpose of the Hugging Face token a `download` job uses (contracts 4.9 and 15.7).
-const HF_DOWNLOAD_PURPOSE: &str = "hf_download";
+pub(crate) const HF_DOWNLOAD_PURPOSE: &str = "hf_download";
 
 /// What one job may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
