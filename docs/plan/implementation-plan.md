@@ -2042,7 +2042,7 @@ After the merge, the issue stays open until the verification comment of 3.6 clos
 
 ### 8.7 CI jobs by milestone
 
-Each job is one `just` recipe; the workflow files stay thin (contracts §1). While the repository is private, `ci.yml` and `nightly.yml` run only when started by hand (`workflow_dispatch`; owner decision of 2026-10-11, PROC-01), and no job is required (8.4). The Trigger and Required columns are what each job returns to when CI does; a job added before then still lands in its workflow file with its jobs, and `just check` covers the Linux side locally (3.6). A job's recipe that `just check` runs only because CI is manual-only (so far `test-crash`, M1-48, and `e2e-surfaces`, M1-49) leaves `check` when CI returns, so the `checks` job doesn't run it a second time beside its own job.
+Each job is one `just` recipe; the workflow files stay thin (contracts §1). While the repository is private, `ci.yml` and `nightly.yml` run only when started by hand (`workflow_dispatch`; owner decision of 2026-10-11, PROC-01), and no job is required (8.4). The Trigger and Required columns are what each job returns to when CI does; a job added before then still lands in its workflow file with its jobs, and `just check` covers the Linux side locally (3.6). A job's recipe that `just check` runs only because CI is manual-only (so far `test-crash`, M1-48, `e2e-surfaces`, M1-49, and `parity`, M2-08) leaves `check` when CI returns, so the `checks` job doesn't run it a second time beside its own job.
 
 | Job | Workflow | Runs on | Trigger | Added by | Required on `main` |
 |---|---|---|---|---|---|

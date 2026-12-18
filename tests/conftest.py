@@ -22,6 +22,12 @@ FLOAT32_MATMUL_PRECISION = "highest"
 # The tiny models' matmuls are a few thousand values: spreading them over threads costs more than the math, and on a
 # machine that is busy with a build it made the parity tests about 100 times slower (M2-08, measured on 4 cores).
 # Both sides of a comparison run in this one process, so they share the setting.
+# One thread is also what makes the two sides' bit identity reproducible, and it hides one difference (M2-08 review,
+# N2): with 4 threads, Llama 3.2's bf16 eager logits differ from the reference's at one position of the long prompt
+# (1179) by 3.9e-3, first at layer 3's attention output. Our eager kernel stacks the query heads that share a key
+# head into one matmul (attention_kernel.py, group_query_heads) where transformers repeats the keys and values
+# (repeat_kv), and the two matmul shapes split the 1,600-long bf16 reduction across threads differently. fp32 and
+# sdpa stay identical with 4 threads. The kernel is unchanged; the question is filed apart.
 CPU_THREADS = 1
 
 

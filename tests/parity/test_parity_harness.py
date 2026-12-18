@@ -6,9 +6,25 @@ Zero difference here means bit-identical logits (torch.equal, dtype included) an
 under compare_logits, for each side against itself loaded twice from one folder: transformers with eager and sdpa
 attention, Rastai with its eager, sdpa and math kernels, each in fp32 and bf16, on the CPU. Every test runs on each
 tiny config of fixtures/models/ (Gemma 3, Llama 2, Llama 3.2) through the same code.
+
+Rastai against the reference, side against side, is not asserted here: the family modules (test_gemma3_parity.py and
+test_llama_parity.py, M2-09) hold each tiny config's logits to the reference's bit for bit at matching kernels
+(eager with eager, sdpa with sdpa), in fp32 and bf16, on all four prompts, so the claim is tested once, there.
+
+Bit identity holds on one CPU thread (tests/conftest.py CPU_THREADS): with 4, Llama 3.2's bf16 eager logits differ
+from the reference's at one position of the long prompt by 3.9e-3, because our eager kernel's grouped matmul and
+transformers' repeat_kv split a bf16 reduction across threads differently. fp32 and sdpa stay identical.
+
+What tiny random weights exercise weakly (M2-08 review, N5): their logits stay small (|logit| at most about 5 for
+Gemma 3, 3 for Llama), so Gemma's final softcap of 30 bends them by about 0.045 at most, a margin of only 6 to 9
+times over the fp32 tolerance of 5e-3; and a llama3 RoPE factor off by 1% (|Δlogit| 4.5e-5) or a score scale off by
+0.1% (1.1e-4) is far below that tolerance, so only bit identity sees them. Well exercised: the sliding window (128
+tokens over a window of 4), all three llama3 frequency bands, grouped against plain heads and tied against untied
+output layers.
 """
 
 import os
+import socket
 
 import pytest
 import torch
@@ -16,10 +32,12 @@ from hf_reference import (
     ATTENTION_EAGER,
     ATTENTION_SDPA,
     OFFLINE_ENVIRONMENT,
+    load_config_from_hub,
     load_reference_config,
     load_reference_model,
     reference_class_name,
     reference_logits,
+    reference_offline_mode,
     reference_tensor_shapes,
 )
 from parity_criteria import (
@@ -225,8 +243,25 @@ def test_the_reference_refuses_a_folder_with_a_missing_weight(tmp_path, model_fo
         load_reference_model(folder, torch.float32, ATTENTION_EAGER)
 
 
-def test_the_reference_never_reaches_the_hub() -> None:
+def test_the_reference_never_reaches_the_hub(monkeypatch) -> None:
+    """The offline variables are set, the Hub client read them when it was imported (it reads them only then), and a
+    load that doesn't pass local_files_only still fails, as offline mode makes it, without trying the network: every
+    host lookup and socket connection is recorded and refused, and none may happen. (transformers turns a refused
+    connection into the same OSError as offline mode, so the record, not the exception, is the evidence.)"""
     for name, value in OFFLINE_ENVIRONMENT.items():
         assert os.environ[name] == value
+    assert reference_offline_mode()
+    attempts = []
+
+    def refuse_network(*arguments, **keywords):
+        attempts.append(arguments[:1])
+        raise OSError("network refused by the test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse_network)
+    monkeypatch.setattr(socket, "create_connection", refuse_network)
+    monkeypatch.setattr(socket.socket, "connect", refuse_network)
+    with pytest.raises(OSError):
+        load_config_from_hub(HUB_REPOSITORY)
+    assert attempts == []
     with pytest.raises(OSError):
         load_reference_config(HUB_REPOSITORY)

@@ -9,7 +9,7 @@ reads the forced positions off them.
 import pytest
 from hf_reference import load_reference_tokenizer, render_chat
 from parity_prompts import CHAT_MESSAGES, TINY_TOKENIZER_FOLDER, chat_prompt
-from template_forced import find_template_forced_positions, message_spans
+from template_forced import find_template_forced_positions, message_spans, sentinel_messages
 
 BOS = "<bos>"
 START = "<start_of_turn>"
@@ -50,9 +50,14 @@ def expected_forced_positions(pieces: list[tuple[str, str]]) -> tuple[str, froze
 
 
 def forced_positions_of(tokenizer, messages: list[dict]) -> tuple[str, frozenset[int]]:
-    rendered = render_chat(tokenizer, messages)
+    return render_chat(tokenizer, messages).text, chat_prompt(tokenizer, "chat", messages).forced_positions
+
+
+def spans_of(tokenizer, messages: list[dict]) -> list[tuple[int, int]]:
+    replaced, sentinels = sentinel_messages(messages)
+    sentinel_text = render_chat(tokenizer, replaced).text
     contents = [message["content"] for message in messages]
-    return rendered.text, find_template_forced_positions(rendered.text, rendered.offsets, contents)
+    return message_spans(render_chat(tokenizer, messages).text, sentinel_text, sentinels, contents)
 
 
 def test_template_forced_positions_are_found_on_the_gemma_chat_template(tokenizer) -> None:
@@ -71,8 +76,8 @@ def test_template_forced_positions_are_found_on_the_gemma_chat_template(tokenize
 
 def test_positions_whose_next_token_is_message_text_are_not_flagged(tokenizer) -> None:
     rendered = render_chat(tokenizer, CHAT_MESSAGES)
-    forced = find_template_forced_positions(rendered.text, rendered.offsets, [CHAT_MESSAGES[0]["content"]])
-    (content_start, content_end) = message_spans(rendered.text, [CHAT_MESSAGES[0]["content"]])[0]
+    forced = chat_prompt(tokenizer, "chat", CHAT_MESSAGES).forced_positions
+    (content_start, content_end) = spans_of(tokenizer, CHAT_MESSAGES)[0]
     for position in range(len(rendered.token_ids) - 1):
         next_start, _ = rendered.offsets[position + 1]
         if content_start <= next_start < content_end:
@@ -109,16 +114,92 @@ def test_a_system_message_and_several_turns(tokenizer) -> None:
 
 def test_the_chat_prompt_carries_its_forced_positions(tokenizer) -> None:
     prompt = chat_prompt(tokenizer, "chat", CHAT_MESSAGES)
-    _, forced = forced_positions_of(tokenizer, CHAT_MESSAGES)
-    assert prompt.forced_positions == forced
+    rendered = render_chat(tokenizer, CHAT_MESSAGES)
+    assert prompt.token_ids == rendered.token_ids
+    assert prompt.forced_positions == find_template_forced_positions(
+        rendered.offsets, spans_of(tokenizer, CHAT_MESSAGES)
+    )
+
+
+# ---- a message is never found inside the template's own text (M2-08 review, B2) ----
+
+
+def one_user_turn(placed: str) -> list[tuple[str, str]]:
+    """The pieces of a conversation of one user message, placed as `placed`, with the generation prompt."""
+    return [
+        (TEMPLATE, f"{BOS}{START}user\n"),
+        (MESSAGE, placed),
+        (TEMPLATE, f"{END}\n{START}model\n"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "placed"),
+    [
+        ("user", "user"),  # the role name the template writes just before it
+        ("a\n", "a"),  # a letter of <start_of_turn>, trimmed of its newline
+        ("model", "model"),  # the role name the template writes just after it
+        ("t", "t"),  # a letter of both special tokens
+    ],
+)
+def test_a_message_equal_to_template_text_is_placed_where_the_message_is(tokenizer, content, placed) -> None:
+    text, forced = forced_positions_of(tokenizer, [{"role": "user", "content": content}])
+    expected_text, expected_forced = expected_forced_positions(one_user_turn(placed))
+    assert text == expected_text
+    assert forced == expected_forced
+
+
+def test_a_repeated_message_is_placed_in_each_of_its_turns(tokenizer) -> None:
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "hi"},
+    ]
+    text, forced = forced_positions_of(tokenizer, messages)
+    expected_text, expected_forced = expected_forced_positions(
+        [
+            (TEMPLATE, f"{BOS}{START}user\n"),
+            (MESSAGE, "hi"),
+            (TEMPLATE, f"{END}\n{START}model\n"),
+            (MESSAGE, "hi"),
+            (TEMPLATE, f"{END}\n{START}user\n"),
+            (MESSAGE, "hi"),
+            (TEMPLATE, f"{END}\n{START}model\n"),
+        ]
+    )
+    assert text == expected_text
+    assert forced == expected_forced
+
+
+def test_an_empty_message_leaves_every_position_but_the_last_forced(tokenizer) -> None:
+    messages = [{"role": "user", "content": ""}]
+    text, forced = forced_positions_of(tokenizer, messages)
+    expected_text, expected_forced = expected_forced_positions(one_user_turn(""))
+    assert text == expected_text
+    assert forced == expected_forced
+    assert spans_of(tokenizer, messages) == [(len(f"{BOS}{START}user\n"),) * 2]
 
 
 def test_a_token_that_mixes_message_and_template_text_counts_as_the_message() -> None:
     # "ab" is a message in "abxy"; the token at characters 1-3 holds "b" and the template's "x".
     offsets = ((0, 1), (1, 3), (3, 4))
-    assert find_template_forced_positions("abxy", offsets, ["ab"]) == frozenset({1})
+    assert find_template_forced_positions(offsets, [(0, 2)]) == frozenset({1})
 
 
 def test_a_message_the_template_does_not_write_as_it_is_is_refused() -> None:
+    _, sentinels = sentinel_messages([{"role": "user", "content": "hello"}])
     with pytest.raises(ValueError, match="didn't write the message"):
-        message_spans("<bos>user\nhello", ["goodbye"])
+        message_spans("<bos>user\ngoodbye", f"<bos>user\n{sentinels[0]}", sentinels, ["hello"])
+
+
+def test_a_template_that_drops_or_repeats_a_message_is_refused() -> None:
+    _, sentinels = sentinel_messages([{"role": "user", "content": "hello"}])
+    with pytest.raises(ValueError, match="exactly once"):
+        message_spans("<bos>user\n", "<bos>user\n", sentinels, ["hello"])
+    with pytest.raises(ValueError, match="exactly once"):
+        message_spans("hellohello", sentinels[0] * 2, sentinels, ["hello"])
+
+
+def test_content_that_is_not_text_is_refused() -> None:
+    with pytest.raises(ValueError, match="isn't text"):
+        sentinel_messages([{"role": "user", "content": [{"type": "image"}]}])
