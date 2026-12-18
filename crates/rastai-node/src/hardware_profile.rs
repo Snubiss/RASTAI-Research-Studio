@@ -532,7 +532,21 @@ mod tests {
         other_driver.driver_version = "600.1".to_string();
         let mut other_backend = owners_box();
         other_backend.backend = "cuda126".to_string();
-        for detected in [other_gpu, other_driver, other_backend] {
+        let mut other_vendor = owners_box();
+        other_vendor.gpus[1].vendor = "amd".to_string();
+        let mut other_name = owners_box();
+        other_name.gpus[0].name = "another card".to_string();
+        let mut other_architecture = owners_box();
+        other_architecture.gpus[0].architecture = "sm_89".to_string();
+        let changes = [
+            other_gpu,
+            other_driver,
+            other_backend,
+            other_vendor,
+            other_name,
+            other_architecture,
+        ];
+        for detected in changes {
             assert!(!verdicts_are_current(&written, &section, &detected, Some(&current)));
         }
         let new_lock = pick("cuda13", "blake3:bb");

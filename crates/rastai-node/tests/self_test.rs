@@ -34,7 +34,10 @@ mod on_linux {
     use rastai_node::jobs::supervisor::{JobEnvironment, JobOptions};
     use rastai_node::node::run_node;
     use rastai_proto::common::v1::{HardwareProfile, JobState, ResourceRequest, SelfTestVerdict};
+    use rastai_proto::events::v1::JobProgress;
     use rastai_proto::node::v1::SignalJobRequest;
+    use rastai_proto::node::v1::WatchLiveRequest;
+    use rastai_proto::node::v1::live_event::Payload as LivePayload;
     use rastai_proto::node::v1::node_service_client::NodeServiceClient;
     use rastai_proto::node::v1::{GetHardwareRequest, JobInfo, JobKind, JobSignal, JobSpec, ListJobsRequest};
     use rastai_transport::grpc_channel::connect_grpc_channel;
@@ -61,6 +64,8 @@ mod on_linux {
     const SHORT_GPU_TIMEOUT: Duration = Duration::from_secs(2);
     const SHORT_START_TIMEOUT: Duration = Duration::from_secs(3);
     const SHORT_GRACE: Duration = Duration::from_millis(1500);
+    /// With 3 s of extra warm-up per GPU: under it per GPU, over it for the whole run.
+    const SLOW_RUN_GPU_TIMEOUT: Duration = Duration::from_secs(5);
     /// A launch imports torch first (a few seconds on a loaded machine); a hang test adds its timeouts.
     const WAIT_LIMIT: Duration = Duration::from_secs(120);
     const POLL: Duration = Duration::from_millis(50);
@@ -416,6 +421,46 @@ mod on_linux {
         assert_eq!(found.code, "RRS-H1003");
         assert!(found.message.contains("longer than 2 seconds"), "{}", found.message);
         assert!(verdict_of(&profile, 1).unwrap().usable);
+        // One job.progress for the relaunch (4.4, "The node's verdicts"): its queue keeps it until WatchLive takes it.
+        let progress = relaunch_progress(&mut node, &info.job_id).await;
+        assert_eq!(
+            progress.message,
+            "GPU 0 timed out (RRS-H1003); starting the next launch for GPUs 1"
+        );
+        assert!((progress.fraction - 0.5).abs() < f32::EPSILON, "{progress:?}");
+    }
+
+    /// The first `job.progress` of the job on WatchLive.
+    async fn relaunch_progress(node: &mut SelfTestNode, job_id: &str) -> JobProgress {
+        let mut live = node.client.watch_live(WatchLiveRequest {}).await.unwrap().into_inner();
+        let started = Instant::now();
+        loop {
+            let left = WAIT_LIMIT.saturating_sub(started.elapsed());
+            let next = tokio::time::timeout(left, live.message()).await;
+            let event = next.expect("no job.progress came").unwrap().expect("WatchLive ended");
+            if event.job_id != job_id {
+                continue;
+            }
+            if let Some(LivePayload::JobProgress(progress)) = event.payload {
+                return progress;
+            }
+        }
+    }
+
+    // A slow but healthy GPU: each GPU's checks take more than half the per-GPU clock and the whole run takes more
+    // than one clock. The clock restarts at each begun record and verdict, so no GPU is blamed and one launch passes
+    // both (contracts 4.4, "The node's watchdog").
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the cpu environment: just test-node-jobs"]
+    async fn a_run_longer_than_one_clock_passes_when_each_gpu_is_within_it() {
+        let script = r#"{"slow_gpus": [0, 1], "slow_seconds": 3}"#;
+        let mut node = start_self_test_node(script, times(LONG, SLOW_RUN_GPU_TIMEOUT)).await;
+        let (info, run_id) = run_self_test(&mut node).await;
+        assert_eq!(info.state(), JobState::Succeeded, "{:?}", info.last_error);
+        assert_eq!(launches(&node.paths, &run_id), vec![TESTED_GPUS.to_vec()]);
+        let profile = hardware(&mut node).await;
+        assert!(verdict_of(&profile, 0).unwrap().usable, "{profile:?}");
+        assert!(verdict_of(&profile, 1).unwrap().usable, "{profile:?}");
     }
 
     // GPU 0 crashes the worker: it gets RRS-H1002 ("the worker process died"), and the next launch tests GPU 1
@@ -592,6 +637,24 @@ mod on_linux {
 
     // ---- A node killed mid-job ----
 
+    /// Gone, or a zombie no one has reaped: either way it no longer runs (the node's own reading, signals.rs).
+    async fn wait_until_stopped(pid: u32) {
+        let started = Instant::now();
+        loop {
+            let stopped = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+                Err(_) => true,
+            };
+            if stopped {
+                return;
+            }
+            assert!(started.elapsed() < WAIT_LIMIT, "process {pid} still runs");
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     /// A node on a runtime of its own, so the test can kill it the way a process dies: every task of it at once,
     /// the launch loop and the watchdog included (aborting the node's task alone would leave them running).
     struct OwnRuntimeNode {
@@ -621,6 +684,30 @@ mod on_linux {
         }
     }
 
+    // The node dies while GPU 0 hangs and its worker lives on. The restarted node reattaches the launch, its watchdog
+    // restarts the clocks and kills the hung launch: GPU 0 gets RRS-H1003 and, the launch having made progress, the
+    // next launch tests GPU 1 and the job succeeds (contracts 4.4 "Launches" and "A node killed mid-job"; 9.1).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the cpu environment: just test-node-jobs"]
+    async fn a_reattached_launch_that_hangs_is_timed_out_and_the_next_launch_tests_the_rest() {
+        let script = r#"{"hang_gpus": [0]}"#;
+        let folder = new_test_folder(TEST_FOLDER_PREFIX);
+        let paths = test_paths(&folder.path);
+        let mut first = start_on_own_runtime(&folder.path, script, times(LONG, LONG)).await;
+        let spec = self_test_spec();
+        first.client.start_job(spec.clone()).await.unwrap();
+        wait_for_record(&paths, &spec.run_id, &spec.job_id, 0, false).await;
+        first.runtime.shutdown_background();
+        wait_until_socket_released(&node_socket_path(&paths)).await;
+        let mut node = start_in(folder, TWO_GPU_FIXTURE, script, times(LONG, SHORT_GPU_TIMEOUT), LONG).await;
+        let info = wait_for_end(&mut node, &spec.job_id, &spec.run_id).await;
+        assert_eq!(info.state(), JobState::Succeeded, "{:?}", info.last_error);
+        assert_eq!(launches(&node.paths, &spec.run_id), vec![vec![0, 1], vec![1]]);
+        let profile = hardware(&mut node).await;
+        assert_eq!(verdict_code(&profile, 0), "RRS-H1003");
+        assert!(verdict_of(&profile, 1).unwrap().usable, "{profile:?}");
+    }
+
     // The node dies while GPU 1 is in progress and its worker dies too: the restarted node applies GPU 0's verdict
     // from the log, blames no GPU for the death, starts no further launch, and finalizes the job `failed` with
     // RRS-J3002 (contracts 4.4, "A node killed mid-job"; walk-through (d)).
@@ -634,9 +721,14 @@ mod on_linux {
         let spec = self_test_spec();
         first.client.start_job(spec.clone()).await.unwrap();
         wait_for_record(&paths, &spec.run_id, &spec.job_id, 1, false).await;
-        // The node dies first, then its worker: nothing of the first node sees the worker go.
+        // The node dies first, then its worker: nothing of the first node sees the worker go. The restart waits until
+        // the worker no longer runs, so the new node finds it gone rather than reattaching a dying process.
+        let worker_pid = read_job_file(&job_file_path(&run_dir(&paths, &spec.run_id)))
+            .unwrap()
+            .pid;
         first.runtime.shutdown_background();
         kill_job_groups_under(&folder.path);
+        wait_until_stopped(worker_pid).await;
         wait_until_socket_released(&node_socket_path(&paths)).await;
         let mut node = start_in(folder, TWO_GPU_FIXTURE, script, times(LONG, LONG), LONG).await;
         let info = wait_for_end(&mut node, &spec.job_id, &spec.run_id).await;

@@ -146,19 +146,14 @@ fn reattach_job(state: &Arc<NodeState>, job: UnfinishedJob) {
     if !adopt_reattached_job(state, &spec, &job.job_file, process.clone()) {
         return;
     }
-    if spec.kind() == JobKind::DoctorSelftest {
-        let job_file = &job.job_file;
-        let live = process.is_some();
-        reattach_self_test(
-            state,
-            &spec,
-            &job_file.environment_id,
-            &job_file.environment_lock_hash,
-            live,
-        );
+    let self_test = spec.kind() == JobKind::DoctorSelftest;
+    if self_test {
+        // A live self-test launch's end goes through the self-test's own decision (jobs/self_test.rs), which may
+        // start the next launch; its process is followed there.
+        reattach_self_test(state, &spec, &job.job_file, process.clone());
     }
     match process {
-        Some(identity) => watch_reattached_job(state, &spec.job_id, &job.run_folder, identity),
+        Some(identity) => watch_reattached_job(state, &spec.job_id, &job.run_folder, identity, !self_test),
         None => end_gone_job(state, &spec.job_id),
     }
 }
@@ -212,18 +207,27 @@ fn end_gone_job(state: &Arc<NodeState>, job_id: &str) {
     tokio::task::spawn_blocking(move || finish_vanished_job(&state, &job_id));
 }
 
-/// Starts a live reattached job's three watchers: its process, its time to register again, and its output lines.
-fn watch_reattached_job(state: &Arc<NodeState>, job_id: &str, run_folder: &Path, identity: ProcessIdentity) {
+/// Starts a live reattached job's three watchers: its process (unless `watch_process` is false: a self-test's launch
+/// is followed by jobs/self_test.rs), its time to register again, and its output lines.
+fn watch_reattached_job(
+    state: &Arc<NodeState>,
+    job_id: &str,
+    run_folder: &Path,
+    identity: ProcessIdentity,
+    watch_process: bool,
+) {
     tokio::spawn(follow_job_logs(
         Arc::clone(state),
         job_id.to_string(),
         logs_from_their_ends(run_folder),
     ));
-    tokio::spawn(watch_reattached_process(
-        Arc::clone(state),
-        job_id.to_string(),
-        identity,
-    ));
+    if watch_process {
+        tokio::spawn(watch_reattached_process(
+            Arc::clone(state),
+            job_id.to_string(),
+            identity,
+        ));
+    }
     tokio::spawn(wait_for_reconnect(Arc::clone(state), job_id.to_string()));
 }
 

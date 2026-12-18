@@ -514,7 +514,7 @@ fn job_file_is_live(path: &Path) -> bool {
     recorded_process(&job_file).is_some_and(|process| is_running_process(&process))
 }
 
-fn new_record(state: &NodeState, spec: &JobSpec) -> JobRecord {
+pub(crate) fn new_record(state: &NodeState, spec: &JobSpec) -> JobRecord {
     JobRecord {
         info: JobInfo {
             job_id: spec.job_id.clone(),
@@ -924,7 +924,7 @@ pub(crate) fn finish_vanished_job(state: &NodeState, job_id: &str) {
 
 /// What `classify_vanished` decides from: whether the worker registered, the node's kill and refusal, what this job
 /// wrote to the run's log, and the tail of `stderr.log`.
-fn vanished_facts(state: &NodeState, job_id: &str) -> Option<VanishedFacts> {
+pub(crate) fn vanished_facts(state: &NodeState, job_id: &str) -> Option<VanishedFacts> {
     let (record_facts, run_id, run_folder, stderr_start_offset) = {
         let table = lock_jobs(state);
         let record = find_record(&table, job_id)?;
