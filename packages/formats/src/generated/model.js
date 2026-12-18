@@ -219,14 +219,14 @@
 /**
  * Rotary position embedding of an attention op's queries and keys.
  * @typedef {object} RopeSettings
- * @property {number} [base] Base frequency, 1 or more (above 1 for yarn); 10000 by default.
+ * @property {number} [base] Base frequency, 0.000001 or more (not 1 for yarn); 10000 by default.
  * @property {"none" | "linear" | "llama3" | "yarn"} [scaling] none (the default), linear, llama3 or yarn.
- * @property {number} [factor] How far the context is extended, 1 or more; 1 by default.
+ * @property {number} [factor] How far the context is extended, 0.000001 or more; 1 by default.
  * @property {number} [original_max_position] Context length the model was trained on; required for llama3 and yarn.
  * @property {number} [low_freq_factor] llama3: the low frequency band's factor, below high_freq_factor, from 0.000001 to 1000000; 1 by default.
  * @property {number} [high_freq_factor] llama3: the high frequency band's factor, from 0.000001 to 1000000; 4 by default.
- * @property {number} [beta_fast] yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.
- * @property {number} [beta_slow] yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.
+ * @property {number} [beta_fast] yarn: the fast rotation bound, above 0; 32 by default.
+ * @property {number} [beta_slow] yarn: the slow rotation bound, above 0; 1 by default.
  */
 
 export {};

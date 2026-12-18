@@ -131,15 +131,19 @@ const MAX_SCORE_SCALE: f64 = 1e6;
 /// builds `head_dim / 2` frequencies on the CPU even for a model compiled on the meta device, so the size is capped far
 /// above every real model. The Python families' config readers use the same number (`families/family.py`).
 pub const MAX_HEAD_DIM: u64 = 4096;
-/// RoPE settings that keep every frequency, angle and yarn ramp bound finite (contracts 5.3). A base of 1 or more keeps
-/// the inverse frequencies at most 1 (below 1 they grow without bound), and yarn needs it above 1, since it divides by
-/// `ln(base)`; a factor of 1 or more keeps a scaled frequency from overflowing (Hugging Face requires it too); the
-/// llama3 band factors and the yarn betas inside the band range keep the band blend's division and yarn's logarithm
-/// finite for any `original_max_position`.
-const MIN_ROPE_BASE: f64 = 1.0;
-const MIN_ROPE_FACTOR: f64 = 1.0;
+/// The smallest RoPE base and factor (contracts 5.3), chosen for finiteness alone, not as a modelling rule. An inverse
+/// frequency is at most about `1 / base`, and a scaled one at most `1 / (base × factor)` (llama3 divides the medium
+/// band once more by the factor at most), so with both at 1e-6 or more every frequency stays below 1e12 and every angle
+/// below about 2e31 for any position a 64-bit sequence length allows: far inside float32, where the runtime computes
+/// them. No upper bound is needed: a huge base or factor only drives frequencies towards 0. Both must be finite, which
+/// any number the JSON reader accepts is.
+const MIN_ROPE_BASE: f64 = 1e-6;
+const MIN_ROPE_FACTOR: f64 = 1e-6;
+/// The range of llama3's two band factors (contracts 5.3).
 const MIN_ROPE_BAND_NUMBER: f64 = 1e-6;
 const MAX_ROPE_BAND_NUMBER: f64 = 1e6;
+/// yarn divides `ln(base)` into its ramp bounds, so a yarn base of exactly 1 is refused.
+const YARN_REFUSED_BASE: f64 = 1.0;
 const EXPECTED_POSITIVE: &str = "a whole number of 1 or more";
 const EXPECTED_POSITIVE_NUMBER: &str = "a number above 0";
 const EXPECTED_CLASS_COUNT: &str = "a whole number of 2 or more: a classifier needs two classes at least";
@@ -152,9 +156,10 @@ const EXPECTED_QK_NORM_OFFSET: &str = "true only with qk_norm: the offset is a s
 const EXPECTED_WINDOW: &str = "a window of 1 or more tokens, and only for variant sliding";
 const EXPECTED_KV_HEADS: &str = "a head count of 1 or more that divides head_count; for variant gqa, fewer than \
      head_count; for variant mha, left out or equal to head_count";
-const EXPECTED_ROPE: &str = "a finite base of 1 or more and a finite factor of 1 or more; for llama3 and yarn an \
+const EXPECTED_ROPE: &str = "a finite base and a finite factor, each 0.000001 or more; for llama3 and yarn an \
      original_max_position of 1 or more; for llama3 a low_freq_factor below its high_freq_factor, both from 0.000001 \
-     to 1000000; for yarn a base above 1 and a beta_fast and a beta_slow from 0.000001 to 1000000";
+     to 1000000; for yarn a base other than 1, and a beta_fast and a beta_slow above 0 that keep \
+     original_max_position / (beta × 2π) a finite number above 0";
 
 /// Token ids to vectors: `[...]` to `[..., embedding_size]`. `scale` multiplies each vector (Gemma 3 scales by the
 /// square root of its size); it changes no shape and no count.
@@ -653,7 +658,8 @@ fn score_scale_fits(scale: f64) -> bool {
 }
 
 /// Whether every frequency the settings give is finite (the bounds are explained at MIN_ROPE_BASE). Each scaling kind
-/// checks the fields it reads; the others keep their defaults and are not read.
+/// checks the fields it reads; the others keep their defaults and are not read. yarn is refused only where its ramp
+/// would divide by zero or take the logarithm of 0 or infinity.
 fn rope_fits(rope: &RopeSettings) -> bool {
     let base_fits = rope.base.is_finite() && rope.base >= MIN_ROPE_BASE;
     let factor_fits = rope.factor.is_finite() && rope.factor >= MIN_ROPE_FACTOR;
@@ -661,17 +667,19 @@ fn rope_fits(rope: &RopeSettings) -> bool {
         RopeScaling::NoScaling | RopeScaling::Linear => true,
         RopeScaling::Llama3 => rope.original_max_position > 0 && llama3_bands_fit(rope),
         RopeScaling::Yarn => {
-            rope.base > MIN_ROPE_BASE
+            rope.base != YARN_REFUSED_BASE
                 && rope.original_max_position > 0
-                && band_number_fits(rope.beta_fast)
-                && band_number_fits(rope.beta_slow)
+                && yarn_beta_fits(rope.beta_fast, rope.original_max_position)
+                && yarn_beta_fits(rope.beta_slow, rope.original_max_position)
         }
     };
     base_fits && factor_fits && scaling_fits
 }
 
 /// The blend between llama3's bands divides by `high_freq_factor - low_freq_factor`, so the low factor must be below
-/// the high one, and both inside the band range so the difference can't round to 0 in float32.
+/// the high one. The difference is taken in double, here, in the Python runtime (`blocks/rope.py`) and in Hugging
+/// Face's rule, so any low factor below the high one keeps it above 0 (1 and 1 + 1e-12 do, though their float32
+/// difference is 0).
 fn llama3_bands_fit(rope: &RopeSettings) -> bool {
     band_number_fits(rope.low_freq_factor)
         && band_number_fits(rope.high_freq_factor)
@@ -681,6 +689,13 @@ fn llama3_bands_fit(rope: &RopeSettings) -> bool {
 /// False for NaN and the infinities too, which fall outside any range.
 fn band_number_fits(value: f64) -> bool {
     (MIN_ROPE_BAND_NUMBER..=MAX_ROPE_BAND_NUMBER).contains(&value)
+}
+
+/// yarn takes `ln(original_max_position / (beta × 2π))` for each beta, so the quotient must be a finite number above 0.
+fn yarn_beta_fits(beta: f64, original_max_position: u64) -> bool {
+    // In the Python runtime's order of operations (`yarn_correction_dim`), so both sides agree at the edge.
+    let turns = original_max_position as f64 / (beta * 2.0 * std::f64::consts::PI);
+    beta > 0.0 && turns.is_finite() && turns > 0.0
 }
 
 /// False for 0, a negative number and NaN, which a comparison with 0 can't say is positive.
@@ -896,7 +911,7 @@ fn describe_rope() -> TypeDescription {
                 "base",
                 FieldKind::Number,
                 OPTIONAL,
-                "Base frequency, 1 or more (above 1 for yarn); 10000 by default.",
+                "Base frequency, 0.000001 or more (not 1 for yarn); 10000 by default.",
             ),
             field(
                 "scaling",
@@ -908,7 +923,7 @@ fn describe_rope() -> TypeDescription {
                 "factor",
                 FieldKind::Number,
                 OPTIONAL,
-                "How far the context is extended, 1 or more; 1 by default.",
+                "How far the context is extended, 0.000001 or more; 1 by default.",
             ),
             field(
                 "original_max_position",
@@ -933,13 +948,13 @@ fn describe_rope() -> TypeDescription {
                 "beta_fast",
                 FieldKind::Number,
                 OPTIONAL,
-                "yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.",
+                "yarn: the fast rotation bound, above 0; 32 by default.",
             ),
             field(
                 "beta_slow",
                 FieldKind::Number,
                 OPTIONAL,
-                "yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.",
+                "yarn: the slow rotation bound, above 0; 1 by default.",
             ),
         ],
     )
@@ -1489,11 +1504,12 @@ mod tests {
     }
 
     #[test]
-    fn a_rope_base_must_be_finite_and_one_or_more() {
+    fn a_rope_base_must_be_finite_and_at_least_the_bound() {
         for (base, fits) in [
             (1.0, true),
-            (0.999_999, false),
-            (0.5, false),
+            (0.5, true),
+            (MIN_ROPE_BASE, true),
+            (MIN_ROPE_BASE * 0.999_999, false),
             (0.0, false),
             (-10_000.0, false),
             (f64::INFINITY, false),
@@ -1508,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rope_factor_must_be_finite_and_one_or_more_for_every_kind() {
+    fn a_rope_factor_must_be_finite_and_at_least_the_bound_for_every_kind() {
         for scaling in [
             RopeScaling::NoScaling,
             RopeScaling::Linear,
@@ -1519,7 +1535,9 @@ mod tests {
                 (1.0, true),
                 (32.0, true),
                 (1e300, true),
-                (0.999_999, false),
+                (0.5, true),
+                (MIN_ROPE_FACTOR, true),
+                (MIN_ROPE_FACTOR * 0.999_999, false),
                 (0.0, false),
                 (f64::INFINITY, false),
                 (f64::NAN, false),
@@ -1541,6 +1559,8 @@ mod tests {
             (1.0, 4.0, true),
             (MIN_ROPE_BAND_NUMBER, MAX_ROPE_BAND_NUMBER, true),
             (1.0, 1.000_001, true),
+            // The difference is taken in double: 1e-12 apart fits, though float32 would call them equal.
+            (1.0, 1.0 + 1e-12, true),
             (4.0, 4.0, false),
             (4.0, 1.0, false),
             (MIN_ROPE_BAND_NUMBER / 2.0, 4.0, false),
@@ -1568,14 +1588,18 @@ mod tests {
     }
 
     #[test]
-    fn yarn_betas_must_be_in_range() {
+    fn yarn_betas_must_keep_the_ramp_finite() {
         assert!(rope_fits(&yarn_rope()));
+        // original_max_position 8192: the quotient overflows for a beta below about 7e-306.
         for (beta, fits) in [
-            (MIN_ROPE_BAND_NUMBER, true),
-            (MAX_ROPE_BAND_NUMBER, true),
-            (MIN_ROPE_BAND_NUMBER / 2.0, false),
-            (MAX_ROPE_BAND_NUMBER * 2.0, false),
+            (1e-7, true),
+            (1e7, true),
+            (1e-300, true),
+            (1e300, true),
+            (1e-306, false),
             (0.0, false),
+            (-1.0, false),
+            (f64::INFINITY, false),
             (f64::NAN, false),
         ] {
             let fast = RopeSettings {
@@ -1593,12 +1617,15 @@ mod tests {
             ..yarn_rope()
         };
         assert!(!rope_fits(&without_length));
-        // yarn divides by ln(base), so its base must be above 1; the other kinds take 1.
+        // yarn divides by ln(base), so its base can't be 1; just either side of 1 fits, and the other kinds take 1.
         let base_one = RopeSettings {
             base: 1.0,
             ..yarn_rope()
         };
         assert!(!rope_fits(&base_one));
+        for base in [0.5, 1.0 - 1e-12, 1.0 + 1e-12] {
+            assert!(rope_fits(&RopeSettings { base, ..yarn_rope() }), "yarn base {base}");
+        }
         assert!(rope_fits(&RopeSettings {
             base: 1.0,
             ..llama3_rope()
