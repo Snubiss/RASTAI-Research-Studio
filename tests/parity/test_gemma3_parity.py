@@ -2,23 +2,24 @@
 runtime against transformers' Gemma3ForCausalLM, from one folder of seeded random weights written by our writer, on
 the four prompts of parity_prompts.py.
 
-Why bit identity is the gate here. Spike 01's statistics (the bf16 drift ratio of 1.25, its top-1 margin of 1 point,
-the mean KL) were fixed for a real model scored over thousands of positions. On a tiny random-weight model they are
-both too noisy and too weak: one flipped near-tie on a prompt of 46 scored positions is 2.2 points, so a bf16 run on
-another kernel than the reference's fails with no bug anywhere, while a real bf16 rounding bug can pass (on Llama,
-norms that scale before the cast leave the drift ratio between 0.76 and 1.05; test_llama_parity.py). What does see
-the small real bugs is bit identity: test_logits_are_bit_identical_to_the_reference_at_the_same_kernel holds
-Rastai's logits to the reference's with torch.equal, eager with eager and sdpa with sdpa, in fp32 and bf16, on every
-prompt and every position. That is stricter than the issue, which asks it of eager fp32 alone (the
-[float32-eager-eager] case). It holds on the CPU, on one thread (tests/conftest.py CPU_THREADS) and with this torch
-and transformers pair; a torch or transformers upgrade that breaks it is a difference to investigate and explain,
-not a reason to loosen the test by reflex. The spike's constants stay in parity_criteria.py for real weights (M2-10).
+Why bit identity is the gate here. Spike 01's statistics (the bf16 drift ratio of 1.25, its top-1 margin of 1 point, the
+mean KL) were fixed for a real model scored over thousands of positions. On a tiny random-weight model they are both too
+noisy and too weak: one flipped near-tie on a prompt of 46 scored positions is 2.2 points, so a bf16 run on another
+kernel than the reference's fails with no bug anywhere, while a real bf16 rounding bug can pass (on Llama, norms that
+scale before the cast leave the drift ratio between 0.76 and 1.05; test_llama_parity.py). What does see the small real
+bugs is bit identity: test_logits_are_bit_identical_to_the_reference_at_the_same_kernel holds Rastai's logits to the
+reference's with torch.equal, eager with eager and sdpa with sdpa, in fp32 and bf16, on every prompt and every position.
+That is stricter than the issue, which asks it of eager fp32 alone (the [float32-eager-eager] case). It holds on the
+CPU, on one thread (tests/conftest.py CPU_THREADS) and with torch 2.14.1+cpu and transformers 5.17.0
+(python/envs/cpu/uv.lock), the pair the bit identity was measured with; a torch or transformers upgrade that breaks it
+is a difference to investigate and explain, not a reason to loosen the test by reflex. The spike's constants stay in
+parity_criteria.py for real weights (M2-10).
 
 The spec's clauses keep a test each, named after it, and none of them can fail on logits that are equal:
-- fp32 max |Δlogit| ≤ 5e-3 (test_fp32_max_abs_logit_difference_is_within_the_limit) and top-1 agreement on every
-  scored position (test_fp32_top1_agrees_on_every_scored_position), for every prompt, each of Rastai's kernels
-  (eager, sdpa, math) against each of the reference's (eager, sdpa). Rastai's math kernel has no counterpart in
-  transformers, so these bounds are the only ones it is held to.
+- fp32 max |Δlogit| ≤ 5e-3 (test_fp32_max_abs_logit_difference_is_within_the_limit) and top-1 agreement on every scored
+  position (test_fp32_top1_agrees_on_every_scored_position), for every prompt, each of Rastai's kernels (eager, sdpa,
+  math) against each of the reference's (eager, sdpa). Rastai's math kernel has no counterpart in transformers; see
+  below for its bf16 bound.
 - bf16 drift from fp32 no worse than the reference's own (test_bf16_drift_from_fp32_is_no_worse_than_the_references):
   parity_criteria.bf16_drift_problems with everything at one kernel: Rastai's bf16 eager logits and the reference's
   bf16 eager logits, each measured from the reference's fp32 eager logits, and the same for sdpa, so equal logits
@@ -26,20 +27,32 @@ The spec's clauses keep a test each, named after it, and none of them can fail o
 - decode through the KV caches equals one full pass (test_decode_through_the_caches_equals_one_full_pass): the last
   DECODED_TOKEN_COUNT tokens one at a time against the full pass of each kernel, in fp32, within 5e-3. On the long
   prompt the decoded tokens wrap the sliding layers' ring caches (window 4) many times.
-- template-forced positions skipped (test_template_forced_positions_are_not_scored): on the chat prompt, Rastai's
-  logits with every forced row replaced by nonsense still pass, the same table fails when every position is
-  compared, and a scored row changed the same way fails.
+- template-forced positions skipped (test_template_forced_positions_are_not_scored): on the chat prompt, Rastai's logits
+  with every forced row replaced by nonsense still pass, the same table fails when every position is compared, and a
+  scored row changed the same way fails.
 
-What this does not prove: the weights are random and tiny (hidden size 32, 8 layers, a vocabulary of 96) and run on
-the CPU. It says nothing about real Gemma 3 weights, their tensor names in a real checkpoint, a real tokenizer or
-chat template beyond fixtures/parity/, or GPU numerics, TF32 and the GPU's SDPA kernels: those are the nightly
-real-weight parity (M2-10). Bit identity is measured on this CPU, one thread, and this torch build only.
+Rastai's math kernel, beyond the spec's clauses: in fp32 it is held to the bounds above; in bf16
+(test_bf16_math_kernel_drifts_from_fp32_no_more_than_the_eager_kernel) its drift from the reference's fp32 eager logits
+may be at most BF16_DRIFT_RATIO_LIMIT times that of Rastai's own bf16 eager logits, which are bit-identical to the
+reference's. The ratio alone, with no top-1 margin; measured at 0.91 to 1.00 on the four prompts.
+
+What this does not prove: the weights are random and tiny (hidden size 32, 8 layers, a vocabulary of 96) and run on the
+CPU. It says nothing about real Gemma 3 weights, their tensor names in a real checkpoint, a real tokenizer or chat
+template beyond fixtures/parity/, or GPU numerics, TF32 and the GPU's SDPA kernels: those are the nightly real-weight
+parity (M2-10). Bit identity is measured on this CPU, one thread, and torch 2.14.1+cpu and transformers 5.17.0
+(python/envs/cpu/uv.lock) only.
+
+The template-forced test checks the skip only: that positions in the forced set are left out and the others are not.
+Whether the set is right, that it holds the positions the template wrote and no others, rests on test_template_forced.py
+(M2-08, #342), which checks find_template_forced_positions and message_spans on their own. bf16 decode through the KV
+caches is not tested: the decode test runs in fp32 only, and the issue asks no more.
 """
 
 import pytest
 import torch
 from hf_reference import ATTENTION_EAGER, ATTENTION_SDPA, load_reference_model, reference_logits
 from parity_criteria import (
+    BF16_DRIFT_RATIO_LIMIT,
     DECODED_TOKEN_COUNT,
     FP32_MAX_ABS_LOGIT_DIFF_LIMIT,
     FP32_TOP1_AGREEMENT_REQUIRED,
@@ -47,6 +60,7 @@ from parity_criteria import (
     bit_identity_problems,
     compare_logits,
     decode_problems,
+    drift_ratio,
     fp32_parity_problems,
 )
 from parity_models import (
@@ -58,7 +72,7 @@ from parity_models import (
     read_config,
 )
 from parity_prompts import CHAT_PROMPT_NAME, build_parity_prompts, scored_positions
-from rastai_models.attention_kernel import KERNEL_EAGER, KERNEL_SDPA
+from rastai_models.attention_kernel import KERNEL_EAGER, KERNEL_MATH, KERNEL_SDPA
 
 GEMMA3_CONFIG = "models/gemma3/config.json"
 DTYPES = (torch.float32, torch.bfloat16)
@@ -173,6 +187,37 @@ def test_bf16_drift_from_fp32_is_no_worse_than_the_references(reference, rastai,
         reference_drift = compare_logits(prompt.name, fp32[prompt.name], reference_bf16, positions)
         rastai_drift = compare_logits(prompt.name, fp32[prompt.name], rastai_bf16, positions)
         problems += bf16_drift_problems(reference_drift, rastai_drift)
+    assert problems == []
+
+
+# ---- bf16: the math kernel, against Rastai's own eager kernel ----
+
+
+def test_bf16_math_kernel_drifts_from_fp32_no_more_than_the_eager_kernel(reference, rastai, prompts):
+    """The math kernel has no counterpart in the reference, so its bf16 logits are held to Rastai's bf16 eager logits
+    (bit-identical to the reference's, above): each measured from the reference's fp32 eager logits, the math
+    kernel's mean |Δlogit| may be at most BF16_DRIFT_RATIO_LIMIT times the eager kernel's. The drift ratio alone, no
+    top-1 margin: on a few dozen positions one flipped near-tie is more than the margin. It can't pass for want of
+    something to compare: the eager drift must be above zero (a bf16 run that isn't one would leave both drifts at
+    zero and the ratio at 0), and the math kernel's logits must not be the eager kernel's (a kernel name lost on the
+    way would compare eager with itself and give a ratio of 1)."""
+    fp32 = reference[torch.float32, ATTENTION_EAGER]
+    problems = []
+    for prompt in prompts:
+        positions = scored_positions(prompt)
+        eager_bf16 = rastai[torch.bfloat16, KERNEL_EAGER][prompt.name]
+        math_bf16 = rastai[torch.bfloat16, KERNEL_MATH][prompt.name]
+        assert not torch.equal(math_bf16, eager_bf16), f"prompt {prompt.name!r}: the math kernel's logits are eager's"
+        eager_drift = compare_logits(prompt.name, fp32[prompt.name], eager_bf16, positions)
+        math_drift = compare_logits(prompt.name, fp32[prompt.name], math_bf16, positions)
+        assert eager_drift.mean_abs_diff > 0.0, f"prompt {prompt.name!r}: the bf16 eager logits don't drift from fp32"
+        ratio = drift_ratio(eager_drift, math_drift)
+        if ratio > BF16_DRIFT_RATIO_LIMIT:
+            problems.append(
+                f"prompt {prompt.name!r}: the math kernel's bf16 drift from fp32 is {ratio:.3f} times the eager"
+                f" kernel's (mean |Δlogit| {math_drift.mean_abs_diff:.3e} against {eager_drift.mean_abs_diff:.3e}),"
+                f" over {BF16_DRIFT_RATIO_LIMIT}"
+            )
     assert problems == []
 
 
