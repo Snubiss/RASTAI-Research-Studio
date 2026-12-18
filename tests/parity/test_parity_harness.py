@@ -148,6 +148,17 @@ def test_a_model_drifts_by_nothing_from_its_own_logits(model_folder, prompts) ->
         assert bf16_drift_problems(same, same) == []
 
 
+def test_equal_bf16_drifts_always_pass(model_folder, prompts) -> None:
+    """Two runs at the same kernel that give equal bf16 logits give equal drifts, and the bf16 check passes them,
+    flipped near-ties and all: the reference's own bf16 drift against itself."""
+    fp32 = reference_tables(model_folder, torch.float32, ATTENTION_EAGER, prompts)
+    bf16 = reference_tables(model_folder, torch.bfloat16, ATTENTION_EAGER, prompts)
+    for prompt in prompts:
+        drift = compare_logits(prompt.name, fp32[prompt.name], bf16[prompt.name], scored_positions(prompt))
+        assert drift.mean_abs_diff > 0.0
+        assert bf16_drift_problems(drift, drift) == []
+
+
 # ---- a perturbed weight fails with the position and |Δlogit| ----
 
 
