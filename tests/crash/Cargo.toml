@@ -21,8 +21,9 @@ rastai-proto = { path = "../../crates/rastai-proto" }
 rastai-diag = { path = "../../crates/rastai-diag" }
 # Commands over daemon.sock, as the CLI sends them.
 rastai-transport = { path = "../../crates/rastai-transport" }
-# A current-thread runtime for each request over daemon.sock; the rows themselves are plain threads that poll.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+# A current-thread runtime for each request over daemon.sock; the rows themselves are plain threads that poll. The
+# download row runs the fake Hub (fixtures/hf-server/fake_hub.rs) on its own runtime, which needs net and io-util.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "net", "io-util"] }
 # The Connect JSON bodies of Execute, job.json and command results.
 serde_json = { workspace = true }
 

@@ -1,0 +1,533 @@
+//! Reading the Hugging Face cache without leaving it (contracts 6.6, "Reading the cache never follows a link out of
+//! it" and `model.list`'s bounds; 8.1). `model.list` and `model.inspect` read what the node's downloads and other HF
+//! tools wrote; hf_cache.rs owns how that is written.
+//!
+//! - **The link rule.** A snapshot entry is read only through a symlink whose target, resolved lexically against the
+//!   entry's folder (no `canonicalize`), is `<repository folder>/blobs/<name>` with `<name>` a plain id, or as a
+//!   regular file in `snapshots/` (a cache made without symlinks). Either is opened with `O_NOFOLLOW` (Windows: a
+//!   reparse point is refused) and must be a regular file by the open handle's metadata, so nothing can be swapped
+//!   between the check and the open. Anything else is skipped with its reason and counts 0 bytes.
+//! - **Inputs are bounded.** A repository id, a revision and a commit pass `is_repository_id`, `is_revision` and
+//!   `is_commit` before they become a path; a cache folder name becomes a repository id only through
+//!   `repository_of_folder`.
+//! - **The scan is bounded** (`scan_cache`): at most `MAX_REPOSITORY_FOLDERS` repositories, `MAX_SNAPSHOTS_PER_REPOSITORY`
+//!   snapshots each, `MAX_ENTRIES_PER_SNAPSHOT` entries each and `SCAN_ENTRY_BUDGET` directory entries and checks in
+//!   all. Past any of them the scan says it was cut, and a snapshot the budget cut short is left out whole.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use crate::hf_cache::{is_safe_relative_name, ref_path};
+
+/// The bounds of contracts 6.6 `model.list`.
+pub const MAX_REPOSITORY_FOLDERS: usize = 10_000;
+pub const MAX_SNAPSHOTS_PER_REPOSITORY: usize = 256;
+pub const MAX_ENTRIES_PER_SNAPSHOT: usize = 4096;
+/// Every `readdir` entry and every link or file checked counts one.
+pub const SCAN_ENTRY_BUDGET: u64 = 1_000_000;
+/// The most bytes of a `refs/<revision>` file read: a commit and a newline fit well within it.
+pub const REF_READ_LIMIT_BYTES: u64 = 64;
+/// The skipped entries a scan keeps the reasons of, for the caller's log; the rest are only counted.
+pub const SKIPPED_REASONS_KEPT: usize = 16;
+const MODEL_FOLDER_PREFIX: &str = "models--";
+const REPOSITORY_SEPARATOR: &str = "--";
+const BLOBS_FOLDER: &str = "blobs";
+const SNAPSHOTS_FOLDER: &str = "snapshots";
+const REPOSITORY_PART_LIMIT: usize = 96;
+const REVISION_LIMIT_BYTES: usize = 255;
+const COMMIT_HEX_DIGITS: usize = 40;
+/// The characters a revision may not hold besides spaces and control characters (contracts 6.6).
+const REVISION_REFUSED_CHARACTERS: &[char] = &['\\', '?', '#', '%'];
+/// `O_NOFOLLOW` without libc, which this crate doesn't use (contracts 12.2): the value each kernel's headers give it.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const OPEN_NO_FOLLOW: i32 = 0o100_000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const OPEN_NO_FOLLOW: i32 = 0o400_000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const OPEN_NO_FOLLOW: i32 = 0x0100;
+/// Windows: open a reparse point itself rather than what it points at, so the handle's metadata shows it.
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const NOT_A_BLOB_LINK_REASON: &str = "a link whose target isn't a blob of its repository";
+const NOT_A_REGULAR_FILE_REASON: &str = "not a regular file";
+
+/// A repository id: one part or two joined by `/`, each 1 to 96 characters from `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `_`
+/// and `-`, not starting with `.` or `-`, without `..` or `--` (contracts 6.6).
+pub fn is_repository_id(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('/').collect();
+    parts.len() <= 2 && parts.iter().all(|part| is_repository_part(part))
+}
+
+fn is_repository_part(part: &str) -> bool {
+    let allowed = |character: char| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-');
+    !part.is_empty()
+        && part.len() <= REPOSITORY_PART_LIMIT
+        && part.chars().all(allowed)
+        && !part.starts_with(['.', '-'])
+        && !part.contains("..")
+        && !part.contains("--")
+}
+
+/// A commit: 40 lowercase hex characters.
+pub fn is_commit(text: &str) -> bool {
+    text.len() == COMMIT_HEX_DIGITS && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A revision: a commit, or 1 to 255 printable ASCII characters without a space, `\`, `?`, `#` or `%` that
+/// `is_safe_relative_name` accepts (a branch such as `refs/pr/1` is two parts). An empty part (`a//b`), which a path
+/// would fold away, is refused too: no git ref has one, and two spellings must not name one ref file.
+pub fn is_revision(text: &str) -> bool {
+    if is_commit(text) {
+        return true;
+    }
+    let printable = text.chars().all(|character| character.is_ascii_graphic());
+    !text.is_empty()
+        && text.len() <= REVISION_LIMIT_BYTES
+        && printable
+        && !text.contains(REVISION_REFUSED_CHARACTERS)
+        && !text.split('/').any(str::is_empty)
+        && is_safe_relative_name(text)
+}
+
+/// The repository id a cache folder holds: `models--<org>--<name>` or `models--<name>`, when it decodes to a valid id.
+pub fn repository_of_folder(folder_name: &str) -> Option<String> {
+    let encoded = folder_name.strip_prefix(MODEL_FOLDER_PREFIX)?;
+    let repository = encoded.replace(REPOSITORY_SEPARATOR, "/");
+    is_repository_id(&repository).then_some(repository)
+}
+
+// ---- The link rule ----
+
+/// Opens a snapshot entry by the link rule (see the top). `Err` is why it was skipped.
+pub fn open_cached_entry(repo_dir: &Path, entry: &Path) -> Result<File, String> {
+    let metadata = fs::symlink_metadata(entry).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() {
+        let blob = blob_of_link(repo_dir, entry).ok_or_else(|| NOT_A_BLOB_LINK_REASON.to_string())?;
+        return open_regular_file(&blob);
+    }
+    open_regular_file(entry)
+}
+
+/// The blob a snapshot link names, when its target resolves lexically to `<repo_dir>/blobs/<plain id>`.
+fn blob_of_link(repo_dir: &Path, link: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(link).ok()?;
+    let folder = link.parent()?;
+    let resolved = resolve_lexically(folder, &target)?;
+    let name = resolved.file_name()?.to_str()?;
+    let blobs = repo_dir.join(BLOBS_FOLDER);
+    let names_a_blob = resolved.parent() == Some(blobs.as_path()) && is_plain_id(name);
+    names_a_blob.then_some(resolved)
+}
+
+/// `target` joined to `folder` with `.` and `..` worked out on the text alone. An absolute target, or one that climbs
+/// above the root, resolves to nothing.
+fn resolve_lexically(folder: &Path, target: &Path) -> Option<PathBuf> {
+    if target.is_absolute() {
+        return None;
+    }
+    let mut resolved = folder.to_path_buf();
+    for component in target.components() {
+        match component {
+            Component::Normal(part) => resolved.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
+/// A blob name: letters and digits only, so it is one path part.
+fn is_plain_id(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_alphanumeric())
+}
+
+/// Opens a file without following a final link, and keeps it only when the open handle is a regular file.
+pub fn open_regular_file(path: &Path) -> Result<File, String> {
+    let file = no_follow_options().open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_file() {
+        return Err(NOT_A_REGULAR_FILE_REASON.to_string());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn no_follow_options() -> OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(OPEN_NO_FOLLOW);
+    options
+}
+
+#[cfg(windows)]
+fn no_follow_options() -> OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(OPEN_REPARSE_POINT);
+    options
+}
+
+/// The commit `refs/<revision>` names: at most `REF_READ_LIMIT_BYTES`, read without following a link, and a commit.
+pub fn read_ref_commit(repo_dir: &Path, revision: &str) -> Option<String> {
+    let file = open_regular_file(&ref_path(repo_dir, revision)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(REF_READ_LIMIT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > REF_READ_LIMIT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let commit = text.trim();
+    is_commit(commit).then(|| commit.to_string())
+}
+
+// ---- The scan of model.list ----
+
+/// One snapshot the scan found: the repository id, the commit and the bytes its entries hold by the link rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSummary {
+    pub repository: String,
+    pub commit: String,
+    pub size_bytes: u64,
+}
+
+/// What `scan_cache` found. `cut` is true when a bound or the budget left something out; `skipped_count` entries were
+/// skipped, the first `SKIPPED_REASONS_KEPT` with their path and reason in `skipped`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheScan {
+    pub snapshots: Vec<SnapshotSummary>,
+    pub cut: bool,
+    pub skipped_count: u64,
+    pub skipped: Vec<String>,
+}
+
+/// How much of the budget is left, and what the scan has found so far.
+struct Scan {
+    budget_left: u64,
+    found: CacheScan,
+}
+
+impl Scan {
+    /// Takes one unit of the budget; false (and the scan cut) when none is left.
+    fn take(&mut self) -> bool {
+        if self.budget_left == 0 {
+            self.found.cut = true;
+            return false;
+        }
+        self.budget_left -= 1;
+        true
+    }
+
+    fn skip(&mut self, path: &Path, reason: &str) {
+        self.found.skipped_count += 1;
+        if self.found.skipped.len() < SKIPPED_REASONS_KEPT {
+            self.found.skipped.push(format!("{}: {reason}", path.display()));
+        }
+    }
+}
+
+/// Every snapshot in the hub cache under the bounds (see the top), in no particular order. A cache folder that doesn't
+/// exist is an empty scan; a folder that can't be read is skipped.
+pub fn scan_cache(hub_root: &Path) -> CacheScan {
+    scan_cache_within(hub_root, SCAN_ENTRY_BUDGET)
+}
+
+/// `scan_cache` with a budget of the caller's choosing, so a test can spend it.
+pub fn scan_cache_within(hub_root: &Path, budget: u64) -> CacheScan {
+    let mut scan = Scan {
+        budget_left: budget,
+        found: CacheScan::default(),
+    };
+    let Some(mut repositories) = folder_names(&mut scan, hub_root) else {
+        return scan.found;
+    };
+    repositories.retain(|name| repository_of_folder(name).is_some());
+    repositories.sort();
+    if repositories.len() > MAX_REPOSITORY_FOLDERS {
+        repositories.truncate(MAX_REPOSITORY_FOLDERS);
+        scan.found.cut = true;
+    }
+    for folder in repositories {
+        if !scan_repository(&mut scan, hub_root, &folder) {
+            break;
+        }
+    }
+    scan.found
+}
+
+/// The snapshots of one repository; false once the budget is spent.
+fn scan_repository(scan: &mut Scan, hub_root: &Path, folder: &str) -> bool {
+    let Some(repository) = repository_of_folder(folder) else {
+        return true;
+    };
+    let repo_dir = hub_root.join(folder);
+    let snapshots_dir = repo_dir.join(SNAPSHOTS_FOLDER);
+    let Some(mut commits) = folder_names(scan, &snapshots_dir) else {
+        return scan.budget_left > 0;
+    };
+    commits.retain(|name| is_commit(name));
+    commits.sort();
+    if commits.len() > MAX_SNAPSHOTS_PER_REPOSITORY {
+        commits.truncate(MAX_SNAPSHOTS_PER_REPOSITORY);
+        scan.found.cut = true;
+    }
+    for commit in commits {
+        let Some(size_bytes) = snapshot_size(scan, &repo_dir, &snapshots_dir.join(&commit)) else {
+            return false;
+        };
+        scan.found.snapshots.push(SnapshotSummary {
+            repository: repository.clone(),
+            commit,
+            size_bytes,
+        });
+    }
+    true
+}
+
+/// The names in a folder, each `readdir` entry taking one unit; None when the folder can't be read (skipped, or
+/// missing) or the budget ran out.
+fn folder_names(scan: &mut Scan, folder: &Path) -> Option<Vec<String>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            scan.skip(folder, &error.to_string());
+            return None;
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if !scan.take() {
+            return None;
+        }
+        match entry {
+            Ok(entry) => names.push(entry.file_name().to_string_lossy().into_owned()),
+            Err(error) => scan.skip(folder, &error.to_string()),
+        }
+    }
+    Some(names)
+}
+
+/// The bytes a snapshot's entries hold by the link rule, through its real subfolders, reading at most
+/// `MAX_ENTRIES_PER_SNAPSHOT` entries. None when the budget ran out inside it.
+fn snapshot_size(scan: &mut Scan, repo_dir: &Path, snapshot: &Path) -> Option<u64> {
+    let mut size_bytes: u64 = 0;
+    let mut entries_read = 0;
+    let mut folders = vec![snapshot.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) => {
+                scan.skip(&folder, &error.to_string());
+                continue;
+            }
+        };
+        for entry in entries {
+            if entries_read == MAX_ENTRIES_PER_SNAPSHOT {
+                scan.found.cut = true;
+                return Some(size_bytes);
+            }
+            entries_read += 1;
+            // The readdir entry, then the check of the link or file.
+            if !scan.take() || !scan.take() {
+                return None;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(path),
+                _ => size_bytes = size_bytes.saturating_add(entry_size(scan, repo_dir, &path)),
+            }
+        }
+    }
+    Some(size_bytes)
+}
+
+fn entry_size(scan: &mut Scan, repo_dir: &Path, entry: &Path) -> u64 {
+    match open_cached_entry(repo_dir, entry).and_then(|file| file.metadata().map_err(|error| error.to_string())) {
+        Ok(metadata) => metadata.len(),
+        Err(reason) => {
+            scan.skip(entry, &reason);
+            0
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::hf_cache::{blob_path, link_snapshot, repo_dir};
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn temporary_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rnode-cache-reads-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write_blob(repo: &Path, blob_name: &str, bytes: &[u8]) {
+        let path = blob_path(repo, blob_name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn repository_ids_and_revisions_are_bounded() {
+        for good in ["gpt2", "google/gemma-3-1b-it", "a.b_c-d/E9", &"x".repeat(96)] {
+            assert!(is_repository_id(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "a/b/c",
+            ".hidden",
+            "-dash",
+            "a..b",
+            "a--b",
+            "a b",
+            "a\\b",
+            &"x".repeat(97),
+            "é",
+        ] {
+            assert!(!is_repository_id(bad), "{bad}");
+        }
+        for good in ["main", "refs/pr/1", "v1.0", COMMIT] {
+            assert!(is_revision(good), "{good}");
+        }
+        for bad in [
+            "",
+            "a b",
+            "a?b",
+            "a#b",
+            "a%b",
+            "a\\b",
+            "../main",
+            "/main",
+            "a//b",
+            &"x".repeat(256),
+        ] {
+            assert!(!is_revision(bad), "{bad}");
+        }
+        assert_eq!(
+            repository_of_folder("models--google--gemma-3-1b-it").as_deref(),
+            Some("google/gemma-3-1b-it")
+        );
+        assert_eq!(repository_of_folder("models--gpt2").as_deref(), Some("gpt2"));
+        assert_eq!(repository_of_folder("models--a--b--c"), None);
+        assert_eq!(repository_of_folder("datasets--a--b"), None);
+    }
+
+    // Contracts 6.6: a link is read only when it resolves, on its text, to a blob of its own repository; a regular
+    // file in the snapshot is read; anything else is skipped.
+    #[test]
+    fn only_links_into_the_repositorys_blobs_and_regular_files_are_read() {
+        let root = temporary_root("link-rule");
+        let repo = repo_dir(&root, "acme/tiny");
+        write_blob(&repo, "abc123", b"weights");
+        link_snapshot(&repo, COMMIT, "model.safetensors", "abc123").unwrap();
+        link_snapshot(&repo, COMMIT, "sub/config.json", "abc123").unwrap();
+        let snapshot = repo.join("snapshots").join(COMMIT);
+        assert!(open_cached_entry(&repo, &snapshot.join("model.safetensors")).is_ok());
+        assert!(open_cached_entry(&repo, &snapshot.join("sub/config.json")).is_ok());
+        fs::write(snapshot.join("plain.json"), b"{}").unwrap();
+        assert!(open_cached_entry(&repo, &snapshot.join("plain.json")).is_ok());
+
+        let outside = root.join("secret.txt");
+        fs::write(&outside, b"secret").unwrap();
+        let other = repo_dir(&root, "acme/other");
+        write_blob(&other, "abc123", b"other");
+        let refused: [(&str, PathBuf); 4] = [
+            ("absolute.json", outside.clone()),
+            ("climbs.json", PathBuf::from("../../../secret.txt")),
+            (
+                "other-repo.json",
+                PathBuf::from("../../../models--acme--other/blobs/abc123"),
+            ),
+            ("not-plain.json", PathBuf::from("../../blobs/abc.123")),
+        ];
+        for (name, target) in refused {
+            std::os::unix::fs::symlink(&target, snapshot.join(name)).unwrap();
+            assert!(open_cached_entry(&repo, &snapshot.join(name)).is_err(), "{name}");
+        }
+        // A blob that is itself a link is refused by O_NOFOLLOW, whatever it points at.
+        std::os::unix::fs::symlink(&outside, blob_path(&repo, "def456")).unwrap();
+        link_snapshot(&repo, COMMIT, "swapped.json", "def456").unwrap();
+        assert!(open_cached_entry(&repo, &snapshot.join("swapped.json")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_ref_names_a_commit_within_its_bound() {
+        let root = temporary_root("refs");
+        let repo = repo_dir(&root, "acme/tiny");
+        fs::create_dir_all(repo.join("refs")).unwrap();
+        fs::write(repo.join("refs/main"), format!("{COMMIT}\n")).unwrap();
+        assert_eq!(read_ref_commit(&repo, "main").as_deref(), Some(COMMIT));
+        fs::write(repo.join("refs/long"), "a".repeat(65)).unwrap();
+        assert_eq!(read_ref_commit(&repo, "long"), None);
+        fs::write(repo.join("refs/branch"), "main").unwrap();
+        assert_eq!(read_ref_commit(&repo, "branch"), None);
+        assert_eq!(read_ref_commit(&repo, "missing"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // model.list's source: one row per repository folder and commit, sized by the link rule; a skipped entry counts 0.
+    #[test]
+    fn the_scan_sizes_each_snapshot_by_the_link_rule() {
+        let root = temporary_root("scan");
+        let repo = repo_dir(&root, "acme/tiny");
+        write_blob(&repo, "abc123", b"12345");
+        write_blob(&repo, "def456", b"123");
+        link_snapshot(&repo, COMMIT, "model.safetensors", "abc123").unwrap();
+        link_snapshot(&repo, COMMIT, "sub/config.json", "def456").unwrap();
+        let outside = root.join("secret.txt");
+        fs::write(&outside, b"0123456789").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("snapshots").join(COMMIT).join("leak")).unwrap();
+        fs::create_dir_all(repo.join("snapshots/not-a-commit")).unwrap();
+        fs::create_dir_all(root.join("models--bad--name--here")).unwrap();
+        let scan = scan_cache(&root);
+        assert_eq!(
+            scan.snapshots,
+            [SnapshotSummary {
+                repository: "acme/tiny".to_string(),
+                commit: COMMIT.to_string(),
+                size_bytes: 8,
+            }]
+        );
+        assert!(!scan.cut);
+        assert_eq!(scan.skipped_count, 1);
+        assert!(scan_cache(&root.join("missing")).snapshots.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // The budget: a snapshot the budget cuts short is left out whole, and the scan says it was cut.
+    #[test]
+    fn a_spent_budget_cuts_the_scan_and_keeps_only_whole_snapshots() {
+        let root = temporary_root("budget");
+        for name in ["acme/a", "acme/b"] {
+            let repo = repo_dir(&root, name);
+            write_blob(&repo, "abc123", b"12345");
+            link_snapshot(&repo, COMMIT, "one", "abc123").unwrap();
+            link_snapshot(&repo, COMMIT, "two", "abc123").unwrap();
+        }
+        // The root (2 entries), then per repository: its snapshots (1) and 2 entries at 2 units each.
+        let whole = scan_cache_within(&root, 2 + 5 + 5);
+        assert_eq!(whole.snapshots.len(), 2);
+        assert!(!whole.cut);
+        let cut = scan_cache_within(&root, 2 + 5 + 4);
+        assert_eq!(cut.snapshots.len(), 1);
+        assert_eq!(cut.snapshots[0].repository, "acme/a");
+        assert!(cut.cut);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

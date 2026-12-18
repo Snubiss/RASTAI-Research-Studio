@@ -1,0 +1,6 @@
+{
+  "families": [
+    { "name": "gemma3", "model_types": ["gemma3", "gemma3_text"] },
+    { "name": "llama", "model_types": ["llama"] }
+  ]
+}
