@@ -315,7 +315,7 @@ sequenceDiagram
   WK->>WK: append hardware.self_test_started (GPUs, fingerprint)
   loop each GPU, ascending, an equal share of the 20 s budget
     WK->>WK: append hardware.gpu_self_test_begun (the node's 60 s watchdog starts)
-    WK->>WK: untimed warm-up on the device
+    WK->>WK: untimed warm-up on the device (inside the 60 s window; a bf16 or fp16 it can't run is left out, not failed)
     WK->>WK: matmuls in fp32, bf16, fp16 at 3 sizes vs CPU float64
     WK->>WK: run them twice, the two results must be identical
     WK->>WK: tiny random-weight model forward vs CPU fp32 logits
@@ -340,7 +340,7 @@ flowchart TD
   T -->|"no"| E3["RRS-H1003, GPU unusable"]
   T -->|"yes"| M{"Errors within tolerance<br/>and both runs identical?"}
   M -->|"no"| E2["RRS-H1001, GPU unusable<br/>silently wrong math"]
-  M -->|"yes"| G{"Capture on its own stream worked?"}
+  M -->|"yes"| G{"(M3) Capture on its own stream worked?"}
   G -->|"no"| W["RRS-H1004 warning<br/>decode uses the eager loop on this GPU"]
   G -->|"yes"| OK["GPU usable"]
   W --> OK
@@ -356,6 +356,8 @@ flowchart TD
 - The capture check exists because the spike found that the default capture stream lives on whichever GPU was used first, which broke the second GPU.
 - The node kills the worker 60 s after a GPU's `hardware.gpu_self_test_begun` if that GPU hasn't got its verdict (a hang): the GPU gets `RRS-H1003`. A worker that crashes mid-GPU gives that GPU `RRS-H1002`. Either way the node then starts the next launch of the same job for the GPUs left, at most one per GPU, so one `system.doctor` ends with a verdict for every GPU (contracts 4.4 has the time bound).
 - The decode-capture check needs M3's `StaticDecoder`; until then no GPU gets `RRS-H1004`.
+- A GPU that can't run bf16 or fp16 is still tested in fp32: that dtype is left out, which is not a failed check. Only a wrong or unrepeatable result, a crash or a timeout makes a GPU unusable (contracts 4.4).
+- `rastai doctor` is never silent for minutes: it prints one line per GPU as it begins and as it gets its verdict, and one line when the node kills a launch and starts the next (contracts 6.7).
 - A failed GPU stays excluded across node restarts: the verdicts are kept in `hardware_profile.json` and reloaded while the GPUs, driver, backend and environment lock are unchanged. A change makes them stale, which leaves every GPU untested until the next self-test.
 - The environment pick doesn't change when a GPU fails: a CUDA or ROCm build runs CPU jobs too.
 - `rastai doctor --bundle` (`system.bundle`, sync) packs the newest logs, `hardware_profile.json`, the live hardware, versions, `settings.get` output and the stderr tails of the last 10 failed jobs into one zip at an absolute path the user picks, from a fixed allowlist of files (contracts 6.7). `<config>/auth/` and `<data>/plugin-data/` are never read. The compatibility-matrix row joins in M9.
@@ -2624,7 +2626,7 @@ Each lives at the top of the file that uses it, with a comment saying why.
 |---|---|---|---|
 | `DETECTION_TOOL_TIMEOUT_SECONDS` | 5 | `rastai-node` | a hung nvidia-smi must not block node start |
 | `SELF_TEST_BUDGET_SECONDS` | 20 | `rastai_worker` | spec §22 |
-| `SELF_TEST_START_TIMEOUT_SECONDS` | 120 | `rastai-node` | a launch that hangs before its first record (interpreter, torch import, CPU references) |
+| `SELF_TEST_START_TIMEOUT_SECONDS` | 120 | `rastai-node` | a launch that hangs before its first `hardware.gpu_self_test_begun` (interpreter, torch import, CPU references, device enumeration), or between one GPU's verdict and the next GPU's begun record |
 | `SELF_TEST_GPU_TIMEOUT_SECONDS` | 60 | `rastai-node` | hard stop for a hung GPU, from its `hardware.gpu_self_test_begun` (contracts 4.4) |
 | `WORKER_REGISTER_TIMEOUT_SECONDS` | 60 | `rastai-node` | contracts §9.1 |
 | `HOST_RECONNECT_TIMEOUT_SECONDS` | 300 | `rastai_worker` (the node waits as long) | a worker re-registers within this after a node or daemon restart; after it the node fails the job with `RRS-J3003` (2.3) |

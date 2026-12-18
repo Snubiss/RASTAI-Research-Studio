@@ -43,7 +43,7 @@ pub const EVENT_TYPES: &[EventTypeRow] = &[
         "job.progress",
         EventClass::Ephemeral,
         "rastai.events.v1.JobProgress",
-        "worker",
+        "worker, node",
     ),
     m1_row(
         "job.log_line",
