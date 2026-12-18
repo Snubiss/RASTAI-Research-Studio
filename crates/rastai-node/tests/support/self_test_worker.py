@@ -30,10 +30,9 @@ import sys
 import time
 from pathlib import Path
 
+from rastai_worker import __main__ as worker_main
 from rastai_worker.jobs import doctor_selftest
 from rastai_worker.jobs.self_test_backend import DEVICE_TYPE_CPU, TorchBackend
-
-from rastai_worker import __main__ as worker_main
 
 RECORD_FILE = "self-test-worker-record.jsonl"
 STARTED_ONCE_FILE = "self-test-worker-started-once"
