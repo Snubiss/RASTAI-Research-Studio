@@ -7,6 +7,17 @@ decoder layer, so each is a block instance `blocks.<i>` of the one body `decoder
 Hugging Face's `LlamaDecoderLayer` calls the second norm `post_attention_layernorm`; it is the norm before the
 feed-forward, and is mapped to `feedforward_norm` here.
 
+No norm follows a Llama sub-layer, so the decoder standard points `blocks.<i>.attention_out` and
+`blocks.<i>.feedforward_out` (contracts 5.3, "the sub-layer after its norm") have no node in a Llama spec: a Llama
+model doesn't report them. Whether Llama gets them, and how, is the owner's decision in issue #337; the attention and
+feed-forward nodes' own outputs are points as `blocks.<i>.attention` and `blocks.<i>.feedforward`.
+
+Fields: `num_key_value_heads`, `head_dim`, `rope_theta` and `tie_word_embeddings` take LlamaConfig's defaults when
+left out, because published configs (Llama 2's) leave them out. Every other field the spec needs is required, even
+where LlamaConfig has a default (`vocab_size`, `hidden_size`, `intermediate_size`, `num_hidden_layers`,
+`num_attention_heads`, `max_position_embeddings`, `rms_norm_eps`, `hidden_act`): a real config carries them, and a
+missing size is not guessed from a default that may be another model's (RRS-M1004).
+
 How each detail of the Hugging Face reference (`LlamaForCausalLM`) is kept, and where:
 - RMS norms with a plain learned scale (no offset from one) and the config's `rms_norm_eps`: `rms_norm` `epsilon`,
   `scale_offset` false. The reference casts the normalized values down before it multiplies by the scale, which is
@@ -37,6 +48,7 @@ from rastai_models.families.family import (
     UNEMBED_NODE,
     UNNAMED_MODEL,
     Family,
+    check_decoder_weight_sizes,
     checked_head_dim,
     config_unreadable,
     decoder_graph,
@@ -57,6 +69,7 @@ from rastai_models.families.family import (
     read_rope_type,
     read_spec_dtype,
     read_string,
+    shown_number,
     shown_value,
     validated_spec,
 )
@@ -150,7 +163,7 @@ def read_llama_config(config: dict, model_name: str = UNNAMED_MODEL) -> LlamaCon
     hidden_size = read_integer(config, "hidden_size")
     head_count = read_integer(config, "num_attention_heads")
     kv_head_count = read_kv_head_count(config, head_count)
-    return LlamaConfig(
+    llama_config = LlamaConfig(
         vocab_size=read_integer(config, "vocab_size"),
         hidden_size=hidden_size,
         intermediate_size=read_integer(config, "intermediate_size"),
@@ -164,6 +177,8 @@ def read_llama_config(config: dict, model_name: str = UNNAMED_MODEL) -> LlamaCon
         max_positions=read_integer(config, "max_position_embeddings"),
         spec_dtype=read_spec_dtype(config),
     )
+    check_decoder_weight_sizes(llama_config)
+    return llama_config
 
 
 def check_supported(config: dict, model_name: str) -> None:
@@ -195,7 +210,7 @@ def check_only_value(config: dict, key: str, supported_value: float, model_name:
     if value != supported_value:
         # positive_number refuses a negative or huge value as unreadable; a readable one is a variant.
         positive_number(key, value)
-        raise unsupported(f"{key} {value}, not {supported_value}", model_name)
+        raise unsupported(f"{key} {shown_number(value)}, not {supported_value}", model_name)
 
 
 def unsupported(feature: str, model_name: str) -> ModelError:
