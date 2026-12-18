@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hf_reference import begin_text_id, encode_text, load_reference_tokenizer, render_chat
-from template_forced import find_template_forced_positions
+from template_forced import find_template_forced_positions, message_spans, sentinel_messages
 
 # This file sits in tests/parity/.
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -73,9 +73,15 @@ def plain_prompt(tokenizer, name: str, text: str) -> ParityPrompt:
 
 
 def chat_prompt(tokenizer, name: str, messages: list[dict]) -> ParityPrompt:
+    """The conversation rendered by the chat template, with the positions the template forces: it is rendered a
+    second time with sentinels in place of the contents, so each message is placed by the template's own text
+    around it (template_forced.py)."""
     rendered = render_chat(tokenizer, messages)
+    replaced, sentinels = sentinel_messages(messages)
+    sentinel_text = render_chat(tokenizer, replaced).text
     contents = [message["content"] for message in messages]
-    forced = find_template_forced_positions(rendered.text, rendered.offsets, contents)
+    spans = message_spans(rendered.text, sentinel_text, sentinels, contents)
+    forced = find_template_forced_positions(rendered.offsets, spans)
     return ParityPrompt(name=name, token_ids=rendered.token_ids, forced_positions=forced)
 
 

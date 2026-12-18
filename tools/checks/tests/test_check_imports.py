@@ -35,6 +35,8 @@ PASSING_PYTHON = {
     "plugins/evaluation/python/rastai_eval/rastai_eval/metrics.py": "import rastai\nfrom rastai_plugin import Metric\n",
     "tests/parity/hf_reference.py": "import transformers\nfrom transformers import AutoConfig\n",
     "tests/parity/test_gemma3_parity.py": "import torch\nfrom hf_reference import load_reference_model\n",
+    "tools/fixtures/make_parity_tokenizer.py": "from tokenizers import Tokenizer\n",
+    "tools/checks/check-example": "#!/usr/bin/env python3\nimport json\n",
 }
 # (path, source, expected text in the output): each must fail on its own.
 FAILING_PYTHON = [
@@ -67,6 +69,23 @@ FAILING_PYTHON = [
         "`transformers` is imported only in tests/parity/hf_reference.py",
     ),
     ("tests/conftest.py", "import transformers.utils\n", "`transformers` is imported only in"),
+    # tools/ too, extensionless scripts included, and transformers' own transitive packages nowhere in either
+    # (M2-08 review, N4).
+    (
+        "tools/fixtures/stray.py",
+        "import transformers\n",
+        "`transformers` is imported only in tests/parity/hf_reference.py",
+    ),
+    (
+        "tests/parity/hf_reference.py",
+        "import safetensors\n",
+        "`safetensors` is imported by no file in tests/ or tools/",
+    ),
+    ("tests/parity/parity_models.py", "from safetensors.torch import save_file\n", "`safetensors` is imported by no"),
+    ("tests/conftest.py", "from huggingface_hub import hf_hub_download\n", "`huggingface_hub` is imported by no"),
+    ("tests/parity/template_forced.py", "import regex\n", "`regex` is imported by no file"),
+    ("tests/parity/parity_prompts.py", "import tokenizers\n", "`tokenizers` is imported only in tools/fixtures/"),
+    ("tools/checks/check-stray", "#!/usr/bin/env python3\nimport safetensors\n", "`safetensors` is imported by no"),
     # Only the tests of a package that owns the library throughout (rastai_proto/*) may import it.
     ("python/rastai_data/tests/test_loader.py", "import grpc\n", "`grpc` is imported only in"),
     # rastai_plugin's other files and tests call the host client instead.

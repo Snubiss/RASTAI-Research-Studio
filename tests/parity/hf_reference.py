@@ -34,6 +34,7 @@ os.environ.update(OFFLINE_ENVIRONMENT)
 
 import transformers  # noqa: E402 (the offline variables above must be set first)
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer  # noqa: E402
+from transformers.utils.hub import is_offline_mode  # noqa: E402
 
 # transformers' attention implementations: eager is the exact path (spike 01: bit-identical in fp32), sdpa its
 # default.
@@ -63,6 +64,18 @@ def reference_version() -> str:
 
 def load_reference_config(model_folder: Path):
     return AutoConfig.from_pretrained(model_folder, local_files_only=True, trust_remote_code=False)
+
+
+def reference_offline_mode() -> bool:
+    """Whether the Hub client runs offline. huggingface_hub reads HF_HUB_OFFLINE once, when it is first imported, so
+    True here means the variable was set before that import."""
+    return is_offline_mode()
+
+
+def load_config_from_hub(repository: str):
+    """A config load that doesn't pass local_files_only, so only offline mode stands between it and the Hub. For the
+    test that offline mode takes effect; no parity code calls it."""
+    return AutoConfig.from_pretrained(repository, trust_remote_code=False)
 
 
 def reference_class_name(model_folder: Path) -> str:

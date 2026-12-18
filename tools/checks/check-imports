@@ -3,8 +3,11 @@
 
 - Python packages import only their "Internal deps" (contracts 2.2), and each external library only in its one
   wrapper file (contracts 2.5, python layout 1.4). The packages are found by folder, so a rule applies from the
-  day its package lands. The repository-level tests in tests/ are no package, but contracts 2.5 names a wrapper
-  file there too: transformers only in tests/parity/hf_reference.py.
+  day its package lands. The repository-level tests in tests/ and the scripts in tools/ are no package, but
+  contracts 2.5 names wrapper files there too: transformers only in tests/parity/hf_reference.py, tokenizers only in
+  the parity tokenizer's generator, and safetensors, huggingface_hub and regex nowhere (transformers imports them
+  itself; our own weight I/O never uses the safetensors package). Python files there are the .py files and the
+  extensionless scripts whose first line is a python3 shebang (tools/checks/).
 - JavaScript packages import only their "Internal deps" (contracts 2.3), the public entry of another package and
   not its files, @rastai/ui/security only inside apps/web, @rastai/client in apps/web only from the three folders
   frontend layout 1 names, and each library only where contracts 2.5 allows it.
@@ -19,7 +22,10 @@
 - .js, .jsx, .mjs, .ts, .tsx, .mts and .cts files are all read the same way, so a TypeScript file in src/generated/ is
   covered (check-no-typescript allows exactly these TypeScript suffixes there).
   Vite detects import.meta.glob calls with a type argument too (import.meta.glob<M>(...)), and so does this check.
-Out of scope (a static check can't see these, and they are not a working import in the shipped ESM bundle): a
+Out of scope for Python: an import spelled at run time, `importlib.import_module("transformers")` or
+`__import__("transformers")`, is not seen; only import statements are read.
+Out of scope for JavaScript (a static check can't see these, and they are not a working import in the shipped ESM
+bundle): a
 specifier held in a variable, a ternary or comma expression inside import(), an options object held in a variable,
 CommonJS require and .cjs files, and new URL(..., import.meta.url). The real boundary for third-party plugins is the M8
 sandboxed iframe.
@@ -133,12 +139,20 @@ PYTHON_LIBRARY_FILES = {
     "PIL": NEVER,
     "numpy": NEVER,
 }
-# The repository-level test folder, and the libraries contracts 2.5 gives a wrapper file inside it (path from the
-# repository root). Other imports there aren't checked: those tests aren't a package and ship nowhere.
-REPO_TESTS_FOLDER = "tests/"
-REPO_TEST_LIBRARY_FILES = {
+# The repository-level folders of Python that is no package (the tests in tests/, the scripts in tools/), and the
+# libraries contracts 2.5 gives a wrapper file there (paths from the repository root; an empty list: no file there
+# imports it). Other imports there aren't checked: those files aren't a package and ship nowhere.
+REPO_SCRIPT_FOLDERS = ("tests/", "tools/")
+REPO_SCRIPT_LIBRARY_FILES = {
     "transformers": ["tests/parity/hf_reference.py"],
+    "tokenizers": ["tools/fixtures/make_parity_tokenizer.py"],
+    # transformers' own transitive packages: it imports them; the parity tests call it, never them.
+    "huggingface_hub": [],
+    "safetensors": [],
+    "regex": [],
 }
+# An extensionless script in those folders is Python when its first line is this.
+PYTHON_SHEBANG = "#!/usr/bin/env python3"
 # Module path -> (standard-library modules that file must not import, why).
 PYTHON_FORBIDDEN_MODULES = {
     "rastai_models/io/safetensors_reader.py": (
@@ -338,25 +352,39 @@ def check_python(root: Path) -> list[str]:
 
 
 def check_repo_tests(root: Path) -> list[str]:
-    """The wrapper-file rules of REPO_TEST_LIBRARY_FILES in the repository-level tests/ folder."""
+    """The wrapper-file rules of REPO_SCRIPT_LIBRARY_FILES in the repository-level tests/ and tools/ folders."""
     problems = []
-    for path in list_files(root, (".py",)):
-        if not path.startswith(REPO_TESTS_FOLDER):
-            continue
+    for path in repo_script_files(root):
         try:
             tree = ast.parse(read_text(root, path), filename=path)
         except SyntaxError as error:
             problems.append(f"{path}:{error.lineno}: can't be parsed, so its imports can't be checked: {error.msg}")
             continue
         for line, module in python_imports(tree):
-            library = longest_listed_prefix(module, REPO_TEST_LIBRARY_FILES)
-            if library is not None and path not in REPO_TEST_LIBRARY_FILES[library]:
-                allowed = ", ".join(REPO_TEST_LIBRARY_FILES[library])
-                problems.append(
-                    f"{path}:{line}: imports `{module}`: `{library}` is imported only in {allowed} (contracts 2.5);"
-                    " call that wrapper instead"
-                )
+            library = longest_listed_prefix(module, REPO_SCRIPT_LIBRARY_FILES)
+            if library is not None and path not in REPO_SCRIPT_LIBRARY_FILES[library]:
+                problems.append(f"{path}:{line}: imports `{module}`: {repo_script_rule(library)} (contracts 2.5)")
     return sorted(set(problems))
+
+
+def repo_script_files(root: Path) -> list[str]:
+    """The Python files of REPO_SCRIPT_FOLDERS: .py files, and extensionless scripts with a python3 shebang."""
+    found = []
+    for path in list_files(root, ("",)):
+        if not path.startswith(REPO_SCRIPT_FOLDERS):
+            continue
+        if path.endswith(".py"):
+            found.append(path)
+        elif "." not in path.rsplit("/", 1)[-1] and read_text(root, path).startswith(PYTHON_SHEBANG):
+            found.append(path)
+    return found
+
+
+def repo_script_rule(library: str) -> str:
+    allowed = REPO_SCRIPT_LIBRARY_FILES[library]
+    if not allowed:
+        return f"`{library}` is imported by no file in tests/ or tools/"
+    return f"`{library}` is imported only in {', '.join(allowed)}; call that wrapper instead"
 
 
 def python_package_of(path: str) -> tuple[str | None, str]:
