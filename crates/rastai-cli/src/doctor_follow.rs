@@ -8,12 +8,14 @@
 //! - **Each relaunch.** The node's `job.progress` when it kills or loses a launch and starts the next, which the
 //!   generic follower prints already (follow.rs).
 //! - **A job still queued.** It has no begun record to print, so `job.get` is read when the wait starts and every
-//!   `JOB_WAIT_POLL_SECONDS` while the job is `queued`, and its `error_code` (`RRS-H2006` while the environment is
+//!   `JOB_WAIT_POLL_SECONDS` while the job is `queued` (a read that fails is skipped), and its `error_code` (`RRS-H2006` while the environment is
 //!   held) is printed once, and again only when the code changes. The row has no values for the catalog message's
 //!   placeholders, so the line gives the catalog title and fix text, as the follower does for any row it reads.
 //! - **The end.** The node applies the verdicts before it reports the job's end, so once the job has ended the
 //!   CLI reads `system.hardware` and prints each GPU's verdict, or `not tested`. The job's state decides the exit
-//!   code (layout 9.5); a `system.hardware` that can't be read is reported with the job's own diagnostics.
+//!   code (layout 9.5); a `system.hardware` that can't be read is reported with the job's own diagnostics. A job
+//!   that ended before it ran (failed or cancelled while `queued` or `starting`) tested nothing, so the profile's
+//!   verdicts are an earlier run's: the CLI says no self-test ran instead of printing them.
 //!
 //! A verdict's message is text the node kept from the worker (it cleans it, contracts 4.4); control characters are
 //! dropped again here before it reaches the terminal.
@@ -35,6 +37,7 @@ use serde_json::{Value, json};
 
 use crate::daemon_client::{DaemonClient, execute};
 use crate::error::CliError;
+use crate::exit_codes::never_started;
 use crate::follow::{EventStream, follow_job_and_self_test, job_get_request, job_of_result};
 use crate::output::{OutputSettings, print_line};
 use crate::verbs::VerbOutcome;
@@ -53,6 +56,7 @@ const PASSED: &str = "passed";
 const TESTING: &str = "testing";
 const NOT_TESTED: &str = "not tested";
 const NO_GPU_LINE: &str = "no GPU on this node: only the CPU environment was checked";
+const NO_SELF_TEST_LINE: &str = "no self-test ran: the job ended before it started";
 
 /// Follows the doctor's job (see the top) and prints the verdicts at its end.
 pub async fn follow_doctor(
@@ -66,8 +70,23 @@ pub async fn follow_doctor(
     let poller = tokio::spawn(report_while_queued(client.clone(), job_id.clone(), settings));
     let followed = follow_job_and_self_test(events, &job_id, Some(&result.run_id), settings).await;
     poller.abort();
+    // abort() doesn't wait on a multi-thread runtime: a poller between its answer and its line could still print
+    // a hold line after the verdicts.
+    let _ = poller.await;
     let outcome = followed?;
+    if ended_before_it_ran(&outcome) {
+        print_line(settings, NO_SELF_TEST_LINE, &json!({"self_test_ran": false}));
+        return Ok(outcome);
+    }
     Ok(print_verdicts(client, &result.node_id, outcome, settings).await)
+}
+
+/// A job that ended from `queued` or `starting`: no GPU was tested, whatever the profile holds.
+fn ended_before_it_ran(outcome: &VerbOutcome) -> bool {
+    match outcome {
+        VerbOutcome::JobEnded { from_state, .. } => never_started(*from_state),
+        _ => false,
+    }
 }
 
 // ---- While the job runs ----
@@ -94,25 +113,31 @@ pub fn print_self_test_event(event: &BusEvent, run_id: &str, settings: OutputSet
 }
 
 /// Reads `job.get` now and every `JOB_WAIT_POLL_SECONDS` while the job is `queued`, printing its code when it
-/// changes. Stops once the job has left `queued`, or when `job.get` can't be read (the follower goes on either way).
+/// changes. Stops once the job has left `queued`; a read that fails is skipped, so one dropped answer doesn't end
+/// the hold lines for the rest of the wait (the follower aborts this loop when the job ends).
 async fn report_while_queued(client: DaemonClient, job_id: String, settings: OutputSettings) {
     let mut shown_code = String::new();
     loop {
-        let Ok(response) = execute(&client, &job_get_request(&job_id)).await else {
-            return;
-        };
-        let Some(job) = job_of_result(&response.result_json).filter(|_| response.ok) else {
-            return;
-        };
-        if job.state != QUEUED_STATE {
-            return;
+        if let Some(job) = read_job(&client, &job_id).await {
+            if job.state != QUEUED_STATE {
+                return;
+            }
+            if let Some((text, value)) = hold_line(&job, &shown_code) {
+                print_line(settings, &text, &value);
+            }
+            shown_code.clone_from(&job.error_code);
         }
-        if let Some((text, value)) = hold_line(&job, &shown_code) {
-            print_line(settings, &text, &value);
-        }
-        shown_code.clone_from(&job.error_code);
         tokio::time::sleep(Duration::from_secs(JOB_WAIT_POLL_SECONDS)).await;
     }
+}
+
+/// The job's row, or None when `job.get` can't be read or refuses.
+async fn read_job(client: &DaemonClient, job_id: &str) -> Option<JobSummary> {
+    let response = execute(client, &job_get_request(job_id)).await.ok()?;
+    if !response.ok {
+        return None;
+    }
+    job_of_result(&response.result_json)
 }
 
 /// The line for a queued job's code, when it is one and differs from the last one shown.

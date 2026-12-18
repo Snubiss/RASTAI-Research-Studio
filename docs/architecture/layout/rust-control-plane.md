@@ -2912,7 +2912,8 @@ crates/rastai-cli/
     arguments.rs              the parser table
     verbs.rs                  every CLI line in fixtures/command-golden/copy-as.json parses to its command id and arguments
     exit_codes.rs             each outcome kind maps to its exit code, against a fake daemon on a temp socket
-    doctor_follow.rs          `rastai doctor`'s hold, GPU and verdict lines and exit codes, against a fake daemon
+    doctor_follow.rs          `rastai doctor`'s hold, GPU and verdict lines and exit codes, a dropped stream, a refused
+                              system.hardware and a job that never ran, against a fake daemon
     doctor_real_daemon.rs     `rastai doctor` against the real daemon and the CPU environment (ignored; test-daemon-jobs)
     follow_real_daemon.rs     a job that ended before its follower subscribed is read with the real daemon's job.get
     local_commands.rs         `rastai validate` gives the corpus codes; rebuild-index refuses while a daemon holds the lock
