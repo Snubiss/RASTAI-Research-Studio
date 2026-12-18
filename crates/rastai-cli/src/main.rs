@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use rastai_cli::arguments::{GlobalFlags, ParsedArguments, parse_command_line};
 use rastai_cli::daemon_client::{data_paths, ensure_daemon_running};
+use rastai_cli::doctor_bundle::rewrite_doctor_bundle;
 use rastai_cli::error::{CliError, not_available_yet};
 use rastai_cli::exit_codes::EXIT_OK;
 use rastai_cli::help::run_help;
@@ -16,6 +17,7 @@ use rastai_cli::open_ui::run_open;
 use rastai_cli::output::{OutputSettings, output_settings, print_final};
 use rastai_cli::serve::run_serve;
 use rastai_cli::verbs::{outcome_diagnostics, outcome_exit_code, run_verb};
+use rastai_core::time::now_unix_ms;
 use rastai_diag::diagnostic::Diagnostic;
 
 /// How an invocation ended: its exit code and what to report.
@@ -94,8 +96,10 @@ fn run_async_mode(mode: Mode, arguments: &ParsedArguments, settings: OutputSetti
                 .await
                 .map(|()| ok_outcome(Vec::new())),
             Mode::Verb(words) => {
+                // Before the daemon starts, so a refused line starts nothing.
+                let (words, arguments) = rewrite_for_bundle(&words, arguments)?;
                 let client = ensure_daemon_running(&paths, global.no_start).await?;
-                let outcome = run_verb(&client, &paths, &words, arguments).await?;
+                let outcome = run_verb(&client, &paths, &words, &arguments).await?;
                 let mut diagnostics = client.warnings.clone();
                 diagnostics.extend(outcome_diagnostics(&outcome));
                 Ok(Outcome {
@@ -110,6 +114,16 @@ fn run_async_mode(mode: Mode, arguments: &ParsedArguments, settings: OutputSetti
     // A daemon's background tasks (an open stream, a pending browser start) end with the process, not here.
     runtime.shutdown_background();
     result.unwrap_or_else(outcome_of_error)
+}
+
+/// `rastai doctor --bundle [<path>]` as `system.bundle` with an absolute path (doctor_bundle.rs). A working folder
+/// that can't be read leaves a relative path, which the daemon refuses with `RRS-C0002`.
+fn rewrite_for_bundle(
+    words: &[String],
+    arguments: &ParsedArguments,
+) -> Result<(Vec<String>, ParsedArguments), CliError> {
+    let working_folder = std::env::current_dir().unwrap_or_default();
+    rewrite_doctor_bundle(words, arguments, &working_folder, now_unix_ms())
 }
 
 /// The multi-threaded runtime the daemon expects (rastai-server's tests run it the same way).
