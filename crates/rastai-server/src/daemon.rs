@@ -243,6 +243,16 @@ fn use_hub_of_options(server: &Server, options: &DaemonOptions) {
     let Some(hub) = &options.hf_hub else {
         return;
     };
+    // Loud on purpose: every Hub request, the saved token's included, goes to this test Hub instead of the Hub. The
+    // line names only the target's port, never a request or the token.
+    let port = match hub {
+        HttpTarget::LoopbackHttp { port } | HttpTarget::Https { port, .. } => port.to_string(),
+        HttpTarget::LocalSocket { .. } => String::new(),
+    };
+    log_warn(
+        "a test Hugging Face Hub takes every Hub request of this daemon and its embedded node",
+        &[("port", &port)],
+    );
     let mut current = server.hf_hub.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     *current = hub.clone();
 }
