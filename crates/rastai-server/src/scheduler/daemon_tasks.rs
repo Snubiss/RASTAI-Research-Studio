@@ -84,7 +84,8 @@ pub struct DaemonTasks {
     starts: mpsc::UnboundedSender<DaemonTaskStart>,
     /// Taken once by `run_daemon_tasks`.
     waiting_starts: Mutex<Option<mpsc::UnboundedReceiver<DaemonTaskStart>>>,
-    installs: Mutex<HashMap<String, LiveInstall>>,
+    /// A tokio lock: `reserve_install` holds it across the new job's row write, so an id it answers always has a row.
+    installs: tokio::sync::Mutex<HashMap<String, LiveInstall>>,
 }
 
 pub fn new_daemon_tasks() -> DaemonTasks {
@@ -92,7 +93,7 @@ pub fn new_daemon_tasks() -> DaemonTasks {
     DaemonTasks {
         starts,
         waiting_starts: Mutex::new(Some(waiting_starts)),
-        installs: Mutex::new(HashMap::new()),
+        installs: tokio::sync::Mutex::new(HashMap::new()),
     }
 }
 
@@ -109,15 +110,10 @@ pub async fn start_environment_install(
     ready: bool,
 ) -> Result<String, Vec<Diagnostic>> {
     let (cancel, cancelled) = oneshot::channel();
-    let job_id = match reserve_install(server, node_id, &request.environment_id, cancel)? {
+    let job_id = match reserve_install(server, node_id, &request.environment_id, cancel).await? {
         Reservation::Live(job_id) => return Ok(job_id),
         Reservation::New(job_id) => job_id,
     };
-    let row = starting_row(&job_id, node_id);
-    if let Err(error) = write_index(&server.store.index, IndexWrite::UpsertJob(row)).await {
-        lock_installs(server).remove(&job_id);
-        return Err(store_failure(&error));
-    }
     if ready {
         end_ready_install(server, &job_id).await;
         return Ok(job_id);
@@ -138,28 +134,31 @@ pub async fn start_environment_install(
     Ok(job_id)
 }
 
-/// What `reserve_install` found: a live install of the same environment, or the id of a new one, now live.
+/// What `reserve_install` found: a live install of the same environment, or the id of a new one, now live with its
+/// `starting` row written.
 enum Reservation {
     Live(String),
     New(String),
 }
 
-/// Under one hold of the live installs: the live install of this node and environment, else a new job id entered as
-/// live, so two commands at once never start two installs.
-fn reserve_install(
+/// Under one hold of the live installs: the live install of this node and environment, else a new job whose
+/// `starting` row is written before it is entered as live and the hold ends. So two commands at once never start two
+/// installs, and a job id answered as live always has its row (`job.get` never says `RRS-J0005` for it).
+async fn reserve_install(
     server: &Server,
     node_id: &str,
     environment_id: &str,
     cancel: oneshot::Sender<()>,
 ) -> Result<Reservation, Vec<Diagnostic>> {
-    let mut installs = lock_installs(server);
-    let live = installs
-        .iter()
-        .find(|(_, install)| install.node_id == node_id && install.environment_id == environment_id);
-    if let Some((job_id, _)) = live {
-        return Ok(Reservation::Live(job_id.clone()));
+    let mut installs = server.scheduler.daemon_tasks.installs.lock().await;
+    if let Some(job_id) = live_install_of(&installs, node_id, environment_id) {
+        return Ok(Reservation::Live(job_id));
     }
     let job_id = new_id(IdPrefix::Job).map_err(|error| core_failure(&error))?;
+    let row = starting_row(&job_id, node_id);
+    write_index(&server.store.index, IndexWrite::UpsertJob(row))
+        .await
+        .map_err(|error| store_failure(&error))?;
     let install = LiveInstall {
         node_id: node_id.to_string(),
         environment_id: environment_id.to_string(),
@@ -169,12 +168,21 @@ fn reserve_install(
     Ok(Reservation::New(job_id))
 }
 
+/// The live install of exactly this node and environment, if any: another environment on the same node, or the same
+/// environment on another node, is a different install.
+fn live_install_of(installs: &HashMap<String, LiveInstall>, node_id: &str, environment_id: &str) -> Option<String> {
+    installs
+        .iter()
+        .find(|(_, install)| install.node_id == node_id && install.environment_id == environment_id)
+        .map(|(job_id, _)| job_id.clone())
+}
+
 /// A plan already `ready` (6.6): `starting → running → succeeded` (the existing 9.1 moves), no stream, no sync.
 async fn end_ready_install(server: &Server, job_id: &str) {
     if record_daemon_task_move(server, job_id, JobState::Running, None).await {
         record_daemon_task_move(server, job_id, JobState::Succeeded, None).await;
     }
-    lock_installs(server).remove(job_id);
+    forget_install(server, job_id).await;
     wake_scheduler(server);
 }
 
@@ -238,7 +246,7 @@ async fn run_environment_install(server: Arc<Server>, start: DaemonTaskStart) {
     if let Some((state, problem)) = end {
         record_daemon_task_move(&server, &job_id, state, problem.as_ref()).await;
     }
-    lock_installs(&server).remove(&job_id);
+    forget_install(&server, &job_id).await;
     wake_scheduler(&server);
 }
 
@@ -330,7 +338,7 @@ fn stream_ended(node_id: &str) -> Diagnostic {
 /// the row's state after it; None when the row can't be read.
 pub async fn cancel_daemon_task(server: &Server, job_id: &str) -> Option<String> {
     record_daemon_task_move(server, job_id, JobState::Cancelled, None).await;
-    if let Some(install) = lock_installs(server).remove(job_id) {
+    if let Some(install) = forget_install(server, job_id).await {
         let _ = install.cancel.send(());
     }
     wake_scheduler(server);
@@ -373,13 +381,10 @@ fn first(mut diagnostics: Vec<Diagnostic>) -> Diagnostic {
     diagnostics.remove(0)
 }
 
-fn lock_installs(server: &Server) -> std::sync::MutexGuard<'_, HashMap<String, LiveInstall>> {
-    server
-        .scheduler
-        .daemon_tasks
-        .installs
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+/// Takes an install out of the live ones: it ended or was cancelled, so a later install of its environment is a new
+/// job.
+async fn forget_install(server: &Server, job_id: &str) -> Option<LiveInstall> {
+    server.scheduler.daemon_tasks.installs.lock().await.remove(job_id)
 }
 
 #[cfg(test)]
@@ -407,6 +412,30 @@ mod tests {
         let (state, problem) = end_without_info(Some(hash), "node_1");
         assert_eq!(state, JobState::Failed);
         assert_eq!(problem.map(|found| found.code).as_deref(), Some("RRS-H2005"));
+    }
+
+    // Review round 2 (R5): a live install answers only another install of exactly its node and environment.
+    #[test]
+    fn a_live_install_answers_only_its_own_node_and_environment() {
+        let live = |node_id: &str, environment_id: &str| LiveInstall {
+            node_id: node_id.to_string(),
+            environment_id: environment_id.to_string(),
+            cancel: oneshot::channel().0,
+        };
+        let mut installs = HashMap::new();
+        installs.insert("job_cpu".to_string(), live("node_1", "cpu"));
+        assert_eq!(live_install_of(&installs, "node_1", "cpu").as_deref(), Some("job_cpu"));
+        assert_eq!(
+            live_install_of(&installs, "node_1", "cuda13"),
+            None,
+            "another environment, same node"
+        );
+        assert_eq!(
+            live_install_of(&installs, "node_2", "cpu"),
+            None,
+            "same environment, another node"
+        );
+        assert_eq!(live_install_of(&HashMap::new(), "node_1", "cpu"), None);
     }
 
     #[test]

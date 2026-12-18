@@ -265,6 +265,12 @@ pub fn test_bundle_environments(folder: &std::path::Path) -> Option<EnvironmentO
 fn embedded_job_options(environments: Vec<JobEnvironment>, daemon_options: &DaemonOptions) -> JobOptions {
     let mut options = job_options_with_hub(environments, daemon_options.hf_hub.as_ref());
     if let Some(uv_environments) = &daemon_options.uv_environments {
+        // Loud on purpose, as for a test Hub: every environment install runs this bundle's uv instead of the pinned one.
+        let projects_folder = uv_environments.projects_folder.display().to_string();
+        log_warn(
+            "a test environment bundle and uv replace the ones beside the executable",
+            &[("projects_folder", &projects_folder)],
+        );
         options.uv_environments = uv_environments.clone();
     }
     options

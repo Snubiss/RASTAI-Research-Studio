@@ -502,6 +502,10 @@ async fn an_install_is_a_daemon_task_that_ends_with_the_environment_ready() {
 
     let again = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
     assert_eq!(ok_result(&again)["plan"]["ready"], true);
+    assert_ne!(
+        again.job_id, job_id,
+        "an install that ended is no longer live (review round 2, R6)"
+    );
     let second = wait_for_state(&running, &again.job_id, &["succeeded", "failed", "cancelled"]).await;
     assert_eq!(second["state"], "succeeded", "{second}");
     assert_eq!(uv_calls(&paths), 1, "a ready environment is reused without uv");
@@ -533,8 +537,58 @@ async fn a_ready_plan_ends_succeeded_at_once_without_a_sync() {
     assert_eq!(uv_calls(&paths), 0, "no sync");
     let uv_folder = environments_dir(&paths).join(format!("cpu-{}", &cpu_lock_hash()[7..19]));
     assert!(!uv_folder.exists(), "no EnsureEnvironment: the node made no uv folder");
+    let again = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    assert_ne!(
+        again.job_id, answer.job_id,
+        "a ready install that ended is no longer live (review round 2, R6)"
+    );
+    wait_for_state(&running, &again.job_id, &["succeeded"]).await;
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
+}
+
+// Contracts 6.6, review round 2 (R7): a ready install's end wakes the scheduler too. The scheduler only passes when
+// woken here: a job held for cpu stays queued after the cpu uv folder is made ready by hand (nothing woke it), and the
+// install whose plan is now ready launches it at once, with no sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_install_wakes_the_scheduler() {
+    let paths = test_paths("sys-env-ready-wake");
+    let bundle = prepare_bundle(&paths);
+    let running = daemon_woken_only(&paths, &bundle).await;
+    let held = submit_cpu_train_job(&running).await;
+    wait_until("the hold's record", || !logged_codes(&paths, &held).is_empty()).await;
+    make_cpu_ready_by_hand(&paths);
+    let listed = ok_result(&run(&running, "system.env.list", json!({}), false).await);
+    assert_eq!(listed["environments"][0]["ready"], true, "{listed}");
+    assert_eq!(
+        job_summary(&running, &held).await["state"],
+        "queued",
+        "nothing woke the scheduler yet"
+    );
+    let answer = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    assert_eq!(ok_result(&answer)["plan"]["ready"], true);
+    wait_for_state(&running, &answer.job_id, &["succeeded"]).await;
+    wait_for_state(&running, &held, &["starting", "running", "succeeded", "failed"]).await;
+    assert_eq!(uv_calls(&paths), 0);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+/// The cpu uv folder of the bundle's lock with its `.rastai-ready` marker and the stand-in interpreter, as a sync
+/// would leave it.
+fn make_cpu_ready_by_hand(paths: &DataPaths) {
+    let lock_hash = cpu_lock_hash();
+    let folder = environments_dir(paths).join(format!("cpu-{}", &lock_hash[7..19]));
+    fs::create_dir_all(folder.join("bin")).unwrap();
+    fs::copy(record_folder(paths).join("fake-python"), folder.join("bin/python")).unwrap();
+    let marker = json!({
+        "format_version": 1,
+        "lock_hash": lock_hash,
+        "python_version": "3.12.3",
+        "torch_version": "2.14.1+cpu",
+        "backend": "cpu",
+    });
+    fs::write(folder.join(".rastai-ready"), marker.to_string()).unwrap();
 }
 
 // Contracts 4.4, review round 1 (M18): `running` is recorded only once EnsureEnvironment's stream opened. A task whose
@@ -579,6 +633,12 @@ async fn a_failed_sync_fails_the_job_with_the_nodes_code() {
         None,
         "still not ready: {listed}"
     );
+    // Review round 2 (R6): the First Run's retry after a failure is a new job that runs, never the failed one.
+    set_uv_mode(&record_folder(&paths), UvMode::Succeed);
+    let retry = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    assert_ne!(retry.job_id, answer.job_id);
+    let retried = wait_for_state(&running, &retry.job_id, &["succeeded", "failed", "cancelled"]).await;
+    assert_eq!(retried["state"], "succeeded", "{retried}");
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
@@ -594,8 +654,17 @@ async fn a_cancel_stops_uv_and_the_node_links_never_move_a_daemon_task() {
     set_uv_mode(&record, UvMode::Stall);
     let running = daemon_with_bundle(&paths, &bundle, &[]).await;
     let node_id = running.embedded_node.node_id.clone();
-    let answer = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    // Review round 2 (N2): two installs at once are one job, and the id answered has its row at once.
+    let (answer, concurrent) = tokio::join!(
+        run(&running, "system.env.install", json!({"backend": "cpu"}), false),
+        run(&running, "system.env.install", json!({"backend": "cpu"}), false)
+    );
     let job_id = answer.job_id.clone();
+    assert_eq!(concurrent.job_id, job_id);
+    for answered in [&answer, &concurrent] {
+        let found = run(&running, "job.get", json!({"job_id": answered.job_id}), false).await;
+        assert!(found.ok, "{:?}", found.diagnostics);
+    }
     wait_for_state(&running, &job_id, &["running"]).await;
     // Review round 1 (N3): a second install of the same environment answers the live job.
     let again = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
