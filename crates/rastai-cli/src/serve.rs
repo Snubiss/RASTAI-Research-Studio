@@ -12,7 +12,8 @@ use crate::modes::ServeFlags;
 use crate::open_ui::open_browser_when_healthy;
 
 /// The kill -9 tests' fake Hugging Face Hub (contracts 15.9): in a debug build, a loopback port the daemon and its
-/// embedded node send every Hub request to instead of the Hub; a release build never reads it.
+/// embedded node send every Hub request to instead of the Hub; a release build has no code that reads it.
+#[cfg(debug_assertions)]
 const TEST_HF_HUB_VARIABLE: &str = "RASTAI_TEST_HF_HUB";
 
 /// Runs the daemon until SIGTERM, SIGINT or `system.shutdown`. A daemon that can't start says why, with the
@@ -33,11 +34,16 @@ pub async fn run_serve(paths: &DataPaths, flags: &ServeFlags, set_flags: &[Strin
         .map_err(|error| CliError::Failed(vec![server_error_diagnostic(&error)]))
 }
 
-/// The fake Hub of `RASTAI_TEST_HF_HUB`, in a debug build only. A value that isn't a port is no fake Hub.
+/// The fake Hub of `RASTAI_TEST_HF_HUB`, in a debug build only (the daemon logs a warning when it takes one). A value
+/// that isn't a port is no fake Hub.
+#[cfg(debug_assertions)]
 fn test_hf_hub() -> Option<HttpTarget> {
-    if !cfg!(debug_assertions) {
-        return None;
-    }
     let port = std::env::var(TEST_HF_HUB_VARIABLE).ok()?.parse::<u16>().ok()?;
     Some(HttpTarget::LoopbackHttp { port })
+}
+
+/// A release build never sends a Hub request anywhere but the Hub.
+#[cfg(not(debug_assertions))]
+fn test_hf_hub() -> Option<HttpTarget> {
+    None
 }

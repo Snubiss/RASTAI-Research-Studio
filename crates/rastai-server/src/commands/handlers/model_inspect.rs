@@ -1,7 +1,9 @@
 //! `model.inspect` (contracts 6.6): what one snapshot of the Hugging Face cache holds, read and never written. Only
 //! `hf:` refs in M2. The snapshot's `config.json` is read whole within `MAX_CONFIG_BYTES` through the in-house JSON
 //! reader; the weights are read through their safetensors headers only, never a tensor byte, within
-//! `MAX_INSPECTED_HEADER_BYTES` in all; every file goes through the link rule (rastai-node's hf_cache_reads.rs). The
+//! `MAX_INSPECTED_HEADER_BYTES` in all; every file goes through the link rule (rastai-node's hf_cache_reads.rs), and a
+//! shard name from the index is checked as a snapshot file name before anything is opened. Names from the cache (a
+//! shard's, a tensor's) reach a message only through `shown_name`: one printable line, bounded. The
 //! family comes from `fixtures/models/families.json`, embedded at build time, the table the Python registry's test
 //! checks too. The fit per GPU is `inspectable_vram_bytes` of rastai-node's models.rs against one `GetHardware` call.
 
@@ -19,8 +21,12 @@ use rastai_formats::json::reader::read_json;
 use rastai_formats::limits::ImportLimits;
 use rastai_formats::safetensors::header_check::{HEADER_LENGTH_BYTES, read_safetensors_header_length};
 use rastai_formats::safetensors::reader::read_safetensors_header;
+use rastai_node::environments::printable_line;
 use rastai_node::hf_cache::repo_dir;
-use rastai_node::hf_cache_reads::{is_commit, is_repository_id, is_revision, open_cached_entry, read_ref_commit};
+use rastai_node::hf_cache_reads::{
+    SCAN_ENTRY_BUDGET, is_commit, is_real_folder, is_repository_id, is_revision, is_snapshot_file_name,
+    open_snapshot_file, read_ref_commit,
+};
 use rastai_node::models::inspectable_vram_bytes;
 use rastai_proto::node::v1::GetHardwareResponse;
 use rastai_store::index::models::get_model;
@@ -173,16 +179,20 @@ fn read_snapshot(
 
 /// A commit names `snapshots/<commit>/`; another revision is read from `refs/<revision>`. None when the cache lacks
 /// the repository, the ref or the snapshot.
+/// The repository folder, `snapshots` and the commit folder must be real folders: a linked one is not in the cache.
 pub fn find_snapshot(hub_root: &Path, repository: &str, revision: &str) -> Option<InspectedSnapshot> {
     let repository_dir = repo_dir(hub_root, repository);
+    let snapshots_dir = repository_dir.join(SNAPSHOTS_FOLDER);
+    if !is_real_folder(&repository_dir) || !is_real_folder(&snapshots_dir) {
+        return None;
+    }
     let commit = if is_commit(revision) {
         revision.to_string()
     } else {
         read_ref_commit(&repository_dir, revision)?
     };
-    let folder = repository_dir.join(SNAPSHOTS_FOLDER).join(&commit);
-    let is_folder = fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir());
-    is_folder.then(|| InspectedSnapshot {
+    let folder = snapshots_dir.join(&commit);
+    is_real_folder(&folder).then(|| InspectedSnapshot {
         repository: repository.to_string(),
         commit,
         repository_dir,
@@ -193,7 +203,7 @@ pub fn find_snapshot(hub_root: &Path, repository: &str, revision: &str) -> Optio
 /// Reads at most `limit` bytes of a snapshot file by the link rule; None when the rule refuses it or it is missing,
 /// `Err(length)` when it is longer than `limit`.
 fn read_snapshot_file(snapshot: &InspectedSnapshot, name: &str, limit: u64) -> Option<Result<Vec<u8>, u64>> {
-    let file = open_cached_entry(&snapshot.repository_dir, &snapshot.folder.join(name)).ok()?;
+    let file = open_snapshot_file(&snapshot.repository_dir, &snapshot.folder, name).ok()?;
     let length = file.metadata().ok()?.len();
     if length > limit {
         return Some(Err(length));
@@ -306,6 +316,11 @@ fn read_indexed_weights(
         let Value::String(shard) = shard else {
             return Err(vec![index_unreadable("a weight_map value isn't a file name")]);
         };
+        // Before any open: an absolute name, `..`, or a name past the bound would leave the snapshot.
+        if !is_snapshot_file_name(shard) {
+            let reason = format!("the shard name {} isn't a file of the snapshot", shown_name(shard));
+            return Err(vec![index_unreadable(&reason)]);
+        }
         tensors_of_shard
             .entry(shard.clone())
             .or_default()
@@ -317,19 +332,26 @@ fn read_indexed_weights(
     let mut size_bytes: u64 = 0;
     let mut owner_of_tensor: BTreeMap<String, String> = BTreeMap::new();
     for (shard, wanted) in &tensors_of_shard {
-        let header = read_header(snapshot, shard, budget)?
-            .ok_or_else(|| vec![index_mismatch(&format!("the shard {shard} is missing"))])?;
+        let Some(header) = read_header(snapshot, shard, budget)? else {
+            let reason = format!("the shard {} is missing or not a file of the cache", shown_name(shard));
+            return Err(vec![index_mismatch(&reason)]);
+        };
         for entry in &header {
             if let Some(other) = owner_of_tensor.insert(entry.0.clone(), shard.clone()) {
-                return Err(vec![index_mismatch(&format!("{} is in {other} and {shard}", entry.0))]);
+                let reason = format!(
+                    "{} is in {} and {}",
+                    shown_name(&entry.0),
+                    shown_name(&other),
+                    shown_name(shard)
+                );
+                return Err(vec![index_mismatch(&reason)]);
             }
             size_bytes = size_bytes.saturating_add(entry.1);
         }
-        if let Some(lacking) = wanted
-            .iter()
-            .find(|tensor| !header.iter().any(|entry| entry.0.as_str() == tensor.as_str()))
-        {
-            return Err(vec![index_mismatch(&format!("{shard} doesn't hold {lacking}"))]);
+        let held: BTreeSet<&str> = header.iter().map(|entry| entry.0.as_str()).collect();
+        if let Some(lacking) = wanted.iter().find(|tensor| !held.contains(tensor.as_str())) {
+            let reason = format!("{} doesn't hold {}", shown_name(shard), shown_name(lacking));
+            return Err(vec![index_mismatch(&reason)]);
         }
     }
     Ok(WeightSummary { size_bytes })
@@ -341,26 +363,27 @@ fn read_top_level_weights(
     snapshot: &InspectedSnapshot,
     budget: &mut HeaderBudget,
 ) -> Result<WeightSummary, Vec<Diagnostic>> {
-    let names = top_level_names(&snapshot.folder);
-    let mut files: Vec<&String> = names.iter().filter(|name| name.ends_with(SAFETENSORS_SUFFIX)).collect();
-    files.sort();
-    if files.is_empty() {
-        let pickles = names
-            .iter()
-            .any(|name| PICKLE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)));
-        let code = if pickles { CODE_PICKLE_ONLY } else { CODE_NOT_IN_CACHE };
-        return Err(vec![diagnostic(code, &[("model_name", &budget.model_ref)])]);
-    }
-    if files.len() > MAX_WEIGHT_FILES {
-        let reason = format!("the snapshot holds {} safetensors files, more than 512", files.len());
+    let found = top_level_weight_files(&snapshot.folder, MAX_WEIGHT_FILES, SCAN_ENTRY_BUDGET);
+    if found.too_many {
+        let reason = "the snapshot holds more than 512 safetensors files, or too many entries to look through";
         return Err(vec![diagnostic(
             CODE_INDEX_UNREADABLE,
-            &[("file_name", "the snapshot"), ("reason", &reason)],
+            &[("file_name", "the snapshot"), ("reason", reason)],
         )]);
+    }
+    let mut files = found.safetensors;
+    files.sort();
+    if files.is_empty() {
+        let code = if found.has_pickles {
+            CODE_PICKLE_ONLY
+        } else {
+            CODE_NOT_IN_CACHE
+        };
+        return Err(vec![diagnostic(code, &[("model_name", &budget.model_ref)])]);
     }
     let mut size_bytes: u64 = 0;
     let mut owner_of_tensor: BTreeMap<String, String> = BTreeMap::new();
-    for name in files {
+    for name in &files {
         let Some(header) = read_header(snapshot, name, budget)? else {
             continue;
         };
@@ -369,9 +392,9 @@ fn read_top_level_weights(
                 return Err(vec![diagnostic(
                     CODE_TENSOR_IN_TWO_FILES,
                     &[
-                        ("tensor_name", &tensor),
-                        ("file_name", &other),
-                        ("other_file_name", name),
+                        ("tensor_name", &shown_name(&tensor)),
+                        ("file_name", &shown_name(&other)),
+                        ("other_file_name", &shown_name(name)),
                     ],
                 )]);
             }
@@ -381,15 +404,48 @@ fn read_top_level_weights(
     Ok(WeightSummary { size_bytes })
 }
 
-fn top_level_names(folder: &Path) -> Vec<String> {
+/// The top-level weight files of a snapshot folder: every `*.safetensors` name, whatever the directory order, and
+/// whether a pickle file is beside them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TopLevelWeights {
+    pub safetensors: Vec<String>,
+    pub has_pickles: bool,
+    /// More than `max_files` safetensors files, or more than `max_entries` entries: `RRS-M2006`.
+    pub too_many: bool,
+}
+
+/// Every entry is looked at (up to `max_entries`) and the safetensors names are kept before any cut, so which files
+/// are seen never depends on the order `readdir` gives.
+pub fn top_level_weight_files(folder: &Path, max_files: usize, max_entries: u64) -> TopLevelWeights {
+    let mut found = TopLevelWeights::default();
     let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
+        return found;
     };
-    entries
-        .take(rastai_node::hf_cache_reads::MAX_ENTRIES_PER_SNAPSHOT)
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
+    let mut entries_read: u64 = 0;
+    for entry in entries.filter_map(Result::ok) {
+        entries_read += 1;
+        if entries_read > max_entries {
+            found.too_many = true;
+            return found;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(SAFETENSORS_SUFFIX) {
+            found.safetensors.push(name);
+        } else if PICKLE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+            found.has_pickles = true;
+        }
+        if found.safetensors.len() > max_files {
+            found.too_many = true;
+            return found;
+        }
+    }
+    found
+}
+
+/// A name read from the cache (a shard's, a tensor's) as it may appear in a message: one printable line without
+/// control, escape or bidirectional characters, at most `MESSAGE_MAX_CHARACTERS` characters (node environments.rs).
+pub fn shown_name(name: &str) -> String {
+    printable_line(name.as_bytes())
 }
 
 /// The header bytes read so far for one model, against `MAX_INSPECTED_HEADER_BYTES`.
@@ -406,7 +462,7 @@ fn read_header(
     name: &str,
     budget: &mut HeaderBudget,
 ) -> Result<Option<Vec<(String, u64)>>, Vec<Diagnostic>> {
-    let Ok(file) = open_cached_entry(&snapshot.repository_dir, &snapshot.folder.join(name)) else {
+    let Ok(file) = open_snapshot_file(&snapshot.repository_dir, &snapshot.folder, name) else {
         return Ok(None);
     };
     let header_length = header_length_of(&file)?;

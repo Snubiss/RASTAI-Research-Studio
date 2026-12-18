@@ -62,6 +62,7 @@ const EXPECTED_REPOSITORY: &str = "a Hugging Face repository id: one or two part
 const EXPECTED_REVISION: &str =
     "a branch, tag or commit of 1 to 255 printable characters without a space, '\\', '?', '#' or '%'";
 const EXPECTED_FILE_NAME: &str = "a relative file name of at most 1024 bytes, without '..'";
+const EXPECTED_DISTINCT_FILE_NAMES: &str = "each file name once";
 const EXPECTED_NO_COMMIT: &str = "no commit: the daemon sets it in the job's spec";
 const EXPECTED_HASH_WITH_URL: &str = "a hash for a file with a url";
 const URL_FILES_CAPABILITY: &str = "files with a url";
@@ -80,21 +81,44 @@ pub(crate) async fn list(
         .await
         .unwrap_or_default();
     log_skipped_entries(&scan);
-    let (models, cut) = listed_models(server, &scan)?;
+    let (snapshots, cut_warning) = listed_snapshots(&scan, MAX_LISTED_MODELS);
+    let models = listed_models(server, snapshots)?;
     let mut output = sync_result(result_json(&ModelListResult { models }));
-    if cut || scan.cut {
-        let limit = MAX_LISTED_MODELS.to_string();
-        output.warnings.push(diagnostic(CODE_LIST_CUT, &[("limit", &limit)]));
-    }
+    output.warnings.extend(cut_warning);
     Ok(output)
 }
 
-/// The rows by `model_ref` in byte order, at most `MAX_LISTED_MODELS`; true when that cut some.
-fn listed_models(server: &Server, scan: &CacheScan) -> Result<(Vec<ModelSummary>, bool), Vec<Diagnostic>> {
+/// One snapshot as `model.list` lists it: its `model_ref` and the bytes it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSnapshot {
+    pub model_ref: String,
+    pub size_bytes: u64,
+}
+
+/// The scan's snapshots by `model_ref` in byte order, at most `limit`, cut before the index is asked about any; and
+/// `RRS-C0011` naming `limit` when that cut, or a bound of the scan, left something out.
+pub fn listed_snapshots(scan: &CacheScan, limit: usize) -> (Vec<ListedSnapshot>, Option<Diagnostic>) {
+    let mut snapshots: Vec<ListedSnapshot> = scan
+        .snapshots
+        .iter()
+        .map(|snapshot| ListedSnapshot {
+            model_ref: format!("{HF_MODEL_REF_PREFIX}{}@{}", snapshot.repository, snapshot.commit),
+            size_bytes: snapshot.size_bytes,
+        })
+        .collect();
+    snapshots.sort_by(|first, second| first.model_ref.as_bytes().cmp(second.model_ref.as_bytes()));
+    let cut = snapshots.len() > limit;
+    snapshots.truncate(limit);
+    let warning = (cut || scan.cut).then(|| diagnostic(CODE_LIST_CUT, &[("limit", &limit.to_string())]));
+    (snapshots, warning)
+}
+
+/// Each listed snapshot joined with its `models` row, in the order given.
+fn listed_models(server: &Server, snapshots: Vec<ListedSnapshot>) -> Result<Vec<ModelSummary>, Vec<Diagnostic>> {
     let reader = open_index_reader(&server.store.index_readers).map_err(|error| store_failure(&error))?;
     let mut models = Vec::new();
-    for snapshot in &scan.snapshots {
-        let model_ref = format!("{HF_MODEL_REF_PREFIX}{}@{}", snapshot.repository, snapshot.commit);
+    for snapshot in snapshots {
+        let model_ref = snapshot.model_ref;
         let indexed = get_model(&reader, &model_ref).map_err(|error| store_failure(&error))?;
         let mut summary = ModelSummary {
             model_ref,
@@ -109,10 +133,7 @@ fn listed_models(server: &Server, scan: &CacheScan) -> Result<(Vec<ModelSummary>
         }
         models.push(summary);
     }
-    models.sort_by(|first, second| first.model_ref.as_bytes().cmp(second.model_ref.as_bytes()));
-    let cut = models.len() > MAX_LISTED_MODELS;
-    models.truncate(MAX_LISTED_MODELS);
-    Ok((models, cut))
+    Ok(models)
 }
 
 fn log_skipped_entries(scan: &CacheScan) {
@@ -193,9 +214,14 @@ pub fn check_download_arguments(arguments: &ModelDownloadArgs) -> Result<(), Vec
     if !arguments.commit.is_empty() {
         return Err(invalid(&arguments.commit, EXPECTED_NO_COMMIT));
     }
+    let mut seen_names = std::collections::BTreeSet::new();
     for file in &arguments.files {
         if file.name.len() > FILE_NAME_LIMIT_BYTES || !is_safe_relative_name(&file.name) {
             return Err(invalid(&file.name, EXPECTED_FILE_NAME));
+        }
+        // A name twice would be counted and fetched twice; the caller's list is refused rather than changed.
+        if !seen_names.insert(file.name.as_str()) {
+            return Err(invalid(&file.name, EXPECTED_DISTINCT_FILE_NAMES));
         }
         if !file.url.is_empty() && file.hash.is_empty() {
             return Err(invalid(&file.name, EXPECTED_HASH_WITH_URL));
@@ -490,6 +516,21 @@ mod tests {
             codes(check_download_arguments(&file("a", "https://x", "blake3:00"))),
             "RRS-N0004"
         );
+        // A name twice is refused, not deduplicated: the caller's list stays the plan's order.
+        let twice = ModelDownloadArgs {
+            files: vec![
+                ModelDownloadFile {
+                    name: "a".to_string(),
+                    ..ModelDownloadFile::default()
+                },
+                ModelDownloadFile {
+                    name: "a".to_string(),
+                    ..ModelDownloadFile::default()
+                },
+            ],
+            ..args("gpt2")
+        };
+        assert_eq!(codes(check_download_arguments(&twice)), "RRS-C0002");
         let headers = ModelDownloadArgs {
             headers_only: true,
             ..args("gpt2")
@@ -559,5 +600,31 @@ mod tests {
                 .enough_space
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // model.list's cut: sorted by model_ref in byte order before the cut, RRS-C0011 naming the limit when the cut or
+    // the scan's own bounds left something out, and no warning otherwise.
+    #[test]
+    fn the_list_is_sorted_then_cut_with_its_warning() {
+        let snapshot = |repository: &str| rastai_node::hf_cache_reads::SnapshotSummary {
+            repository: repository.to_string(),
+            commit: COMMIT.to_string(),
+            size_bytes: 1,
+        };
+        let scan = CacheScan {
+            snapshots: vec![snapshot("acme/c"), snapshot("acme/a"), snapshot("acme/B")],
+            ..CacheScan::default()
+        };
+        let (listed, warning) = listed_snapshots(&scan, 2);
+        let refs: Vec<&str> = listed.iter().map(|row| row.model_ref.as_str()).collect();
+        assert_eq!(refs, [format!("hf:acme/B@{COMMIT}"), format!("hf:acme/a@{COMMIT}")]);
+        let warning = warning.unwrap();
+        assert_eq!(warning.code, "RRS-C0011");
+        assert!(warning.message.contains('2'), "{}", warning.message);
+        let (listed, warning) = listed_snapshots(&scan, 3);
+        assert_eq!(listed.len(), 3);
+        assert!(warning.is_none());
+        let scan_cut = CacheScan { cut: true, ..scan };
+        assert_eq!(listed_snapshots(&scan_cut, 3).1.unwrap().code, "RRS-C0011");
     }
 }

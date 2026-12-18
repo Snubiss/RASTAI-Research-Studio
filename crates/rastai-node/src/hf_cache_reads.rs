@@ -4,9 +4,13 @@
 //!
 //! - **The link rule.** A snapshot entry is read only through a symlink whose target, resolved lexically against the
 //!   entry's folder (no `canonicalize`), is `<repository folder>/blobs/<name>` with `<name>` a plain id, or as a
-//!   regular file in `snapshots/` (a cache made without symlinks). Either is opened with `O_NOFOLLOW` (Windows: a
-//!   reparse point is refused) and must be a regular file by the open handle's metadata, so nothing can be swapped
-//!   between the check and the open. Anything else is skipped with its reason and counts 0 bytes.
+//!   regular file in `snapshots/` (a cache made without symlinks). Either is opened with `O_NOFOLLOW` and
+//!   `O_NONBLOCK` (Windows: a reparse point is refused) and must be a regular file by the open handle's metadata, so
+//!   nothing can be swapped between the check and the open, and a FIFO never blocks the open. Anything else is skipped
+//!   with its reason and counts 0 bytes.
+//! - **Folders are never links.** The repository folder, its `snapshots` folder, a commit folder and every folder a
+//!   snapshot file name passes through must be real folders by `symlink_metadata` (`is_real_folder`): a linked folder
+//!   is skipped by the scan and refused by `open_snapshot_file`, so no folder outside the cache is read as a snapshot.
 //! - **Inputs are bounded.** A repository id, a revision and a commit pass `is_repository_id`, `is_revision` and
 //!   `is_commit` before they become a path; a cache folder name becomes a repository id only through
 //!   `repository_of_folder`.
@@ -39,18 +43,78 @@ const REVISION_LIMIT_BYTES: usize = 255;
 const COMMIT_HEX_DIGITS: usize = 40;
 /// The characters a revision may not hold besides spaces and control characters (contracts 6.6).
 const REVISION_REFUSED_CHARACTERS: &[char] = &['\\', '?', '#', '%'];
-/// `O_NOFOLLOW` without libc, which this crate doesn't use (contracts 12.2): the value each kernel's headers give it.
+/// `O_NOFOLLOW` and `O_NONBLOCK` without libc, which this crate doesn't use (contracts 12.2): the values each kernel's
+/// headers give them, named per supported target. Another target fails the build rather than open with a flag that
+/// means something else there (PowerPC's `O_NOFOLLOW` is x86's `O_DIRECT`, for one).
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const OPEN_NO_FOLLOW: i32 = 0o100_000;
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+))]
 const OPEN_NO_FOLLOW: i32 = 0o400_000;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64"
+    )
+))]
+const OPEN_NON_BLOCK: i32 = 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64"
+    ))
+))]
+compile_error!("hf_cache_reads.rs: name this Linux architecture's O_NOFOLLOW and O_NONBLOCK values first");
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 const OPEN_NO_FOLLOW: i32 = 0x0100;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OPEN_NON_BLOCK: i32 = 0x0004;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+compile_error!("hf_cache_reads.rs: name this system's O_NOFOLLOW and O_NONBLOCK values first");
 /// Windows: open a reparse point itself rather than what it points at, so the handle's metadata shows it.
 #[cfg(windows)]
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const NOT_A_BLOB_LINK_REASON: &str = "a link whose target isn't a blob of its repository";
 const NOT_A_REGULAR_FILE_REASON: &str = "not a regular file";
+const LINKED_FOLDER_REASON: &str = "a linked folder";
+const UNSAFE_NAME_REASON: &str = "a name that isn't a safe relative file name of at most 1024 bytes";
+/// A file name inside a snapshot (contracts 6.6's bound on a plan's file names).
+pub const SNAPSHOT_FILE_NAME_LIMIT_BYTES: usize = 1024;
 
 /// A repository id: one part or two joined by `/`, each 1 to 96 characters from `A`–`Z`, `a`–`z`, `0`–`9`, `.`, `_`
 /// and `-`, not starting with `.` or `-`, without `..` or `--` (contracts 6.6).
@@ -75,8 +139,8 @@ pub fn is_commit(text: &str) -> bool {
 }
 
 /// A revision: a commit, or 1 to 255 printable ASCII characters without a space, `\`, `?`, `#` or `%` that
-/// `is_safe_relative_name` accepts (a branch such as `refs/pr/1` is two parts). An empty part (`a//b`), which a path
-/// would fold away, is refused too: no git ref has one, and two spellings must not name one ref file.
+/// `is_safe_relative_name` accepts (a branch such as `refs/pr/1` is two parts). An empty or `.` part (`a//b`, `a/./b`),
+/// which a path would fold away, is refused too: no git ref has one, and two spellings must not name one ref file.
 pub fn is_revision(text: &str) -> bool {
     if is_commit(text) {
         return true;
@@ -86,7 +150,7 @@ pub fn is_revision(text: &str) -> bool {
         && text.len() <= REVISION_LIMIT_BYTES
         && printable
         && !text.contains(REVISION_REFUSED_CHARACTERS)
-        && !text.split('/').any(str::is_empty)
+        && !text.split('/').any(|part| part.is_empty() || part == ".")
         && is_safe_relative_name(text)
 }
 
@@ -98,6 +162,36 @@ pub fn repository_of_folder(folder_name: &str) -> Option<String> {
 }
 
 // ---- The link rule ----
+
+/// A real folder: one by `symlink_metadata`, so a link to a folder is not one.
+pub fn is_real_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// A file name inside a snapshot that came from outside: a safe relative name of at most
+/// `SNAPSHOT_FILE_NAME_LIMIT_BYTES`, without an empty or `.` part (which a path would fold away).
+pub fn is_snapshot_file_name(name: &str) -> bool {
+    let folded_part = name.split('/').any(|part| part.is_empty() || part == ".");
+    name.len() <= SNAPSHOT_FILE_NAME_LIMIT_BYTES && is_safe_relative_name(name) && !folded_part
+}
+
+/// Opens the file `name` of a snapshot folder by the link rule, for a name that comes from outside (an index's
+/// `weight_map`, a caller): the name must be a safe relative name of at most `SNAPSHOT_FILE_NAME_LIMIT_BYTES`, and
+/// every folder it passes through a real folder of the snapshot, before anything is opened. `Err` is why not.
+pub fn open_snapshot_file(repo_dir: &Path, snapshot: &Path, name: &str) -> Result<File, String> {
+    if !is_snapshot_file_name(name) {
+        return Err(UNSAFE_NAME_REASON.to_string());
+    }
+    let mut folder = snapshot.to_path_buf();
+    let parts: Vec<&str> = name.split('/').collect();
+    for part in &parts[..parts.len() - 1] {
+        folder.push(part);
+        if !is_real_folder(&folder) {
+            return Err(LINKED_FOLDER_REASON.to_string());
+        }
+    }
+    open_cached_entry(repo_dir, &snapshot.join(name))
+}
 
 /// Opens a snapshot entry by the link rule (see the top). `Err` is why it was skipped.
 pub fn open_cached_entry(repo_dir: &Path, entry: &Path) -> Result<File, String> {
@@ -147,7 +241,8 @@ fn is_plain_id(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|character| character.is_ascii_alphanumeric())
 }
 
-/// Opens a file without following a final link, and keeps it only when the open handle is a regular file.
+/// Opens a file without following a final link and without waiting on a FIFO, and keeps it only when the open handle
+/// is a regular file (the handle is read only after that, so `O_NONBLOCK` changes nothing for a regular file).
 pub fn open_regular_file(path: &Path) -> Result<File, String> {
     let file = no_follow_options().open(path).map_err(|error| error.to_string())?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
@@ -161,7 +256,7 @@ pub fn open_regular_file(path: &Path) -> Result<File, String> {
 fn no_follow_options() -> OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
-    options.read(true).custom_flags(OPEN_NO_FOLLOW);
+    options.read(true).custom_flags(OPEN_NO_FOLLOW | OPEN_NON_BLOCK);
     options
 }
 
@@ -206,9 +301,10 @@ pub struct CacheScan {
     pub skipped: Vec<String>,
 }
 
-/// How much of the budget is left, and what the scan has found so far.
+/// How much of the budget is left, the per-snapshot entry bound, and what the scan has found so far.
 struct Scan {
     budget_left: u64,
+    entries_per_snapshot: usize,
     found: CacheScan,
 }
 
@@ -234,13 +330,14 @@ impl Scan {
 /// Every snapshot in the hub cache under the bounds (see the top), in no particular order. A cache folder that doesn't
 /// exist is an empty scan; a folder that can't be read is skipped.
 pub fn scan_cache(hub_root: &Path) -> CacheScan {
-    scan_cache_within(hub_root, SCAN_ENTRY_BUDGET)
+    scan_cache_within(hub_root, SCAN_ENTRY_BUDGET, MAX_ENTRIES_PER_SNAPSHOT)
 }
 
-/// `scan_cache` with a budget of the caller's choosing, so a test can spend it.
-pub fn scan_cache_within(hub_root: &Path, budget: u64) -> CacheScan {
+/// `scan_cache` with a budget and a per-snapshot entry bound of the caller's choosing, so a test can reach them.
+pub fn scan_cache_within(hub_root: &Path, budget: u64, entries_per_snapshot: usize) -> CacheScan {
     let mut scan = Scan {
         budget_left: budget,
+        entries_per_snapshot,
         found: CacheScan::default(),
     };
     let Some(mut repositories) = folder_names(&mut scan, hub_root) else {
@@ -267,6 +364,12 @@ fn scan_repository(scan: &mut Scan, hub_root: &Path, folder: &str) -> bool {
     };
     let repo_dir = hub_root.join(folder);
     let snapshots_dir = repo_dir.join(SNAPSHOTS_FOLDER);
+    for checked in [&repo_dir, &snapshots_dir] {
+        if fs::symlink_metadata(checked).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            scan.skip(checked, LINKED_FOLDER_REASON);
+            return true;
+        }
+    }
     let Some(mut commits) = folder_names(scan, &snapshots_dir) else {
         return scan.budget_left > 0;
     };
@@ -277,7 +380,12 @@ fn scan_repository(scan: &mut Scan, hub_root: &Path, folder: &str) -> bool {
         scan.found.cut = true;
     }
     for commit in commits {
-        let Some(size_bytes) = snapshot_size(scan, &repo_dir, &snapshots_dir.join(&commit)) else {
+        let snapshot = snapshots_dir.join(&commit);
+        if !is_real_folder(&snapshot) {
+            scan.skip(&snapshot, LINKED_FOLDER_REASON);
+            continue;
+        }
+        let Some(size_bytes) = snapshot_size(scan, &repo_dir, &snapshot) else {
             return false;
         };
         scan.found.snapshots.push(SnapshotSummary {
@@ -313,8 +421,9 @@ fn folder_names(scan: &mut Scan, folder: &Path) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// The bytes a snapshot's entries hold by the link rule, through its real subfolders, reading at most
-/// `MAX_ENTRIES_PER_SNAPSHOT` entries. None when the budget ran out inside it.
+/// The bytes a snapshot's entries hold by the link rule, through its real subfolders (a `readdir` entry's type is the
+/// link's own, so a linked folder is an entry the link rule refuses), reading at most `Scan.entries_per_snapshot`
+/// entries. None when the budget ran out inside it.
 fn snapshot_size(scan: &mut Scan, repo_dir: &Path, snapshot: &Path) -> Option<u64> {
     let mut size_bytes: u64 = 0;
     let mut entries_read = 0;
@@ -328,7 +437,7 @@ fn snapshot_size(scan: &mut Scan, repo_dir: &Path, snapshot: &Path) -> Option<u6
             }
         };
         for entry in entries {
-            if entries_read == MAX_ENTRIES_PER_SNAPSHOT {
+            if entries_read == scan.entries_per_snapshot {
                 scan.found.cut = true;
                 return Some(size_bytes);
             }
@@ -414,6 +523,9 @@ mod tests {
             "../main",
             "/main",
             "a//b",
+            "a/./b",
+            "./a",
+            "a/.",
             &"x".repeat(256),
         ] {
             assert!(!is_revision(bad), "{bad}");
@@ -521,13 +633,157 @@ mod tests {
             link_snapshot(&repo, COMMIT, "two", "abc123").unwrap();
         }
         // The root (2 entries), then per repository: its snapshots (1) and 2 entries at 2 units each.
-        let whole = scan_cache_within(&root, 2 + 5 + 5);
+        let whole = scan_cache_within(&root, 2 + 5 + 5, MAX_ENTRIES_PER_SNAPSHOT);
         assert_eq!(whole.snapshots.len(), 2);
         assert!(!whole.cut);
-        let cut = scan_cache_within(&root, 2 + 5 + 4);
+        let cut = scan_cache_within(&root, 2 + 5 + 4, MAX_ENTRIES_PER_SNAPSHOT);
         assert_eq!(cut.snapshots.len(), 1);
         assert_eq!(cut.snapshots[0].repository, "acme/a");
         assert!(cut.cut);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // The per-snapshot entry bound: past it the snapshot counts what it read so far and the scan says it was cut.
+    #[test]
+    fn the_entry_bound_cuts_a_snapshot() {
+        let root = temporary_root("entry-bound");
+        let repo = repo_dir(&root, "acme/tiny");
+        write_blob(&repo, "abc123", b"12345");
+        for name in ["one", "two", "three"] {
+            link_snapshot(&repo, COMMIT, name, "abc123").unwrap();
+        }
+        let whole = scan_cache_within(&root, SCAN_ENTRY_BUDGET, 3);
+        assert_eq!(whole.snapshots[0].size_bytes, 15);
+        assert!(!whole.cut);
+        let cut = scan_cache_within(&root, SCAN_ENTRY_BUDGET, 2);
+        assert_eq!(cut.snapshots[0].size_bytes, 10);
+        assert!(cut.cut);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // The handle must be a regular file: a link to a blob that is a folder is refused and counts nothing.
+    #[test]
+    fn a_blob_that_is_a_folder_is_refused() {
+        let root = temporary_root("blob-folder");
+        let repo = repo_dir(&root, "acme/tiny");
+        fs::create_dir_all(blob_path(&repo, "abc123")).unwrap();
+        link_snapshot(&repo, COMMIT, "model.safetensors", "abc123").unwrap();
+        let entry = repo.join("snapshots").join(COMMIT).join("model.safetensors");
+        assert_eq!(open_cached_entry(&repo, &entry).unwrap_err(), NOT_A_REGULAR_FILE_REASON);
+        let scan = scan_cache(&root);
+        assert_eq!(scan.snapshots[0].size_bytes, 0);
+        assert_eq!(scan.skipped_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_fifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    }
+
+    // A FIFO, as a plain entry or as the blob a link names, is refused at once: the open doesn't wait for a writer.
+    #[test]
+    fn a_fifo_is_refused_without_waiting() {
+        let root = temporary_root("fifo");
+        let repo = repo_dir(&root, "acme/tiny");
+        write_blob(&repo, "abc123", b"12345");
+        link_snapshot(&repo, COMMIT, "model.safetensors", "abc123").unwrap();
+        let snapshot = repo.join("snapshots").join(COMMIT);
+        make_fifo(&snapshot.join("plain-fifo"));
+        make_fifo(&blob_path(&repo, "def456"));
+        link_snapshot(&repo, COMMIT, "linked-fifo", "def456").unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let scanned_root = root.clone();
+        std::thread::spawn(move || {
+            let repo = repo_dir(&scanned_root, "acme/tiny");
+            let snapshot = repo.join("snapshots").join(COMMIT);
+            let plain = open_cached_entry(&repo, &snapshot.join("plain-fifo")).map(|_| ());
+            let linked = open_cached_entry(&repo, &snapshot.join("linked-fifo")).map(|_| ());
+            let _ = answered.send((plain, linked, scan_cache(&scanned_root)));
+        });
+        let (plain, linked, scan) = answer.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(plain.unwrap_err(), NOT_A_REGULAR_FILE_REASON);
+        assert_eq!(linked.unwrap_err(), NOT_A_REGULAR_FILE_REASON);
+        assert_eq!(scan.snapshots[0].size_bytes, 5);
+        assert_eq!(scan.skipped_count, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder outside the cache shaped like the repository `acme/tiny`, with one 7-byte file.
+    fn outside_repository(root: &Path) -> PathBuf {
+        let outside = repo_dir(&root.join("outside"), "acme/tiny");
+        write_blob(&outside, "abc123", b"outside");
+        link_snapshot(&outside, COMMIT, "config.json", "abc123").unwrap();
+        outside
+    }
+
+    // A linked repository folder, `snapshots` folder or commit folder is skipped by the scan: nothing outside the
+    // cache is listed or sized.
+    #[test]
+    fn the_scan_skips_linked_folders() {
+        let root = temporary_root("linked-folders");
+        let hub = root.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        let outside = outside_repository(&root);
+        let repo = repo_dir(&hub, "acme/tiny");
+        let cases: [(&str, PathBuf, PathBuf); 3] = [
+            ("repository", outside.clone(), repo.clone()),
+            ("snapshots", outside.join("snapshots"), repo.join("snapshots")),
+            (
+                "commit",
+                outside.join("snapshots").join(COMMIT),
+                repo.join("snapshots").join(COMMIT),
+            ),
+        ];
+        for (level, target, link) in cases {
+            let _ = fs::remove_dir_all(&repo);
+            let _ = fs::remove_file(&repo);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let scan = scan_cache(&hub);
+            assert!(scan.snapshots.is_empty(), "{level}");
+            assert_eq!(scan.skipped_count, 1, "{level}");
+            assert!(scan.skipped[0].ends_with(LINKED_FOLDER_REASON), "{level}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // A name from outside is checked before any open: unsafe or long names, and a name through a linked folder of the
+    // snapshot, are refused; a real subfolder is fine.
+    #[test]
+    fn a_snapshot_file_name_is_checked_before_the_open() {
+        let root = temporary_root("snapshot-names");
+        let repo = repo_dir(&root, "acme/tiny");
+        write_blob(&repo, "abc123", b"weights");
+        link_snapshot(&repo, COMMIT, "sub/model.safetensors", "abc123").unwrap();
+        let snapshot = repo.join("snapshots").join(COMMIT);
+        assert!(open_snapshot_file(&repo, &snapshot, "sub/model.safetensors").is_ok());
+        let secret = root.join("secret.txt");
+        fs::write(&secret, b"SECRETKY").unwrap();
+        let absolute = secret.to_string_lossy().into_owned();
+        let long = "x".repeat(SNAPSHOT_FILE_NAME_LIMIT_BYTES + 1);
+        for name in [
+            absolute.as_str(),
+            "../../../secret.txt",
+            "sub//model.safetensors",
+            "sub/./model.safetensors",
+            &long,
+        ] {
+            assert_eq!(
+                open_snapshot_file(&repo, &snapshot, name).unwrap_err(),
+                UNSAFE_NAME_REASON,
+                "{name}"
+            );
+        }
+        // A nested folder that is a link to a folder outside: refused before the file in it is opened.
+        let outside = root.join("outside-folder");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("model.safetensors"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, snapshot.join("linked")).unwrap();
+        assert_eq!(
+            open_snapshot_file(&repo, &snapshot, "linked/model.safetensors").unwrap_err(),
+            LINKED_FOLDER_REASON
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

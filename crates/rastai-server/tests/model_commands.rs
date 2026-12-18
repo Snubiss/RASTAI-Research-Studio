@@ -556,3 +556,283 @@ async fn inspect_stops_at_the_header_budget_before_reading_a_header() {
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
+
+// ---- Review round 1 of part A3 ----
+
+/// The codes `model.inspect` answers for a snapshot already in the cache, within a bound so a blocked open fails the
+/// test instead of hanging it.
+async fn inspect_codes_of(running: &RunningDaemon, repository: &str) -> (String, String) {
+    let model_ref = format!("hf:{repository}@{COMMIT}");
+    let request = run(running, "model.inspect", json!({ "model_ref": model_ref }), false);
+    // A blocked open would hold the answer: the timeout's Err fails the test here.
+    let answer = tokio::time::timeout(Duration::from_secs(10), request).await.unwrap();
+    let message = answer
+        .diagnostics
+        .first()
+        .map(|diagnostic| diagnostic.message.clone())
+        .unwrap_or_default();
+    (response_codes(&answer).join(","), message)
+}
+
+/// A snapshot of `repository` with a config and an index whose one tensor `a` is in the shard `shard`.
+fn snapshot_with_shard(paths: &DataPaths, repository: &str, shard: &str) -> PathBuf {
+    let index = json!({"weight_map": {"a": shard}}).to_string();
+    cached_snapshot(
+        &cache_folder(paths),
+        repository,
+        COMMIT,
+        &[
+            ("config.json", llama_config()),
+            ("model.safetensors.index.json", index.into_bytes()),
+        ],
+    )
+}
+
+// Contracts 6.6, "Inputs are untrusted and bounded before they reach a path" and the link rule, for the shards an
+// index names: an absolute name or one that climbs is RRS-M2006 before any open (the file's first 8 bytes, read as a
+// header length, would otherwise come back in an RRS-E6003 message); a FIFO, a link out of blobs and a file behind a
+// linked folder are RRS-M2007, and nothing outside the snapshot is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_never_opens_a_shard_outside_the_snapshot() {
+    let paths = test_paths("model-inspect-shard-names");
+    let running = daemon_with_hub(&paths, None, &[]).await;
+    std::fs::create_dir_all(&paths.cache).unwrap();
+    let secret = paths.cache.join("secret.txt");
+    std::fs::write(&secret, b"SECRETKY and more").unwrap();
+    let secret_as_length = u64::from_le_bytes(*b"SECRETKY").to_string();
+    let absolute = secret.to_string_lossy().into_owned();
+    for (repository, shard) in [
+        ("acme/absolute", absolute.as_str()),
+        ("acme/climbs", "../../../../secret.txt"),
+    ] {
+        snapshot_with_shard(&paths, repository, shard);
+        let (codes, message) = inspect_codes_of(&running, repository).await;
+        assert_eq!(codes, "RRS-M2006", "{repository}");
+        assert!(!message.contains(&secret_as_length), "{message}");
+    }
+    let outside = paths.cache.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("w.safetensors"), safetensors_bytes(&[("a", 2)])).unwrap();
+
+    let fifo = snapshot_with_shard(&paths, "acme/fifo", "w.safetensors");
+    let made = std::process::Command::new("mkfifo")
+        .arg(fifo.join("w.safetensors"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let linked = snapshot_with_shard(&paths, "acme/linked-out", "w.safetensors");
+    std::os::unix::fs::symlink(outside.join("w.safetensors"), linked.join("w.safetensors")).unwrap();
+    let nested = snapshot_with_shard(&paths, "acme/nested-folder", "sub/w.safetensors");
+    std::os::unix::fs::symlink(&outside, nested.join("sub")).unwrap();
+    for repository in ["acme/fifo", "acme/linked-out", "acme/nested-folder"] {
+        let (codes, message) = inspect_codes_of(&running, repository).await;
+        assert_eq!(codes, "RRS-M2007", "{repository}");
+        assert!(message.contains("missing or not a file of the cache"), "{message}");
+    }
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// "Reading the cache never follows a link out of it": a repository folder, `snapshots` folder or commit folder that
+// is a link is not in the cache, for model.inspect (RRS-M2001) and model.list (no row).
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_cache_folders_are_never_read() {
+    let paths = test_paths("model-linked-folders");
+    let running = daemon_with_hub(&paths, None, &[]).await;
+    let outside_root = paths.cache.join("outside-hub");
+    let outside = cached_snapshot(
+        &outside_root,
+        REPOSITORY,
+        COMMIT,
+        &[
+            ("config.json", llama_config()),
+            ("model.safetensors", safetensors_bytes(&[("a", 2)])),
+        ],
+    );
+    let outside_repository = outside.parent().unwrap().parent().unwrap().to_path_buf();
+    let repository_dir = repo_dir(&cache_folder(&paths), REPOSITORY);
+    let cases = [
+        ("repository", outside_repository.clone(), repository_dir.clone()),
+        (
+            "snapshots",
+            outside_repository.join("snapshots"),
+            repository_dir.join("snapshots"),
+        ),
+        ("commit", outside.clone(), repository_dir.join("snapshots").join(COMMIT)),
+    ];
+    for (level, target, link) in cases {
+        let _ = std::fs::remove_dir_all(&repository_dir);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (codes, _) = inspect_codes_of(&running, REPOSITORY).await;
+        assert_eq!(codes, "RRS-M2001", "{level}");
+        let models = listed(&run(&running, "model.list", json!({}), false).await);
+        assert!(models.is_empty(), "{level}: {models:?}");
+    }
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Names from the cache reach a message as one bounded printable line: no escape sequence, no bidirectional override,
+// not the 100,000 characters the index gave.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_messages_show_cache_names_bounded_and_clean() {
+    let paths = test_paths("model-inspect-names");
+    let running = daemon_with_hub(&paths, None, &[]).await;
+    let hostile = format!("\u{1b}[31m\u{202e}{}", "t".repeat(100_000));
+    let index = json!({"weight_map": {"a": "w.safetensors", hostile.clone(): "w.safetensors"}}).to_string();
+    cached_snapshot(
+        &cache_folder(&paths),
+        "acme/hostile",
+        COMMIT,
+        &[
+            ("config.json", llama_config()),
+            ("model.safetensors.index.json", index.into_bytes()),
+            ("w.safetensors", safetensors_bytes(&[("a", 2)])),
+        ],
+    );
+    let (codes, message) = inspect_codes_of(&running, "acme/hostile").await;
+    assert_eq!(codes, "RRS-M2007");
+    assert!(message.len() < 1024, "{} bytes", message.len());
+    assert!(
+        !message.contains('\u{1b}') && !message.contains('\u{202e}'),
+        "{message:?}"
+    );
+    let missing = format!("e\u{1b}[2J\u{2066}{}.safetensors", "s".repeat(900));
+    snapshot_with_shard(&paths, "acme/hostile-shard", &missing);
+    let (codes, message) = inspect_codes_of(&running, "acme/hostile-shard").await;
+    assert_eq!(codes, "RRS-M2007");
+    assert!(message.len() < 1024, "{} bytes", message.len());
+    assert!(
+        !message.contains('\u{1b}') && !message.contains('\u{2066}'),
+        "{message:?}"
+    );
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// The 4 MiB bound of config.json (a sparse 5 MiB file is refused by its length, not parsed) and the regular-file
+// check on the open handle (a config.json whose blob is a folder).
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_bounds_config_json_and_reads_only_regular_files() {
+    let paths = test_paths("model-inspect-config");
+    let running = daemon_with_hub(&paths, None, &[]).await;
+    let root = cache_folder(&paths);
+    let weights = ("model.safetensors", safetensors_bytes(&[("a", 2)]));
+    cached_snapshot(&root, "acme/large-config", COMMIT, std::slice::from_ref(&weights));
+    let large = repo_dir(&root, "acme/large-config");
+    let file = std::fs::File::create(blob_path(&large, "largeconfig")).unwrap();
+    file.set_len(5 * 1024 * 1024).unwrap();
+    link_snapshot(&large, COMMIT, "config.json", "largeconfig").unwrap();
+    let (codes, message) = inspect_codes_of(&running, "acme/large-config").await;
+    assert_eq!(codes, "RRS-M1004");
+    assert!(message.contains("larger than 4 MiB"), "{message}");
+
+    cached_snapshot(&root, "acme/folder-config", COMMIT, &[weights]);
+    let folder = repo_dir(&root, "acme/folder-config");
+    std::fs::create_dir_all(blob_path(&folder, "folderblob")).unwrap();
+    link_snapshot(&folder, COMMIT, "config.json", "folderblob").unwrap();
+    let (codes, message) = inspect_codes_of(&running, "acme/folder-config").await;
+    assert_eq!(codes, "RRS-M1004");
+    assert!(message.contains("missing or not a file"), "{message}");
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Every top-level safetensors file is seen whatever the directory order: one beside 4,100 other entries is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_finds_the_weights_among_many_entries() {
+    let paths = test_paths("model-inspect-many");
+    let running = daemon_with_hub(&paths, None, &[]).await;
+    let snapshot = cached_snapshot(
+        &cache_folder(&paths),
+        "acme/many",
+        COMMIT,
+        &[
+            ("config.json", llama_config()),
+            ("model.safetensors", safetensors_bytes(&[("a", 2)])),
+        ],
+    );
+    for index in 0..4100 {
+        std::fs::write(snapshot.join(format!("note{index}.txt")), b"").unwrap();
+    }
+    let model_ref = format!("hf:acme/many@{COMMIT}");
+    let answer = run(&running, "model.inspect", json!({ "model_ref": model_ref }), false).await;
+    assert_eq!(ok_result(&answer)["size_bytes"], 8);
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Step 6: too little disk is RRS-S3001 after the plan and before the license and the submit; a dry run still plans.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_without_the_disk_for_it_is_refused_and_submits_nothing() {
+    let paths = test_paths("model-no-disk");
+    let hub = FakeHub::start(vec![fake_repo(REPOSITORY, None)]).await;
+    let margin = format!("storage.free_space_margin_bytes={}", u64::MAX / 2);
+    let running = daemon_with_hub(&paths, Some(&hub), &[margin.as_str()]).await;
+    let arguments = json!({"model_ref": REPOSITORY});
+    let plan = ok_result(&run(&running, "model.download", arguments.clone(), true).await)["plan"].clone();
+    assert_eq!(plan["enough_space"], false);
+    let refused = run(&running, "model.download", arguments, false).await;
+    assert_eq!(response_codes(&refused), ["RRS-S3001"]);
+    assert_eq!(job_count(&running).await, 0);
+    assert!(hub.file_requests("model.safetensors").is_empty());
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Step 4: a damaged secrets.enc (RRS-S4006) is the answer in place of the Hub's 404, since the token it hides might
+// have opened the repository; with the file whole, the same request is the Hub's RRS-N3004.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_token_file_replaces_the_hubs_not_found() {
+    let paths = test_paths("model-damaged-token");
+    let hub = FakeHub::start(vec![fake_repo(REPOSITORY, None)]).await;
+    hub.add_account(HF_TOKEN, "granted");
+    let running = daemon_with_hub(&paths, Some(&hub), &[]).await;
+    ok_result(&run(&running, "hf.login", json!({"token": HF_TOKEN}), false).await);
+    let unknown = json!({"model_ref": "acme/unknown"});
+    assert_eq!(
+        response_codes(&run(&running, "model.download", unknown.clone(), true).await),
+        ["RRS-N3004"]
+    );
+    let secrets_path = rastai_core::paths::encrypted_secrets_path(&paths);
+    assert!(secrets_path.exists(), "the token is in secrets.enc");
+    std::fs::write(&secrets_path, b"damaged").unwrap();
+    assert_eq!(
+        response_codes(&run(&running, "model.download", unknown, true).await),
+        ["RRS-S4006"]
+    );
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// job.cancel through the command on a download caught mid-file: the job ends cancelled, nothing is indexed, and it
+// is never sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_cancelled_mid_file_ends_cancelled() {
+    let paths = test_paths("model-download-cancel");
+    let mut repo = fake_repo(REPOSITORY, None);
+    let weights = &mut repo.files[1];
+    weights.drop_after = Some(16);
+    weights.drop_every_time = true;
+    weights.stalls_at_drop = true;
+    let hub = FakeHub::start(vec![repo]).await;
+    let running = daemon_with_hub(&paths, Some(&hub), &[]).await;
+    let answer = run(&running, "model.download", json!({"model_ref": REPOSITORY}), false).await;
+    assert!(answer.ok, "{:?}", answer.diagnostics);
+    wait_for_job(&running, &answer.job_id, "running").await;
+    let started = Instant::now();
+    while hub.file_requests("model.safetensors").is_empty() {
+        assert!(started.elapsed() < END_WAIT, "the job never asked for the file");
+        tokio::time::sleep(WAIT_STEP).await;
+    }
+    let cancel = run(&running, "job.cancel", json!({"job_id": answer.job_id}), false).await;
+    assert!(cancel.ok, "{:?}", cancel.diagnostics);
+    wait_for_job(&running, &answer.job_id, "cancelled").await;
+    rastai_server::scheduler::downloads::resubmit_lost_downloads(&running.server).await;
+    assert_eq!(job_count(&running).await, 1);
+    let models = listed(&run(&running, "model.list", json!({}), false).await);
+    assert!(models.iter().all(|model| model["model_hash"] == ""), "{models:?}");
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}

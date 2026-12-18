@@ -73,6 +73,7 @@ fn download_daemon_killed_mid_transfer_is_sent_again_and_resumes() {
 
     check_resumed_transfer(&hub, &incomplete);
     check_lost_job_note(&scenario, &lost_job_id);
+    check_resent_payload(&scenario, &resent_job_id);
     check_model_row(&scenario);
     second.stop(&scenario);
     drop(runtime);
@@ -153,6 +154,26 @@ fn check_lost_job_note(scenario: &Scenario, lost_job_id: &str) {
         }
     }
     assert_eq!(codes, [RESENT_NOTE_CODE]);
+}
+
+/// The resent job's `download.finished` in the daemon's log: ok, and it says it didn't fetch every file (it resumed
+/// the partial one), so the hash rule keeps a stored hash rather than moving it (contracts 4.4).
+fn check_resent_payload(scenario: &Scenario, resent_job_id: &str) {
+    let mut payloads = Vec::new();
+    for record in read_log(&daemon_events_log_path(&scenario.paths)).records {
+        if record.job_id != resent_job_id {
+            continue;
+        }
+        if let Some(Payload::DownloadFinished(finished)) = record.payload.and_then(|payload| payload.payload) {
+            payloads.push(finished);
+        }
+    }
+    assert_eq!(payloads.len(), 1, "{payloads:?}");
+    assert!(payloads[0].ok);
+    assert!(
+        !payloads[0].fetched_every_file,
+        "the resumed download fetched every file"
+    );
 }
 
 /// One `models` row for the commit, with a model hash, from a download that reused the partial file.
