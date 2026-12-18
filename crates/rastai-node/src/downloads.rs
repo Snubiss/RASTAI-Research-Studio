@@ -93,6 +93,9 @@ const HTTP_NOT_FOUND: u16 = 404;
 const HTTP_RANGE_NOT_SATISFIABLE: u16 = 416;
 /// Why RRS-N3017 refused a listing's text.
 const NOT_PLAIN_ID_REASON: &str = "it isn't a plain id of letters and digits";
+const NOT_A_COMMIT_REASON: &str = "it isn't a commit of 40 lowercase hex characters";
+/// A commit as contracts 6.6 defines it: 40 lowercase hex characters.
+const COMMIT_HEX_DIGITS: usize = 40;
 const UNSAFE_NAME_REASON: &str = "it would leave the cache folder";
 /// The model card's key `parse_listing` reads the license from.
 const CARD_LICENSE_KEY: &str = "license";
@@ -322,7 +325,7 @@ struct ListingJson {
     sha: String,
     #[serde(default)]
     siblings: Vec<SiblingJson>,
-    /// `false`, or the gating mode ("auto", "manual") of a gated repository.
+    /// `false`, or the gating mode ("auto", "manual") of a gated repository; anything but `false` is gated.
     #[serde(default)]
     gated: Value,
     /// The model card's data; only its `license` is read. Any shape is accepted: a card is the publisher's text.
@@ -377,7 +380,7 @@ fn check_listing_answer(body: &[u8]) -> Result<(), String> {
     let Ok(listing) = parse_listing(body, "fuzz/repository") else {
         return Ok(());
     };
-    if !is_plain_id(&listing.commit) {
+    if !is_full_commit(&listing.commit) {
         return Err(format!("accepted the commit {:?}", listing.commit));
     }
     for file in &listing.files {
@@ -385,10 +388,17 @@ fn check_listing_answer(body: &[u8]) -> Result<(), String> {
             return Err(format!("accepted the file {:?}", file.name));
         }
     }
-    if listing.license.len() > crate::hf_account::LICENSE_LIMIT_BYTES || listing.license.chars().any(char::is_control) {
+    let refused_character = |character: char| character.is_control() || is_bidirectional_override(character);
+    if listing.license.len() > crate::hf_account::LICENSE_LIMIT_BYTES || listing.license.chars().any(refused_character)
+    {
         return Err(format!("accepted the license {:?}", listing.license));
     }
     Ok(())
+}
+
+/// The bidirectional overrides `clean_license` removes (U+202A–U+202E, U+2066–U+2069).
+fn is_bidirectional_override(character: char) -> bool {
+    matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A redirect from the production Hub that Rastai follows never names loopback, and its path starts at the root.
@@ -1138,8 +1148,8 @@ fn check_planned_commit(request: &DownloadRequest, listing: &RepoListing) -> Res
 fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError> {
     let listing: ListingJson = serde_json::from_slice(body)
         .map_err(|error| connection_refused(format!("the file list didn't parse: {error}")))?;
-    if !is_plain_id(&listing.sha) {
-        return Err(refused_answer(repository, &listing.sha, NOT_PLAIN_ID_REASON));
+    if !is_full_commit(&listing.sha) {
+        return Err(refused_answer(repository, &listing.sha, NOT_A_COMMIT_REASON));
     }
     let mut files = Vec::new();
     for sibling in listing.siblings {
@@ -1156,6 +1166,12 @@ fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError
         license,
         gated: gated_from_answer(&listing.gated),
     })
+}
+
+/// The listing's `sha` names the snapshot folder and the ref, so it must be a commit (contracts 6.6), checked on the
+/// text.
+fn is_full_commit(text: &str) -> bool {
+    text.len() == COMMIT_HEX_DIGITS && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn refused_answer(repository: &str, name: &str, reason: &str) -> NodeError {
@@ -1310,6 +1326,33 @@ mod tests {
         let mut loopback = vec![2u8];
         loopback.extend_from_slice(b"http://127.0.0.1:9/secret");
         assert_eq!(check_hub_answer(&loopback), Ok(()));
+    }
+
+    /// The listing's `sha` must be a commit: 40 lowercase hex characters, or the whole listing is RRS-N3017.
+    #[test]
+    fn a_listing_whose_sha_isnt_a_commit_is_refused() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let listing = |sha: &str| format!(r#"{{"sha":"{sha}","gated":false,"siblings":[]}}"#);
+        assert_eq!(
+            parse_listing(listing(commit).as_bytes(), "acme/x").unwrap().commit,
+            commit
+        );
+        for sha in [
+            "0123abcd",
+            "ABCDEF6789abcdef0123456789abcdef01234567",
+            "g123456789abcdef0123456789abcdef01234567",
+            "",
+        ] {
+            let refused = parse_listing(listing(sha).as_bytes(), "acme/x").unwrap_err();
+            assert_eq!(refused.code(), "RRS-N3017", "{sha}");
+        }
+    }
+
+    /// The fuzz oracle refuses a license that kept a bidirectional override.
+    #[test]
+    fn the_listing_oracle_refuses_a_kept_bidirectional_override() {
+        assert!(is_bidirectional_override('\u{202E}') && is_bidirectional_override('\u{2066}'));
+        assert!(!is_bidirectional_override('a'));
     }
 
     /// A dropped or stalled connection is still tried again.
