@@ -6,8 +6,12 @@
   day its package lands. The repository-level tests in tests/ and the scripts in tools/ are no package, but
   contracts 2.5 names wrapper files there too: transformers only in tests/parity/hf_reference.py, tokenizers only in
   the parity tokenizer's generator, and safetensors, huggingface_hub and regex nowhere (transformers imports them
-  itself; our own weight I/O never uses the safetensors package). Python files there are the .py files and the
-  extensionless scripts whose first line is a python3 shebang (tools/checks/).
+  itself; our own weight I/O never uses the safetensors package). The same rule covers the Python stand-ins under
+  crates/*/tests/support/ (the node's fake worker, its hub-cache reader): they stand in for code that must not
+  import these libraries (the cache reader exists to read the hub layout without huggingface_hub), so a reference
+  library there is the same mistake. Python files there are the .py and .pyi files and the extensionless scripts
+  whose first line runs python3 (`#!/usr/bin/env python3`, `#!/usr/bin/python3`, `#! /usr/bin/env python3`,
+  `#!/usr/bin/env -S python3 -B`). Package Python is read from .py and .pyi files.
 - JavaScript packages import only their "Internal deps" (contracts 2.3), the public entry of another package and
   not its files, @rastai/ui/security only inside apps/web, @rastai/client in apps/web only from the three folders
   frontend layout 1 names, and each library only where contracts 2.5 allows it.
@@ -22,8 +26,9 @@
 - .js, .jsx, .mjs, .ts, .tsx, .mts and .cts files are all read the same way, so a TypeScript file in src/generated/ is
   covered (check-no-typescript allows exactly these TypeScript suffixes there).
   Vite detects import.meta.glob calls with a type argument too (import.meta.glob<M>(...)), and so does this check.
-Out of scope for Python: an import spelled at run time, `importlib.import_module("transformers")` or
-`__import__("transformers")`, is not seen; only import statements are read.
+Out of scope for Python: an import spelled at run time, `importlib.import_module("transformers")`,
+`__import__("transformers")`, `runpy.run_module("transformers")` or `exec("import transformers")`, is not seen;
+only import statements are read.
 Out of scope for JavaScript (a static check can't see these, and they are not a working import in the shipped ESM
 bundle): a
 specifier held in a variable, a ternary or comma expression inside import(), an options object held in a variable,
@@ -139,10 +144,13 @@ PYTHON_LIBRARY_FILES = {
     "PIL": NEVER,
     "numpy": NEVER,
 }
-# The repository-level folders of Python that is no package (the tests in tests/, the scripts in tools/), and the
-# libraries contracts 2.5 gives a wrapper file there (paths from the repository root; an empty list: no file there
-# imports it). Other imports there aren't checked: those files aren't a package and ship nowhere.
-REPO_SCRIPT_FOLDERS = ("tests/", "tools/")
+# The repository-level folders of Python that is no package (the tests in tests/, the scripts in tools/, the Rust
+# tests' Python stand-ins in crates/<crate>/tests/support/), and the libraries contracts 2.5 gives a wrapper file
+# there (paths from the repository root; an empty list: no file there imports it). Other imports there aren't
+# checked: those files aren't a package and ship nowhere.
+REPO_SCRIPT_FOLDERS = ("tests/", "tools/", "crates/*/tests/support/")
+# How the rule's messages name those folders.
+REPO_SCRIPT_FOLDER_NAMES = "tests/, tools/ or crates/*/tests/support/"
 REPO_SCRIPT_LIBRARY_FILES = {
     "transformers": ["tests/parity/hf_reference.py"],
     "tokenizers": ["tools/fixtures/make_parity_tokenizer.py"],
@@ -151,8 +159,11 @@ REPO_SCRIPT_LIBRARY_FILES = {
     "safetensors": [],
     "regex": [],
 }
-# An extensionless script in those folders is Python when its first line is this.
-PYTHON_SHEBANG = "#!/usr/bin/env python3"
+# An extensionless script in those folders is Python when its first line runs one of these interpreters, directly
+# (#!/usr/bin/python3) or through env (#!/usr/bin/env python3, #!/usr/bin/env -S python3 -B).
+PYTHON_INTERPRETER = re.compile(r"python3?(?:\.\d+)?")
+# The suffixes of Python source files, stubs included.
+PYTHON_SUFFIXES = (".py", ".pyi")
 # Module path -> (standard-library modules that file must not import, why).
 PYTHON_FORBIDDEN_MODULES = {
     "rastai_models/io/safetensors_reader.py": (
@@ -340,7 +351,7 @@ def main() -> int:
 
 def check_python(root: Path) -> list[str]:
     problems = []
-    for path in list_files(root, (".py",)):
+    for path in list_files(root, PYTHON_SUFFIXES):
         package, module_path = python_package_of(path)
         if package is None:
             continue
@@ -352,7 +363,7 @@ def check_python(root: Path) -> list[str]:
 
 
 def check_repo_tests(root: Path) -> list[str]:
-    """The wrapper-file rules of REPO_SCRIPT_LIBRARY_FILES in the repository-level tests/ and tools/ folders."""
+    """The wrapper-file rules of REPO_SCRIPT_LIBRARY_FILES in REPO_SCRIPT_FOLDERS."""
     problems = []
     for path in repo_script_files(root):
         try:
@@ -368,22 +379,34 @@ def check_repo_tests(root: Path) -> list[str]:
 
 
 def repo_script_files(root: Path) -> list[str]:
-    """The Python files of REPO_SCRIPT_FOLDERS: .py files, and extensionless scripts with a python3 shebang."""
+    """The Python files of REPO_SCRIPT_FOLDERS: .py and .pyi files, and extensionless scripts with a python shebang."""
     found = []
     for path in list_files(root, ("",)):
-        if not path.startswith(REPO_SCRIPT_FOLDERS):
+        if not any(fnmatch(path, f"{folder}*") for folder in REPO_SCRIPT_FOLDERS):
             continue
-        if path.endswith(".py"):
+        if path.endswith(PYTHON_SUFFIXES):
             found.append(path)
-        elif "." not in path.rsplit("/", 1)[-1] and read_text(root, path).startswith(PYTHON_SHEBANG):
+        elif "." not in path.rsplit("/", 1)[-1] and runs_python(read_text(root, path)):
             found.append(path)
     return found
+
+
+def runs_python(text: str) -> bool:
+    """Whether a script's first line is a shebang that runs Python, directly or through env (env's options and
+    VAR=value settings skipped): `#!/usr/bin/python3`, `#! /usr/bin/env python3`, `#!/usr/bin/env -S python3 -B`."""
+    first_line = text.split("\n", 1)[0]
+    if not first_line.startswith("#!"):
+        return False
+    words = first_line[2:].split()
+    if words and posixpath.basename(words[0]) == "env":
+        words = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
+    return bool(words) and PYTHON_INTERPRETER.fullmatch(posixpath.basename(words[0])) is not None
 
 
 def repo_script_rule(library: str) -> str:
     allowed = REPO_SCRIPT_LIBRARY_FILES[library]
     if not allowed:
-        return f"`{library}` is imported by no file in tests/ or tools/"
+        return f"`{library}` is imported by no file in {REPO_SCRIPT_FOLDER_NAMES}"
     return f"`{library}` is imported only in {', '.join(allowed)}; call that wrapper instead"
 
 

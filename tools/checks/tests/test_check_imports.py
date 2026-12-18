@@ -37,6 +37,11 @@ PASSING_PYTHON = {
     "tests/parity/test_gemma3_parity.py": "import torch\nfrom hf_reference import load_reference_model\n",
     "tools/fixtures/make_parity_tokenizer.py": "from tokenizers import Tokenizer\n",
     "tools/checks/check-example": "#!/usr/bin/env python3\nimport json\n",
+    # The Rust tests' Python stand-ins may import what they stand in for, just not the reference libraries.
+    "crates/rastai-node/tests/support/fake_worker.py": "import json\n\nimport grpc\n",
+    # A script whose shebang runs no Python isn't read, even when an argument names python3.
+    "tools/checks/run-shell": "#!/bin/sh\nimport safetensors\n",
+    "tools/checks/run-env-shell": "#!/usr/bin/env -S bash -c python3\nimport safetensors\n",
 }
 # (path, source, expected text in the output): each must fail on its own.
 FAILING_PYTHON = [
@@ -79,13 +84,28 @@ FAILING_PYTHON = [
     (
         "tests/parity/hf_reference.py",
         "import safetensors\n",
-        "`safetensors` is imported by no file in tests/ or tools/",
+        "`safetensors` is imported by no file in tests/, tools/ or crates/*/tests/support/",
     ),
     ("tests/parity/parity_models.py", "from safetensors.torch import save_file\n", "`safetensors` is imported by no"),
     ("tests/conftest.py", "from huggingface_hub import hf_hub_download\n", "`huggingface_hub` is imported by no"),
     ("tests/parity/template_forced.py", "import regex\n", "`regex` is imported by no file"),
     ("tests/parity/parity_prompts.py", "import tokenizers\n", "`tokenizers` is imported only in tools/fixtures/"),
     ("tools/checks/check-stray", "#!/usr/bin/env python3\nimport safetensors\n", "`safetensors` is imported by no"),
+    # Other python3 shebangs, stubs, and the Rust tests' Python stand-ins (M2-08 review, round 2).
+    ("tools/checks/check-direct", "#!/usr/bin/python3\nimport safetensors\n", "`safetensors` is imported by no"),
+    ("tools/checks/check-spaced", "#! /usr/bin/env python3\nimport regex\n", "`regex` is imported by no"),
+    (
+        "tools/checks/check-split",
+        "#!/usr/bin/env -S python3 -B\nimport huggingface_hub\n",
+        "`huggingface_hub` is imported by no",
+    ),
+    ("tests/parity/stubs.pyi", "from transformers import PreTrainedModel\n", "`transformers` is imported only in"),
+    ("python/rastai_data/rastai_data/loader.pyi", "import torchvision\n", "`torchvision` is imported only in"),
+    (
+        "crates/rastai-node/tests/support/hf_tools_read.py",
+        "import huggingface_hub\n",
+        "`huggingface_hub` is imported by no file in tests/, tools/ or crates/*/tests/support/",
+    ),
     # Only the tests of a package that owns the library throughout (rastai_proto/*) may import it.
     ("python/rastai_data/tests/test_loader.py", "import grpc\n", "`grpc` is imported only in"),
     # rastai_plugin's other files and tests call the host client instead.

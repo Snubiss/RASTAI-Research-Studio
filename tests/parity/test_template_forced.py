@@ -200,6 +200,14 @@ def test_a_template_that_drops_or_repeats_a_message_is_refused() -> None:
         message_spans("hellohello", sentinels[0] * 2, sentinels, ["hello"])
 
 
+def test_a_template_that_writes_the_messages_in_another_order_is_refused() -> None:
+    messages = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "second"}]
+    _, sentinels = sentinel_messages(messages)
+    swapped = f"<bos>{sentinels[1]}|{sentinels[0]}"
+    with pytest.raises(ValueError, match="wrote message 1 before message 0"):
+        message_spans("<bos>second|first", swapped, sentinels, ["first", "second"])
+
+
 def test_content_that_is_not_text_is_refused() -> None:
     with pytest.raises(ValueError, match="isn't text"):
         sentinel_messages([{"role": "user", "content": [{"type": "image"}]}])
