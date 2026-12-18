@@ -22,36 +22,41 @@ The precision details that made the spike's fp32 bit-identical to the Hugging Fa
 - The feed-forward is gated with GELU's tanh approximation, `gelu_tanh` (blocks/basic_ops.py).
 """
 
-import json
 from dataclasses import dataclass
 
-from rastai_formats.generated.model import ModelSpec, model_spec_from_json
-from rastai_plugin.catalog.generated import RRS_M1005
+from rastai_formats.generated.model import ModelSpec
 
-import rastai_formats
 from rastai_models.errors import ModelError
+from rastai_models.families import family
 from rastai_models.families.family import (
+    EMBEDDING_NODE,
+    FINAL_NORM_NODE,
     MODEL_TYPE_KEY,
+    RESIDUAL_BRANCH_INPUT,
+    ROPE_PARAMETERS_KEY,
     UNNAMED_MODEL,
     Family,
     config_unreadable,
+    decoder_graph,
+    edge,
+    hf_parameter_name,
     kind_name,
+    model_spec_document,
+    node,
     read_integer,
+    read_layer_count,
     read_optional_bool,
     read_optional_object,
     read_optional_positive_number,
     read_positive_number,
+    read_rope_type,
+    read_spec_dtype,
     read_string,
     shown_text,
+    shown_value,
+    validated_spec,
 )
-from rastai_models.observation import (
-    ATTENTION_NODE_NAME,
-    ATTENTION_OUT_NAME,
-    EMBEDDING_POINT,
-    FEEDFORWARD_OUT_NAME,
-    FINAL_NORM_POINT,
-    RESIDUAL_OUT_NAME,
-)
+from rastai_models.observation import ATTENTION_NODE_NAME, ATTENTION_OUT_NAME, FEEDFORWARD_OUT_NAME, RESIDUAL_OUT_NAME
 
 FAMILY_NAME = "gemma3"
 TEXT_MODEL_TYPE = "gemma3_text"
@@ -64,37 +69,14 @@ LINEAR_ROPE_SCALING = "linear"
 # The query and key norms of the attention op have no epsilon attribute, so they use the rms_norm default, Gemma 3's
 # 1e-6 (contracts 5.3). A config with another epsilon would normalize them differently from its other norms.
 SUPPORTED_NORM_EPSILON = 1e-6
-# Gemma 3 has at most 62 layers (27B). A config asking for thousands would build a spec of thousands of nodes before any
-# weight is read, so the count is capped well above every real model.
-MAX_LAYER_COUNT = 1024
-# A Hugging Face config names its weights' dtype under torch_dtype (or dtype, transformers 5); the spec's defaults
-# keep it as a number format. Anything else is bf16, Gemma 3's own.
-CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
-SPEC_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
-DEFAULT_SPEC_DTYPE = "bf16"
-SPEC_BATCH_SIZE = 1
 # The range of the attention op's score_scale (contracts 5.3, check_attention); query_pre_attn_scalar ** -0.5 must
 # land in it, or the scores overflow and the logits are NaN.
 MIN_SCORE_SCALE = 1e-6
 MAX_SCORE_SCALE = 1e6
-# transformers 5 writes RoPE settings per layer type under this key in place of rope_theta, rope_local_base_freq and
-# rope_scaling. Its exact layout can't be checked from here, so it is refused as a variant rather than guessed at.
-ROPE_PARAMETERS_KEY = "rope_parameters"
-
-# The ModelSpec document (contracts 5.2).
-MODEL_SCHEMA_URL = "https://schemas.rastai.dev/rastai.model/1.json"
-MODEL_DOCUMENT_TYPE = "rastai.model"
-MODEL_SCHEMA_VERSION = 1
 SPEC_ID = "family_gemma3_text"
-TOKENS_INPUT = "tokens"
-LOGITS_OUTPUT = "logits"
-NEXT_TOKEN_OBJECTIVE = "next_token"
 
-# Node ids. The top-level ones and the body ones are chosen so the decoder standard points fall out (contracts 5.3).
-EMBEDDING_NODE = EMBEDDING_POINT
-FINAL_NORM_NODE = FINAL_NORM_POINT
-UNEMBED_NODE = "unembed"
-LAYER_INSTANCE_PREFIX = "blocks."
+# The block bodies' node ids, chosen so the decoder standard points fall out (contracts 5.3); the top-level ones are
+# family.py's.
 SLIDING_BLOCK = "sliding_layer"
 FULL_BLOCK = "full_layer"
 INPUT_NORM_NODE = "input_norm"
@@ -105,15 +87,12 @@ FEEDFORWARD_NORM_NODE = "feedforward_norm"
 FEEDFORWARD_NODE = "feedforward"
 POST_FEEDFORWARD_NORM_NODE = FEEDFORWARD_OUT_NAME
 RESIDUAL_NODE = RESIDUAL_OUT_NAME
-# The residual add's second input: its first is the layer's input, which a block body leaves unfed (contracts 5.2).
-RESIDUAL_BRANCH_INPUT = 1
 
 # HF tensor names (spike gemma3.HF_TOP_LEVEL_NAMES and HF_BLOCK_NAMES) → graph parameter paths.
 HF_TOP_LEVEL_NAMES = {
     "model.embed_tokens.weight": f"{EMBEDDING_NODE}.weight",
     "model.norm.weight": f"{FINAL_NORM_NODE}.weight",
 }
-HF_LAYER_PREFIX = "model.layers."
 HF_LAYER_NAMES = {
     "input_layernorm.weight": f"{INPUT_NORM_NODE}.weight",
     "self_attn.q_proj.weight": f"{ATTENTION_NODE}.query_weight",
@@ -172,9 +151,7 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
     """Every field the spec needs, read strictly (RRS-M1004), after the variant checks (RRS-M1005), which name the
     model `model_name`."""
     check_supported(config, model_name)
-    layer_count = read_integer(config, "num_hidden_layers")
-    if layer_count > MAX_LAYER_COUNT:
-        raise config_unreadable(f"num_hidden_layers is {layer_count}, more than the {MAX_LAYER_COUNT} layers allowed")
+    layer_count = read_layer_count(config)
     head_count = read_integer(config, "num_attention_heads")
     kv_head_count = read_integer(config, "num_key_value_heads")
     if head_count % kv_head_count != 0:
@@ -249,12 +226,8 @@ def check_supported(config: dict, model_name: str) -> None:
 
 
 def unsupported(feature: str, model_name: str) -> ModelError:
-    """RRS-M1005. `model_name` is the caller's (load_model gives the folder's name), never the config's own
-    _name_or_path, which is untrusted."""
-    message = (
-        f"{model_name} is a {FAMILY_NAME} model with {feature}, which Rastai's {FAMILY_NAME} family doesn't support."
-    )
-    return ModelError(RRS_M1005, message)
+    """RRS-M1005 naming the gemma3 family (family.unsupported)."""
+    return family.unsupported(FAMILY_NAME, feature, model_name)
 
 
 def read_layer_kinds(config: dict, layer_count: int, model_name: str) -> tuple[str, ...]:
@@ -289,71 +262,30 @@ def read_linear_rope_factor(config: dict, model_name: str) -> float | None:
     rope_scaling = read_optional_object(config, "rope_scaling")
     if rope_scaling is None:
         return None
-    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+    rope_type = read_rope_type(rope_scaling)
     if rope_type != LINEAR_ROPE_SCALING:
-        shown_type = shown_text(rope_type) if isinstance(rope_type, str) else kind_name(rope_type)
-        raise unsupported(f"the RoPE scaling {shown_type}", model_name)
+        raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
     return read_positive_number(rope_scaling, "factor")
-
-
-def read_spec_dtype(config: dict) -> str:
-    for key in CONFIG_DTYPE_KEYS:
-        value = config.get(key)
-        if isinstance(value, str) and value in SPEC_DTYPES:
-            return SPEC_DTYPES[value]
-    return DEFAULT_SPEC_DTYPE
 
 
 # ---- the ModelSpec ----
 
 
-def validated_spec(document: dict) -> ModelSpec:
-    """The document through rastai_formats, the one validation (contracts 2.4). A refusal here is a bug in this
-    family, not in the config: every value was checked on the way in."""
-    validated_json = rastai_formats.load_model_spec(json.dumps(document).encode("utf-8"))
-    return model_spec_from_json(json.loads(validated_json))
-
-
 def spec_document(config: Gemma3Config) -> dict:
-    return {
-        "$schema": MODEL_SCHEMA_URL,
-        "type": MODEL_DOCUMENT_TYPE,
-        "schema_version": MODEL_SCHEMA_VERSION,
-        "id": SPEC_ID,
-        "graph": top_level_graph(config),
-        "blocks": {
-            SLIDING_BLOCK: layer_body(config, sliding_attention_attributes(config)),
-            FULL_BLOCK: layer_body(config, full_attention_attributes(config)),
-        },
-        "inputs": [
-            {
-                "name": TOKENS_INPUT,
-                "range": {"start": 0, "end": config.max_positions},
-                "encoder_node": EMBEDDING_NODE,
-            }
-        ],
-        "outputs": [{"name": LOGITS_OUTPUT, "graph_node": UNEMBED_NODE}],
-        "objective": {"kind": NEXT_TOKEN_OBJECTIVE},
-        "defaults": {
-            "dtype": config.spec_dtype,
-            "sequence_length": config.max_positions,
-            "batch_size": SPEC_BATCH_SIZE,
-        },
+    blocks = {
+        SLIDING_BLOCK: layer_body(config, sliding_attention_attributes(config)),
+        FULL_BLOCK: layer_body(config, full_attention_attributes(config)),
     }
+    return model_spec_document(SPEC_ID, top_level_graph(config), blocks, config.max_positions, config.spec_dtype)
 
 
 def top_level_graph(config: Gemma3Config) -> dict:
-    """The embedding, one block instance per layer in order, the final norm and the tied unembedding, in a chain."""
-    nodes = [node(EMBEDDING_NODE, "embedding", embedding_attributes(config))]
-    for layer_index, kind in enumerate(config.layer_kinds):
-        block = FULL_BLOCK if kind == FULL_ATTENTION else SLIDING_BLOCK
-        nodes.append({"node_id": layer_path(layer_index), "op": "block", "block_ref": block})
-    nodes.append(node(FINAL_NORM_NODE, "rms_norm", norm_attributes(config, config.hidden_size)))
-    nodes.append(node(UNEMBED_NODE, "unembed", unembed_attributes(config)))
-    edges = []
-    for earlier, later in zip(nodes, nodes[1:], strict=False):
-        edges.append({"from_node": earlier["node_id"], "to_node": later["node_id"]})
-    return {"nodes": nodes, "edges": edges}
+    """The decoder chain (family.decoder_graph) with each layer's body picked by its kind and the tied unembedding."""
+    layer_blocks = []
+    for kind in config.layer_kinds:
+        layer_blocks.append(FULL_BLOCK if kind == FULL_ATTENTION else SLIDING_BLOCK)
+    final_norm = norm_attributes(config, config.hidden_size)
+    return decoder_graph(embedding_attributes(config), layer_blocks, final_norm, unembed_attributes(config))
 
 
 def layer_body(config: Gemma3Config, attention_attributes: dict) -> dict:
@@ -383,18 +315,6 @@ def layer_body(config: Gemma3Config, attention_attributes: dict) -> dict:
         edge(POST_FEEDFORWARD_NORM_NODE, RESIDUAL_NODE, RESIDUAL_BRANCH_INPUT),
     ]
     return {"nodes": nodes, "edges": edges}
-
-
-def node(node_id: str, op: str, attributes: dict) -> dict:
-    return {"node_id": node_id, "op": op, "attributes": attributes}
-
-
-def edge(from_node: str, to_node: str, to_input: int = 0) -> dict:
-    return {"from_node": from_node, "to_node": to_node, "to_input": to_input}
-
-
-def layer_path(layer_index: int) -> str:
-    return f"{LAYER_INSTANCE_PREFIX}{layer_index}"
 
 
 def embedding_attributes(config: Gemma3Config) -> dict:
@@ -465,20 +385,6 @@ def unembed_attributes(config: Gemma3Config) -> dict:
 
 
 def gemma3_parameter_name(hf_name: str) -> str | None:
-    """The graph parameter path of a Gemma 3 text tensor, or None for a name the family doesn't know. The layer
-    number must be written plainly (`3`, not `03`), so two HF names never map to one path."""
-    if hf_name in HF_TOP_LEVEL_NAMES:
-        return HF_TOP_LEVEL_NAMES[hf_name]
-    if not hf_name.startswith(HF_LAYER_PREFIX):
-        return None
-    layer_number, separator, rest = hf_name[len(HF_LAYER_PREFIX) :].partition(".")
-    if not separator or not is_plain_layer_number(layer_number) or rest not in HF_LAYER_NAMES:
-        return None
-    return f"{LAYER_INSTANCE_PREFIX}{layer_number}.{HF_LAYER_NAMES[rest]}"
-
-
-def is_plain_layer_number(text: str) -> bool:
-    """Decimal digits with no leading zero (0 itself is plain). str.isdigit would also take other scripts' digits."""
-    if not text or not all("0" <= character <= "9" for character in text):
-        return False
-    return text == "0" or not text.startswith("0")
+    """The graph parameter path of a Gemma 3 text tensor, or None for a name the family doesn't know
+    (family.hf_parameter_name: the layer number must be written plainly)."""
+    return hf_parameter_name(hf_name, HF_TOP_LEVEL_NAMES, HF_LAYER_NAMES)

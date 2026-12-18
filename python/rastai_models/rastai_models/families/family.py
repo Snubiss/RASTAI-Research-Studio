@@ -8,16 +8,23 @@ quantized one). bind_weights calls the last two for every tensor of the folder's
 A config.json comes from a downloaded folder, so it is untrusted input (ADR-0037): every field a family reads goes
 through one of the readers below, which accept only the JSON kind and range the family needs and raise RRS-M1004
 for anything else, before any spec is built. A field that is present and readable but asks for something the family
-can't run is the family's own RRS-M1005.
+can't run is the family's own RRS-M1005 (`unsupported`).
+
+The decoder families build the same outside of a spec: the embedding, one block instance `blocks.<i>` per layer, the
+final norm and the unembedding in a chain, with the document fields around it. Those parts are below the readers, so
+each family file holds only what is its own: its config fields, its layer body and its tensor names.
 """
 
+import json
 import math
 
 import torch
-from rastai_formats.generated.model import ModelSpec
-from rastai_plugin.catalog.generated import RRS_M1004
+from rastai_formats.generated.model import ModelSpec, model_spec_from_json
+from rastai_plugin.catalog.generated import RRS_M1004, RRS_M1005
 
+import rastai_formats
 from rastai_models.errors import ModelError
+from rastai_models.observation import EMBEDDING_POINT, FINAL_NORM_POINT
 
 # The file a family's fields come from, named in every RRS-M1004 message.
 CONFIG_FILE_NAME = "config.json"
@@ -36,6 +43,39 @@ MIN_CONFIG_NUMBER = 1e-12
 MAX_CONFIG_NUMBER = float(MAX_CONFIG_INTEGER)
 # How an RRS-M1005 message names the model when the caller gives no name (load_model gives the folder's).
 UNNAMED_MODEL = "This model"
+# The largest real decoders have about a hundred layers (Gemma 3 27B 62, Llama 3.1 405B 126). A config asking for
+# thousands would build a spec of thousands of nodes before any weight is read, so the count is capped well above them.
+MAX_LAYER_COUNT = 1024
+# A Hugging Face config names its weights' dtype under torch_dtype (or dtype, transformers 5); the spec's defaults
+# keep it as a number format. Anything else is bf16, the dtype the decoder families publish their weights in.
+CONFIG_DTYPE_KEYS = ("torch_dtype", "dtype")
+SPEC_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
+DEFAULT_SPEC_DTYPE = "bf16"
+SPEC_BATCH_SIZE = 1
+# transformers 5 writes RoPE settings under this key in place of rope_theta and rope_scaling. Its exact layout can't be
+# checked from here, so a family refuses it as a variant rather than guess at it.
+ROPE_PARAMETERS_KEY = "rope_parameters"
+# The key a rope_scaling object names its kind with; older configs wrote `type` (transformers reads both, in this
+# order).
+ROPE_TYPE_KEYS = ("rope_type", "type")
+
+# The ModelSpec document (contracts 5.2).
+MODEL_SCHEMA_URL = "https://schemas.rastai.dev/rastai.model/1.json"
+MODEL_DOCUMENT_TYPE = "rastai.model"
+MODEL_SCHEMA_VERSION = 1
+TOKENS_INPUT = "tokens"
+LOGITS_OUTPUT = "logits"
+NEXT_TOKEN_OBJECTIVE = "next_token"
+
+# The top-level node ids of a decoder family's graph, chosen so the decoder standard points fall out (contracts 5.3).
+EMBEDDING_NODE = EMBEDDING_POINT
+FINAL_NORM_NODE = FINAL_NORM_POINT
+UNEMBED_NODE = "unembed"
+LAYER_INSTANCE_PREFIX = "blocks."
+# The residual add's second input: its first is the layer's input, which a block body leaves unfed (contracts 5.2).
+RESIDUAL_BRANCH_INPUT = 1
+# Every Hugging Face decoder names its layers' tensors `model.layers.<i>.<name>`.
+HF_LAYER_PREFIX = "model.layers."
 
 
 class Family:
@@ -165,3 +205,130 @@ def kind_name(value: object) -> str:
     if isinstance(value, list):
         return "a list"
     return "an object"
+
+
+def unsupported(family_name: str, feature: str, model_name: str) -> ModelError:
+    """RRS-M1005. `model_name` is the caller's (load_model gives the folder's name), never the config's own
+    _name_or_path, which is untrusted."""
+    message = (
+        f"{model_name} is a {family_name} model with {feature}, which Rastai's {family_name} family doesn't support."
+    )
+    return ModelError(RRS_M1005, message)
+
+
+def shown_value(value: object) -> str:
+    """An untrusted value as a message shows it: a string escaped and cut, anything else by its JSON kind."""
+    if isinstance(value, str):
+        return shown_text(value)
+    return kind_name(value)
+
+
+# ---- the parts every decoder family's spec shares ----
+
+
+def read_layer_count(config: dict) -> int:
+    layer_count = read_integer(config, "num_hidden_layers")
+    if layer_count > MAX_LAYER_COUNT:
+        raise config_unreadable(f"num_hidden_layers is {layer_count}, more than the {MAX_LAYER_COUNT} layers allowed")
+    return layer_count
+
+
+def read_rope_type(rope_scaling: dict) -> object:
+    """The kind a rope_scaling object names, as written (any JSON value), or None when it names none."""
+    for key in ROPE_TYPE_KEYS:
+        if key in rope_scaling:
+            return rope_scaling[key]
+    return None
+
+
+def read_spec_dtype(config: dict) -> str:
+    for key in CONFIG_DTYPE_KEYS:
+        value = config.get(key)
+        if isinstance(value, str) and value in SPEC_DTYPES:
+            return SPEC_DTYPES[value]
+    return DEFAULT_SPEC_DTYPE
+
+
+def validated_spec(document: dict) -> ModelSpec:
+    """The document through rastai_formats, the one validation (contracts 2.4). A refusal here is a bug in the
+    family, not in the config: every value was checked on the way in."""
+    validated_json = rastai_formats.load_model_spec(json.dumps(document).encode("utf-8"))
+    return model_spec_from_json(json.loads(validated_json))
+
+
+def model_spec_document(spec_id: str, graph: dict, blocks: dict, max_positions: int, spec_dtype: str) -> dict:
+    """A decoder's ModelSpec document: token ids in, logits out of the unembedding, trained on the next token."""
+    return {
+        "$schema": MODEL_SCHEMA_URL,
+        "type": MODEL_DOCUMENT_TYPE,
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "id": spec_id,
+        "graph": graph,
+        "blocks": blocks,
+        "inputs": [
+            {
+                "name": TOKENS_INPUT,
+                "range": {"start": 0, "end": max_positions},
+                "encoder_node": EMBEDDING_NODE,
+            }
+        ],
+        "outputs": [{"name": LOGITS_OUTPUT, "graph_node": UNEMBED_NODE}],
+        "objective": {"kind": NEXT_TOKEN_OBJECTIVE},
+        "defaults": {
+            "dtype": spec_dtype,
+            "sequence_length": max_positions,
+            "batch_size": SPEC_BATCH_SIZE,
+        },
+    }
+
+
+def decoder_graph(
+    embedding_attributes: dict, layer_blocks: list[str], final_norm_attributes: dict, unembed_attributes: dict
+) -> dict:
+    """The embedding, one block instance per layer in order (`layer_blocks` names each one's body), the final norm and
+    the unembedding, in a chain."""
+    nodes = [node(EMBEDDING_NODE, "embedding", embedding_attributes)]
+    for layer_index, block in enumerate(layer_blocks):
+        nodes.append({"node_id": layer_path(layer_index), "op": "block", "block_ref": block})
+    nodes.append(node(FINAL_NORM_NODE, "rms_norm", final_norm_attributes))
+    nodes.append(node(UNEMBED_NODE, "unembed", unembed_attributes))
+    edges = []
+    for earlier, later in zip(nodes, nodes[1:], strict=False):
+        edges.append({"from_node": earlier["node_id"], "to_node": later["node_id"]})
+    return {"nodes": nodes, "edges": edges}
+
+
+def node(node_id: str, op: str, attributes: dict) -> dict:
+    return {"node_id": node_id, "op": op, "attributes": attributes}
+
+
+def edge(from_node: str, to_node: str, to_input: int = 0) -> dict:
+    return {"from_node": from_node, "to_node": to_node, "to_input": to_input}
+
+
+def layer_path(layer_index: int) -> str:
+    return f"{LAYER_INSTANCE_PREFIX}{layer_index}"
+
+
+# ---- tensor names ----
+
+
+def hf_parameter_name(hf_name: str, top_level_names: dict[str, str], layer_names: dict[str, str]) -> str | None:
+    """The graph parameter path of an HF tensor: from `top_level_names` for a whole-model tensor, or from
+    `layer_names` (keyed by the name after `model.layers.<i>.`) under `blocks.<i>.`. None for a name neither knows.
+    The layer number must be written plainly (`3`, not `03`), so two HF names never map to one path."""
+    if hf_name in top_level_names:
+        return top_level_names[hf_name]
+    if not hf_name.startswith(HF_LAYER_PREFIX):
+        return None
+    layer_number, separator, rest = hf_name[len(HF_LAYER_PREFIX) :].partition(".")
+    if not separator or not is_plain_layer_number(layer_number) or rest not in layer_names:
+        return None
+    return f"{LAYER_INSTANCE_PREFIX}{layer_number}.{layer_names[rest]}"
+
+
+def is_plain_layer_number(text: str) -> bool:
+    """Decimal digits with no leading zero (0 itself is plain). str.isdigit would also take other scripts' digits."""
+    if not text or not all("0" <= character <= "9" for character in text):
+        return False
+    return text == "0" or not text.startswith("0")
