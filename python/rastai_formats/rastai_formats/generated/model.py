@@ -623,6 +623,22 @@ def residual_add_attributes_to_json(value: ResidualAddAttributes) -> dict[str, A
 
 
 @dataclass(frozen=True, kw_only=True)
+class IdentityAttributes:
+    "identity: its one input, unchanged, under its own node and observation point."
+
+
+def identity_attributes_from_json(data: dict[str, Any]) -> IdentityAttributes:
+    """A IdentityAttributes from its JSON object."""
+    return IdentityAttributes()
+
+
+def identity_attributes_to_json(value: IdentityAttributes) -> dict[str, Any]:
+    """The JSON object of a IdentityAttributes; optional fields that are None are left out."""
+    data: dict[str, Any] = {}
+    return data
+
+
+@dataclass(frozen=True, kw_only=True)
 class UnembedAttributes:
     "unembed: [..., hidden_size] to [..., vocab_size], the logits."
 

@@ -34,6 +34,7 @@ pub const MODEL_OPS: &[&str] = &[
     "moe_expert",
     "moe",
     "residual_add",
+    "identity",
     "attn_res",
     "unembed",
     "conv1d",
@@ -61,6 +62,7 @@ pub const OPS_WITH_SHAPES: &[&str] = &[
     "attention",
     "feed_forward",
     "residual_add",
+    "identity",
     "unembed",
     "conv1d",
     "pool",
@@ -84,6 +86,7 @@ const ATTENTION_NAME: &str = "AttentionAttributes";
 const ROPE_NAME: &str = "RopeSettings";
 const FEED_FORWARD_NAME: &str = "FeedForwardAttributes";
 const RESIDUAL_ADD_NAME: &str = "ResidualAddAttributes";
+const IDENTITY_NAME: &str = "IdentityAttributes";
 const UNEMBED_NAME: &str = "UnembedAttributes";
 const CONV1D_NAME: &str = "Conv1dAttributes";
 const POOL_NAME: &str = "PoolAttributes";
@@ -299,6 +302,11 @@ pub struct FeedForwardAttributes {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidualAddAttributes {}
 
+/// Its one input, unchanged: any shape, no parameters, 0 FLOPs. It only gives a value a node, and so an observation
+/// point (a Llama layer's `attention_out`, which has no norm after its attention). It has no attributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityAttributes {}
+
 /// The output projection to the vocabulary: `[..., hidden_size]` to `[..., vocab_size]`. `tied` shares the weight
 /// with the embedding (so the op holds no parameters of its own, but still does its matrix multiplication).
 /// `final_softcap` caps the logits: `cap * tanh(logit / cap)`, which changes no shape and no count.
@@ -407,6 +415,7 @@ pub enum OpAttributes {
     Attention(AttentionAttributes),
     FeedForward(FeedForwardAttributes),
     ResidualAdd(ResidualAddAttributes),
+    Identity(IdentityAttributes),
     Unembed(UnembedAttributes),
     Conv1d(Conv1dAttributes),
     Pool(PoolAttributes),
@@ -481,6 +490,7 @@ pub fn op_attributes_name(op: &str) -> Option<&'static str> {
         "attention" => ATTENTION_NAME,
         "feed_forward" => FEED_FORWARD_NAME,
         "residual_add" => RESIDUAL_ADD_NAME,
+        "identity" => IDENTITY_NAME,
         "unembed" => UNEMBED_NAME,
         "conv1d" => CONV1D_NAME,
         "pool" => POOL_NAME,
@@ -514,6 +524,7 @@ pub fn op_attributes_from_value(
         "attention" => typed(value).map(OpAttributes::Attention),
         "feed_forward" => typed(value).map(OpAttributes::FeedForward),
         "residual_add" => typed(value).map(OpAttributes::ResidualAdd),
+        "identity" => typed(value).map(OpAttributes::Identity),
         "unembed" => typed(value).map(OpAttributes::Unembed),
         "conv1d" => typed(value).map(OpAttributes::Conv1d),
         "pool" => typed(value).map(OpAttributes::Pool),
@@ -551,7 +562,7 @@ pub fn op_attribute_problems(attributes: &OpAttributes) -> Vec<AttributeProblem>
             require_positive(&mut problems, "intermediate_size", feed_forward.intermediate_size);
         }
         // No attributes, so no value can be wrong.
-        OpAttributes::ResidualAdd(_) => {}
+        OpAttributes::ResidualAdd(_) | OpAttributes::Identity(_) => {}
         OpAttributes::Unembed(unembed) => check_unembed(&mut problems, unembed),
         OpAttributes::Conv1d(conv) => {
             require_positive(&mut problems, "in_channels", conv.in_channels);
@@ -729,6 +740,7 @@ pub fn describe_model_op_types() -> Vec<TypeDescription> {
         describe_attention(),
         describe_feed_forward(),
         describe_residual_add(),
+        describe_identity(),
         describe_unembed(),
         describe_conv1d(),
         describe_pool(),
@@ -1003,6 +1015,15 @@ fn describe_residual_add() -> TypeDescription {
     )
 }
 
+fn describe_identity() -> TypeDescription {
+    type_description(
+        IDENTITY_NAME,
+        MODEL_SCHEMA_ID,
+        "identity: its one input, unchanged, under its own node and observation point.",
+        Vec::new(),
+    )
+}
+
 fn describe_unembed() -> TypeDescription {
     type_description(
         UNEMBED_NAME,
@@ -1211,7 +1232,7 @@ mod tests {
         assert!(MODEL_OPS.contains(&TWO_INPUTS_OP));
         assert_eq!(op_attributes_name("rope"), None);
         assert_eq!(op_attributes_name("block"), None);
-        assert_eq!(MODEL_OPS.len(), 26);
+        assert_eq!(MODEL_OPS.len(), 27);
     }
 
     #[test]
@@ -1238,6 +1259,9 @@ mod tests {
             panic!("{typed:?}");
         };
         assert_eq!((conv.stride, conv.padding, conv.dilation, conv.bias), (1, 0, 1, true));
+        let identity = op_attributes_from_value("identity", &BTreeMap::new());
+        assert_eq!(identity, Some(Ok(OpAttributes::Identity(IdentityAttributes {}))));
+        assert!(op_attribute_problems(&OpAttributes::Identity(IdentityAttributes {})).is_empty());
         let concat = op_attributes_from_value("concat", &BTreeMap::new());
         assert_eq!(concat, Some(Ok(OpAttributes::Concat(ConcatAttributes { axis: -1 }))));
         assert!(op_attributes_from_value("unknown_op", &BTreeMap::new()).is_none());

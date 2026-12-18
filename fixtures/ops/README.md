@@ -41,4 +41,4 @@ They were written from PyTorch 2.14 on CPU in eval mode: each case built as a ch
 
 ## Adding an op
 
-The contract that adds an op to the vocabulary adds its file here, with its attribute description and shape rule, in the same PR. `tests/op_shapes.rs` fails when an op with shapes (`OPS_WITH_SHAPES`) has no file, or a file names an op without shapes, and `test_op_fixtures.py` fails the same way for the compiler's op table.
+The contract that adds an op to the vocabulary adds its file here, with its attribute description and shape rule, in the same PR. `tests/op_shapes.rs` fails when an op with shapes (`OPS_WITH_SHAPES`) has no file, or a file names an op without shapes, and `test_op_fixtures.py` fails the same way for the compiler's op table, unless the op is on its `PENDING_OPS` list (from M2-07, `identity`, whose compiler module comes with the code commit after its contract).
