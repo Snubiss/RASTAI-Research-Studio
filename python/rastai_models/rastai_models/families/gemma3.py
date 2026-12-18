@@ -50,6 +50,8 @@ from rastai_models.families.family import (
     read_optional_object,
     read_optional_positive_number,
     read_positive_number,
+    read_rope_base,
+    read_rope_factor,
     read_rope_type,
     read_spec_dtype,
     read_string,
@@ -170,8 +172,8 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
         head_dim=head_dim,
         layer_kinds=read_layer_kinds(config, layer_count, model_name),
         sliding_window=read_integer(config, "sliding_window"),
-        full_rope_base=read_positive_number(config, "rope_theta"),
-        sliding_rope_base=read_positive_number(config, "rope_local_base_freq"),
+        full_rope_base=read_rope_base(config, "rope_theta"),
+        sliding_rope_base=read_rope_base(config, "rope_local_base_freq"),
         full_rope_linear_factor=read_linear_rope_factor(config, model_name),
         score_scale=read_score_scale(config),
         norm_epsilon=read_positive_number(config, "rms_norm_eps"),
@@ -263,7 +265,7 @@ def read_linear_rope_factor(config: dict, model_name: str) -> float | None:
     rope_type = read_rope_type(rope_scaling)
     if rope_type != LINEAR_ROPE_SCALING:
         raise unsupported(f"the RoPE scaling {shown_value(rope_type)}", model_name)
-    return read_positive_number(rope_scaling, "factor")
+    return read_rope_factor(rope_scaling, "factor")
 
 
 # ---- the ModelSpec ----

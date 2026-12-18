@@ -690,6 +690,10 @@ def test_a_tensor_the_family_doesnt_know_is_refused_by_name(tmp_path, fixtures_f
         ({"num_key_value_heads": 3}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": -1.0}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": 10**400}, CONFIG_UNREADABLE_CODE),
+        # Contracts 5.3's RoPE ranges: a base or a factor below 1 is refused by name, not by the spec's validation.
+        ({"rope_theta": 0.5}, CONFIG_UNREADABLE_CODE),
+        ({"rope_local_base_freq": 1e-12}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": "linear", "factor": 0.999}}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": "24"}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": 5e-324}, CONFIG_UNREADABLE_CODE),
         ({"query_pre_attn_scalar": 1e300}, CONFIG_UNREADABLE_CODE),
@@ -757,6 +761,13 @@ def test_the_head_size_bound_mirrors_the_contracts_bound(fixtures_folder) -> Non
         rastai_formats.load_model_spec(json.dumps(document).encode("utf-8"))
     codes = {problem["code"] for problem in json.loads(raised.value.args[0])}
     assert codes == {"RRS-E2006"}
+
+
+def test_rope_bases_and_factor_of_one_build(fixtures_folder) -> None:
+    changes = {"rope_theta": 1, "rope_local_base_freq": 1.0, "rope_scaling": {"rope_type": "linear", "factor": 1}}
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, **changes))
+    assert node_attributes(spec, "sliding_layer", "attention")["rope"] == {"base": 1.0}
+    assert node_attributes(spec, "full_layer", "attention")["rope"] == {"base": 1.0, "scaling": "linear", "factor": 1.0}
 
 
 def test_a_score_scale_at_the_edge_of_its_range_builds(fixtures_folder) -> None:
