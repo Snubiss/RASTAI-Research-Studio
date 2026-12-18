@@ -39,6 +39,7 @@ use common::{
 use fake_hub::{FakeFile, FakeHub, FakeRepo, GatedAccess, Redirect, patterned_bytes, sha256_hex};
 use rastai_core::ids::{IdPrefix, new_id};
 use rastai_core::paths::{node_hub_socket_path, node_socket_path, run_dir};
+use rastai_core::proto_json::download_finished_from_json;
 use rastai_core::states::is_terminal_job_state;
 use rastai_core::wire::diagnostic_to_proto;
 use rastai_diag::diagnostic::diagnostic;
@@ -420,6 +421,11 @@ async fn a_download_job_fetches_the_model_and_reports_its_end() {
     assert_eq!(finished.size_bytes, total_bytes());
     assert_eq!(finished.model_hash, expected_model_hash());
     assert_eq!(finished.diagnostic, None);
+    assert!(finished.gated, "the listing named a gating mode");
+    assert!(
+        finished.fetched_every_file,
+        "an empty cache: every byte came in this job"
+    );
     assert_weights_in_cache(&node.folder.path);
 
     // The token went to every Hub request and to no CDN request; a value good for 900 s was asked for once.
@@ -449,6 +455,10 @@ async fn a_download_job_fetches_the_model_and_reports_its_end() {
 
     let job_file = job_file_text(&node.folder.path, &spec);
     assert!(job_file.contains("\"final_state\": \"succeeded\"") || job_file.contains("\"final_state\":\"succeeded\""));
+    // The final job.json keeps download.finished as protobuf JSON (M2-19), for a restarted node to list.
+    let saved: serde_json::Value = serde_json::from_str(&job_file).unwrap();
+    assert_eq!(download_finished_from_json(&saved["download_finished"]), Some(finished));
+    assert!(saved.get("last_error").is_none(), "an unset last_error is left out");
     assert_secret_hidden(HAPPY_TOKEN, &job_file, &info, &events);
 }
 
@@ -864,9 +874,70 @@ async fn a_download_resumes_from_the_partial_file_after_kill_9_of_the_node() {
     let finished = info.download_finished.unwrap();
     assert_eq!(finished.model_hash, expected_model_hash());
     assert_eq!(finished.size_bytes, total_bytes());
+    assert!(
+        !finished.fetched_every_file,
+        "the weights resumed from the killed job's partial file (M2-19)"
+    );
     let weights_requests = hub.file_requests(WEIGHTS_NAME);
     assert_eq!(weights_requests.len(), 2, "{weights_requests:?}");
     assert_eq!(weights_requests[0].range, None);
     assert_eq!(weights_requests[1].range, Some(format!("bytes={half}-")));
     assert_weights_in_cache(&folder.path);
+}
+
+// M2-19: a download that ended before the node restarted is listed after the restart as what it was, from its final
+// job.json: a success with its download.finished, a failure with its last_error. Neither is run or signalled again.
+// A job the restart ended with RRS-J3007 is saved the same way and listed so after a later restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_that_ended_before_a_restart_is_listed_with_its_end() {
+    let half = half_of_weights();
+    let hub = FakeHub::start(vec![tiny_repo(None)]).await;
+    let folder = node_process_folder();
+
+    let mut first_node = start_node_process(&folder.path, hub.port(), &[]).await;
+    let succeeded = download_spec(&new_run_id(), &model_arguments(MODEL));
+    first_node.client.start_job(succeeded.clone()).await.unwrap();
+    let succeeded_info = wait_for_end(&mut first_node.client, &succeeded.job_id).await;
+    assert_eq!(succeeded_info.state(), JobState::Succeeded, "{succeeded_info:?}");
+    let failed = download_spec(&new_run_id(), &model_arguments(MISSING_MODEL));
+    first_node.client.start_job(failed.clone()).await.unwrap();
+    let failed_info = wait_for_end(&mut first_node.client, &failed.job_id).await;
+    assert_eq!(failed_info.last_error.as_ref().unwrap().code, "RRS-N3004");
+    first_node.kill_9();
+
+    let mut second_node = start_node_process(&folder.path, hub.port(), &[]).await;
+    assert_eq!(
+        list_job(&mut second_node.client, &succeeded.job_id).await,
+        succeeded_info
+    );
+    assert_eq!(list_job(&mut second_node.client, &failed.job_id).await, failed_info);
+    let requests_before = hub.requests().len();
+    let refused = signal(&mut second_node.client, &succeeded.job_id, JobSignal::Cancel).await;
+    assert!(refused.is_some(), "an ended job takes no signal");
+
+    // A job lost with the second node: ended RRS-J3007 by the third, and listed so by the fourth.
+    let lost_hub = FakeHub::start(vec![repo_with_weights(|file| {
+        file.drop_after = Some(half);
+        file.stalls_at_drop = true;
+    })])
+    .await;
+    drop(second_node);
+    let mut third_node = start_node_process(&folder.path, lost_hub.port(), &[]).await;
+    let lost = download_spec(&new_run_id(), &model_arguments(MODEL));
+    let cache_repo = repo_dir_in(&folder.path);
+    let _ = fs::remove_dir_all(&cache_repo);
+    third_node.client.start_job(lost.clone()).await.unwrap();
+    wait_for_partial_file(&folder.path, half).await;
+    third_node.kill_9();
+    let mut fourth_node = start_node_process(&folder.path, lost_hub.port(), &[]).await;
+    let lost_info = list_job(&mut fourth_node.client, &lost.job_id).await;
+    assert_eq!(lost_info.last_error.as_ref().unwrap().code, "RRS-J3007");
+    drop(fourth_node);
+    let mut fifth_node = start_node_process(&folder.path, lost_hub.port(), &[]).await;
+    assert_eq!(list_job(&mut fifth_node.client, &lost.job_id).await, lost_info);
+    assert_eq!(
+        list_job(&mut fifth_node.client, &succeeded.job_id).await,
+        succeeded_info
+    );
+    assert_eq!(hub.requests().len(), requests_before, "nothing ran again");
 }

@@ -23,6 +23,8 @@ use crate::jobs::signals::{ProcessIdentity, leads_own_group};
 pub const JOB_FILE: &str = "job.json";
 /// The name the next version is written under before the rename.
 const JOB_FILE_TEMPORARY: &str = "job.json.tmp";
+const LAST_ERROR_KEY: &str = "last_error";
+const DOWNLOAD_FINISHED_KEY: &str = "download_finished";
 /// Only the user may read it: a `serve_fast` job's file holds llama-server's key (contracts 8.4).
 #[cfg(unix)]
 const JOB_FILE_MODE: u32 = 0o600;
@@ -54,6 +56,11 @@ pub struct JobFile {
     pub job_token_hash: String,
     /// Empty while the job is live, then `succeeded`, `failed` or `cancelled`.
     pub final_state: String,
+    /// A final download job's `last_error` and `download_finished`, as protobuf JSON (`diagnostic_to_json`,
+    /// `download_finished_to_json`); `Value::Null`, and left out of the file, when unset. A restarted node lists the
+    /// job with them (contracts 4.4, 8.4; M2-19).
+    pub last_error: Value,
+    pub download_finished: Value,
 }
 
 /// `<run folder>/job.json`.
@@ -106,7 +113,7 @@ pub fn read_job_file(path: &Path) -> Result<JobFile, String> {
 }
 
 fn job_file_json(job_file: &JobFile) -> Value {
-    json!({
+    let mut value = json!({
         "job_id": job_file.job_id,
         "run_id": job_file.run_id,
         "kind": job_file.kind,
@@ -129,7 +136,18 @@ fn job_file_json(job_file: &JobFile) -> Value {
         "boot_id": job_file.boot_id,
         "job_token_hash": job_file.job_token_hash,
         "final_state": job_file.final_state,
-    })
+    });
+    if let Some(object) = value.as_object_mut() {
+        put_if_set(object, LAST_ERROR_KEY, &job_file.last_error);
+        put_if_set(object, DOWNLOAD_FINISHED_KEY, &job_file.download_finished);
+    }
+    value
+}
+
+fn put_if_set(object: &mut Map<String, Value>, key: &str, value: &Value) {
+    if !value.is_null() {
+        object.insert(key.to_string(), value.clone());
+    }
 }
 
 fn job_file_from_object(object: &Map<String, Value>) -> JobFile {
@@ -159,6 +177,8 @@ fn job_file_from_object(object: &Map<String, Value>) -> JobFile {
         boot_id: text("boot_id"),
         job_token_hash: text("job_token_hash"),
         final_state: text("final_state"),
+        last_error: object.get(LAST_ERROR_KEY).cloned().unwrap_or(Value::Null),
+        download_finished: object.get(DOWNLOAD_FINISHED_KEY).cloned().unwrap_or(Value::Null),
     }
 }
 
@@ -256,6 +276,24 @@ mod tests {
         let read = read_job_file(&job_file_path(&folder.path)).unwrap();
         assert_eq!(read, sample());
         assert!(!folder.path.join(JOB_FILE_TEMPORARY).exists());
+        let text = fs::read_to_string(job_file_path(&folder.path)).unwrap();
+        assert!(!text.contains(LAST_ERROR_KEY), "an unset last_error is left out");
+    }
+
+    // A final download keeps last_error and download_finished; both read back as written (M2-19).
+    #[test]
+    fn a_final_download_keeps_its_last_error_and_download_finished() {
+        let folder = test_folder("download-end");
+        let ended = JobFile {
+            kind: "download".to_string(),
+            final_state: "failed".to_string(),
+            last_error: json!({ "code": "RRS-N3004", "severity": "SEVERITY_ERROR" }),
+            download_finished: json!({ "model_ref": "acme/tiny", "revision": "main" }),
+            ..sample()
+        };
+        write_job_file(&folder.path, &ended).unwrap();
+        let read = read_job_file(&job_file_path(&folder.path)).unwrap();
+        assert_eq!(read, ended);
     }
 
     #[cfg(unix)]

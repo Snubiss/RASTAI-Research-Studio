@@ -41,9 +41,12 @@ use rastai_core::ids::{IdPrefix, id_has_prefix};
 use rastai_core::paths::{
     job_socket_path, plugin_data_dir, run_dir, run_events_log_path, torch_cache_dir, worker_host_socket_path,
 };
-use rastai_core::proto_json::{hardware_profile_to_json, job_spec_to_json};
+use rastai_core::proto_json::{
+    diagnostic_from_json, diagnostic_to_json, download_finished_from_json, download_finished_to_json,
+    hardware_profile_to_json, job_spec_to_json,
+};
 use rastai_core::random::random_bytes;
-use rastai_core::states::{is_terminal_job_state, job_state_name, job_transition_allowed};
+use rastai_core::states::{is_terminal_job_state, job_state_name, job_transition_allowed, parse_job_state};
 use rastai_core::time::now_unix_ms;
 use rastai_core::versions::WORKER_PROTOCOL_VERSION;
 use rastai_core::wire::diagnostic_to_proto;
@@ -98,8 +101,9 @@ pub const WORKER_REGISTER_TIMEOUT_SECONDS: u64 = 60;
 /// The job token: 32 random bytes, written as 64 lowercase hex characters (contracts 3.2 and 4.5).
 const JOB_TOKEN_BYTES: usize = 32;
 /// How many ended jobs `ListJobs` keeps showing. The daemon reconciles after a reconnect from the newest ones; an
-/// older end is in its own `jobs` table already.
-const ENDED_JOBS_KEPT: usize = 256;
+/// older end is in its own `jobs` table already. A restarted node enters at most this many final download jobs from
+/// their `job.json`s (reattach.rs; contracts 4.4).
+pub const ENDED_JOBS_KEPT: usize = 256;
 /// The stderr lines a diagnostic about a job's end quotes from.
 const STDERR_TAIL_LINES: usize = 20;
 /// The kinds a Python worker runs (contracts 9.1). `plugin_module` joins with plugin_modules.rs (M4); `download`,
@@ -893,7 +897,7 @@ fn finish_job_with_download(
     exit_code: Option<i32>,
     download_finished: Option<DownloadFinished>,
 ) {
-    let held_run = match terminal_job_file_to_write(state, job_id, outcome.state) {
+    let held_run = match terminal_job_file_to_write(state, job_id, &outcome, download_finished.as_ref()) {
         TerminalWrite::AlreadyEnded => return,
         TerminalWrite::NothingWritten => None,
         TerminalWrite::RunOnly(run_id) => Some(run_id),
@@ -962,8 +966,14 @@ pub(crate) fn vanished_facts(state: &NodeState, job_id: &str) -> Option<Vanished
     })
 }
 
-/// The terminal `job.json` to write, if the job wrote one (a refused job never did).
-fn terminal_job_file_to_write(state: &NodeState, job_id: &str, final_state: JobState) -> TerminalWrite {
+/// The terminal `job.json` to write, if the job wrote one (a refused job never did). A download's keeps its
+/// `last_error` and `download_finished`, so a restarted node lists the job as what it was (contracts 4.4, 8.4).
+fn terminal_job_file_to_write(
+    state: &NodeState,
+    job_id: &str,
+    outcome: &JobOutcome,
+    download_finished: Option<&DownloadFinished>,
+) -> TerminalWrite {
     let table = lock_jobs(state);
     let Some(record) = find_record(&table, job_id) else {
         return TerminalWrite::AlreadyEnded;
@@ -977,8 +987,23 @@ fn terminal_job_file_to_write(state: &NodeState, job_id: &str, final_state: JobS
     if record.info.kind() == JobKind::Download && record.job_file.is_none() {
         return TerminalWrite::RunOnly(record.spec.run_id.clone());
     }
-    let job_file = terminal_job_file(state, record, final_state);
+    let mut job_file = terminal_job_file(state, record, outcome.state);
+    if record.info.kind() == JobKind::Download {
+        keep_download_end(&mut job_file, outcome, download_finished);
+    }
     TerminalWrite::Write(record.run_folder.clone(), Box::new(job_file))
+}
+
+/// Puts a download's `last_error` and `download_finished` into its terminal `job.json`, as protobuf JSON.
+fn keep_download_end(job_file: &mut JobFile, outcome: &JobOutcome, download_finished: Option<&DownloadFinished>) {
+    job_file.last_error = match &outcome.diagnostic {
+        Some(found) => diagnostic_to_json(&diagnostic_to_proto(found)),
+        None => serde_json::Value::Null,
+    };
+    job_file.download_finished = match download_finished {
+        Some(finished) => download_finished_to_json(finished),
+        None => serde_json::Value::Null,
+    };
 }
 
 /// A terminal `job.json` that can't be written leaves the last one in place, with no `final_state`; a restarted node
@@ -1053,6 +1078,29 @@ pub(crate) fn adopt_reattached_job(
     table.records.push(record);
     drop(table);
     request_heartbeat(state);
+    true
+}
+
+/// Enters a download that had already ended before the node restarted, from its final `job.json`: its final state,
+/// `last_error` and `download_finished`, never signalled and never run, holding no run (contracts 4.4). False when the
+/// table already has the job or the file's final state isn't one.
+pub(crate) fn adopt_ended_download(state: &NodeState, spec: &JobSpec, job_file: &JobFile) -> bool {
+    let Some(final_state) = parse_job_state(&job_file.final_state).filter(|found| is_terminal_job_state(*found)) else {
+        return false;
+    };
+    let mut table = lock_jobs(state);
+    if find_record(&table, &spec.job_id).is_some() {
+        return false;
+    }
+    let mut record = new_record(state, spec);
+    record.info.state = final_state as i32;
+    record.info.started_unix_ms = job_file.started_unix_ms;
+    record.info.last_error = diagnostic_from_json(&job_file.last_error);
+    record.info.download_finished = download_finished_from_json(&job_file.download_finished);
+    record.job_file = Some(job_file.clone());
+    record.download_stop = None;
+    table.records.push(record);
+    forget_old_ended_jobs(&mut table);
     true
 }
 

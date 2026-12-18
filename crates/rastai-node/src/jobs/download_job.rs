@@ -19,8 +19,11 @@
 //!   moment the job is listed until its outcome is fixed: `DownloadStop` is made with the job's record, the transfer
 //!   waits on it, and the model hash reads it between chunks and is abandoned. The `.incomplete` file stays for a
 //!   later job to resume.
+//! - **The commit.** With the plan's `commit` in the arguments (M2-19) the listing is asked at that commit and a
+//!   listing of another one is `RRS-N3016`; the ref of `revision` is still written last.
 //! - **After a node restart** the transfer is gone with the node: reattach.rs ends the job `failed` with
-//!   `RRS-J3007`, and a new job with the same arguments resumes from the partial files.
+//!   `RRS-J3007`, and a new job with the same arguments resumes from the partial files. A job that had ended keeps its
+//!   `last_error` and `download_finished` in its final job.json, and a restarted node lists it with them (M2-19).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -210,6 +213,7 @@ fn download_request(spec: &JobSpec, node_id: &str) -> Result<DownloadRequest, Di
     Ok(DownloadRequest {
         model_ref: arguments.model_ref,
         revision: arguments.revision,
+        commit: arguments.commit,
         only_files: arguments.files.into_iter().map(|file| file.name).collect(),
     })
 }
@@ -406,11 +410,9 @@ async fn settle_transfer(
                 model_hash: hash,
                 size_bytes: outcome.bytes_total,
                 diagnostic: note,
-                // The listing's license and gated flag join with M2-19's code (contracts 4.4); empty until then.
-                license: String::new(),
-                gated: false,
-                // Set from the outcome's fetched files with M2-19's code (contracts 8.2); false until then.
-                fetched_every_file: false,
+                license: outcome.license.clone(),
+                gated: outcome.gated,
+                fetched_every_file: outcome.fetched_every_file,
             };
             (ended_as(JobState::Succeeded, "", None), finished)
         }
@@ -710,10 +712,15 @@ mod tests {
 
     #[test]
     fn the_arguments_are_model_download_arguments_by_file_name() {
-        let spec = spec_with(r#"{"model_ref":"acme/tiny","revision":"v1","files":[{"name":"a.safetensors"}]}"#);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let text = format!(
+            r#"{{"model_ref":"acme/tiny","revision":"v1","commit":"{commit}","files":[{{"name":"a.safetensors"}}]}}"#
+        );
+        let spec = spec_with(&text);
         let request = download_request(&spec, "node_x").unwrap();
         assert_eq!(request.model_ref, "acme/tiny");
         assert_eq!(request.revision, "v1");
+        assert_eq!(request.commit, commit);
         assert_eq!(request.only_files, vec!["a.safetensors".to_string()]);
     }
 
@@ -763,6 +770,7 @@ mod tests {
         let request = DownloadRequest {
             model_ref: "acme/tiny".to_string(),
             revision: "main".to_string(),
+            commit: String::new(),
             only_files: Vec::new(),
         };
         for (signal, reason) in [
