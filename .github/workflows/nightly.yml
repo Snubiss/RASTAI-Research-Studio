@@ -53,6 +53,7 @@ jobs:
           - { crate: rastai-node, target: environment_output }
           - { crate: rastai-server, target: request_gate }
           - { crate: rastai-server, target: connect_json }
+          - { crate: rastai-server, target: bundle_text }
     name: fuzz ${{ matrix.crate }} ${{ matrix.target }}
     steps:
       - name: Check out the repository

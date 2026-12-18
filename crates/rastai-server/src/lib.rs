@@ -11,6 +11,7 @@
 //! This file is a list of `pub mod` lines (contracts 12.2).
 
 pub mod auth_files;
+pub mod bundle_text;
 pub mod commands;
 pub mod daemon;
 pub mod error;
@@ -25,3 +26,4 @@ pub mod secrets;
 pub mod secrets_file;
 pub mod server_state;
 pub mod shutdown;
+pub mod support_bundle;

@@ -348,8 +348,9 @@ pub async fn signal_job_on_node(
 }
 
 /// `NodeService.GetHardware`: the node's live `HardwareProfile` (its self-test verdicts included), telemetry and
-/// environments (contracts 4.4). M2-20's `system.doctor` and its automatic run read the profile, and M2-19's
-/// `model.inspect` the GPUs (6.6); a node that isn't connected, or a call that fails, is the link's own code.
+/// environments (contracts 4.4). M2-20's `system.doctor` and its automatic run read the profile, `system.bundle`
+/// writes the whole answer, and M2-19's `model.inspect` reads the GPUs (6.6); a node that isn't connected, or a call
+/// that fails, is the link's own code.
 pub async fn get_hardware_on_node(server: &Server, node_id: &str) -> Result<GetHardwareResponse, Diagnostic> {
     let mut channel = current_channel(server, node_id)?;
     let request = session_request(GetHardwareRequest {}, &channel, node_id)?;

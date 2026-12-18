@@ -56,9 +56,14 @@ The daemon, and the composition root: the only crate that wires the others toget
   before it answers; the launch reads the spec back from `run.json`, so a restart loses no queued job.
 - **Streams end on the shutdown flag.** `Subscribe` streams and run tails select on `wait_until_stopping`, and a
   stream lets the server go before its last envelope, so a stopping daemon can close its store.
+- **The support bundle reads an allowlist only** (`support_bundle.rs`, contracts 6.7): every file goes through
+  `open_regular_file`, the entries through `bundle_text.rs`'s rules (fuzz target `bundle_text`), and the zip reaches
+  the user's path as `.partial` then a hard link. A new file in the bundle is a contracts change first; nothing under
+  `<config>/auth/` or `<data>/plugin-data/` is ever named.
 - **One error enum**, `ServerError` in `src/error.rs`; errors of the crates it calls keep their own code.
 - **`src/lib.rs` and `src/http/mod.rs` are lists of `pub mod` lines** (contracts §12.2). Unit tests sit at the bottom
   of the file they test; the gate table and the end-to-end requests are in `tests/gate.rs`, startup and shutdown in
   `tests/startup.rs`, the bus and `Subscribe` in `tests/bus_resume.rs`, run tails and the daemon log's replay in
-  `tests/run_tail.rs`, the node link in `tests/node_link.rs` and the real train job (`#[ignore]`d, `just
-  test-daemon-jobs`) in `tests/train_jobs.rs`, sharing `tests/common/mod.rs`. Every test removes its temporary folder at its end.
+  `tests/run_tail.rs`, the node link in `tests/node_link.rs`, `system.bundle` in `tests/support_bundle.rs` and the
+  real train job (`#[ignore]`d, `just test-daemon-jobs`) in `tests/train_jobs.rs`, sharing `tests/common/mod.rs`.
+  Every test removes its temporary folder at its end.

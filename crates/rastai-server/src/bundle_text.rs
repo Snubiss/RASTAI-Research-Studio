@@ -1,0 +1,793 @@
+//! The support bundle's text rules (contracts 6.7 "The text rules"; support_bundle.rs). Every entry of a
+//! `system.bundle` zip goes through some of them, in the order its row of the entry table lists:
+//!
+//! 1. *Characters* (`clean_characters`): bytes that aren't UTF-8 become U+FFFD; control characters other than tab and
+//!    line feed, DEL, the C1 controls and the bidirectional overrides are removed.
+//! 2. *Log lines* (`clean_log`): each line must be one JSON object, or it is dropped and counted; the fields
+//!    `DROPPED_LOG_FIELDS` are removed wherever they are.
+//! 3. *Field names* (`redact_secret_fields`): any field whose name contains one of `SECRET_FIELD_WORDS` gets the value
+//!    `"<redacted>"`.
+//! 4. *Shapes* (`redact_shapes`): tokens, keys, long hex runs, the word after `Bearer `/`Basic `, a URL's user and
+//!    password and its query string become `<redacted>`.
+//! 5. *Home folder* (`replace_home_folder`): written as `~`.
+//! 6. *Tracebacks* (`reduce_traceback`): a `stderr.txt` keeps only the traceback header, frame lines and the
+//!    exception's type.
+//!
+//! The rules read bytes a job or a user wrote, so they are written for any input: nothing here panics or allocates
+//! more than a small multiple of its input, and the `bundle_text` fuzz target holds them to that (contracts 12.5). Every
+//! pattern is ASCII and matched by hand, so a replacement never splits a UTF-8 character.
+
+use serde_json::{Map, Value};
+
+/// What every redacted value and shape becomes.
+pub const REDACTED: &str = "<redacted>";
+/// The home folder's replacement (rule 5).
+const HOME_REPLACEMENT: &str = "~";
+/// Rule 2's fields: text a user or a model wrote, never needed to read a log.
+pub const DROPPED_LOG_FIELDS: &[&str] = &["text", "prompt", "content", "parts_json", "arguments_json"];
+/// Rule 3: a field whose lowercased name contains one of these holds a secret, or might.
+pub const SECRET_FIELD_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "cookie",
+    "authorization",
+    "credential",
+];
+/// Rule 6's one line of a `stderr.txt` in which nothing survived.
+pub const NO_TRACEBACK_LINE: &str = "no traceback lines in the end of stderr.log";
+const TRACEBACK_HEADER: &str = "Traceback (most recent call last):";
+const FRAME_PREFIX: &str = "  File \"";
+const FRAME_LINE_WORD: &str = "\", line ";
+const FRAME_IN_WORD: &str = ", in ";
+/// The frame names rule 6 keeps besides an identifier.
+const SPECIAL_FRAME_NAMES: &[&str] = &[
+    "<module>",
+    "<lambda>",
+    "<listcomp>",
+    "<dictcomp>",
+    "<setcomp>",
+    "<genexpr>",
+];
+
+/// Rule 4's prefixed tokens: the prefix, the fewest characters after it, and which characters count.
+struct TokenShape {
+    prefix: &'static str,
+    min_length: usize,
+    allowed: fn(u8) -> bool,
+}
+
+const TOKEN_SHAPES: &[TokenShape] = &[
+    TokenShape {
+        prefix: "hf_",
+        min_length: 30,
+        allowed: is_letter_or_digit,
+    },
+    TokenShape {
+        prefix: "sk-",
+        min_length: 20,
+        allowed: is_key_character,
+    },
+    TokenShape {
+        prefix: "github_pat_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "ghp_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "gho_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "ghu_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "ghs_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "ghr_",
+        min_length: 20,
+        allowed: is_identifier_character,
+    },
+    TokenShape {
+        prefix: "AKIA",
+        min_length: 16,
+        allowed: is_capital_or_digit,
+    },
+    TokenShape {
+        prefix: "ASIA",
+        min_length: 16,
+        allowed: is_capital_or_digit,
+    },
+];
+/// The fewest hex digits in a row that rule 4 hides (a 256-bit key or digest).
+const MIN_HEX_RUN: usize = 64;
+/// A BLAKE3 content hash is an id, not a secret: its hex stays.
+const BLAKE3_PREFIX: &str = "blake3:";
+/// The words whose next word is a credential.
+const AUTH_SCHEMES: &[&str] = &["Bearer ", "Basic "];
+const URL_SCHEME_SEPARATOR: &str = "://";
+
+/// What a rule did to an entry: its text, and how many lines it dropped (the manifest's `lines_dropped`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanText {
+    pub text: String,
+    pub lines_dropped: u64,
+}
+
+// ---- Rule 1: characters ----
+
+/// Bytes as text: invalid UTF-8 becomes U+FFFD, and the characters a terminal or an editor could be tricked by are
+/// removed (C0 controls but tab and line feed, DEL, C1 controls, the bidirectional overrides).
+pub fn clean_characters(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|character| !is_removed_character(*character))
+        .collect()
+}
+
+fn is_removed_character(character: char) -> bool {
+    let code = character as u32;
+    let c0_control = code < 0x20 && character != '\t' && character != '\n';
+    let delete_or_c1 = (0x7F..=0x9F).contains(&code);
+    let bidirectional = (0x202A..=0x202E).contains(&code) || (0x2066..=0x2069).contains(&code);
+    c0_control || delete_or_c1 || bidirectional
+}
+
+// ---- Rules 2 to 5 on a JSON Lines log ----
+
+/// A `.jsonl` log through rules 1 to 5: each line is one JSON object, cleaned, written back on one line. A line that
+/// isn't an object is dropped and counted. An empty last line (the file's final newline) isn't a line.
+pub fn clean_log(bytes: &[u8], home_folder: &str) -> CleanText {
+    let text = clean_characters(bytes);
+    let mut kept = String::new();
+    let mut lines_dropped = 0;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(object)) => {
+                let mut value = Value::Object(object);
+                // Rule 1 again inside the JSON first: an escape (`te\u0007xt`) could otherwise hide a name from
+                // rules 2 and 3 that becomes `text` once its control character goes.
+                clean_characters_in_value(&mut value);
+                drop_log_fields(&mut value);
+                clean_json_value(&mut value, home_folder);
+                kept.push_str(&value.to_string());
+                kept.push('\n');
+            }
+            _ => lines_dropped += 1,
+        }
+    }
+    CleanText {
+        text: kept,
+        lines_dropped,
+    }
+}
+
+/// Rule 2's fields, removed at every depth.
+fn drop_log_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|name, _| !DROPPED_LOG_FIELDS.contains(&name.as_str()));
+            for child in object.values_mut() {
+                drop_log_fields(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_log_fields),
+        _ => {}
+    }
+}
+
+// ---- Rules 3 to 5 on a JSON entry ----
+
+/// A JSON entry through rules 3, 4 and 5 (rule 1 is the caller's, on the text it parsed): written back pretty.
+pub fn clean_json_entry(mut value: Value, home_folder: &str) -> String {
+    clean_characters_in_value(&mut value);
+    clean_json_value(&mut value, home_folder);
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// Rule 1 on every string and field name of a parsed value, whose escapes the byte-level rule never saw.
+fn clean_characters_in_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = without_removed_characters(text),
+        Value::Array(items) => items.iter_mut().for_each(clean_characters_in_value),
+        Value::Object(object) => {
+            let mut cleaned = Map::new();
+            for (name, mut child) in std::mem::take(object) {
+                clean_characters_in_value(&mut child);
+                cleaned.insert(without_removed_characters(&name), child);
+            }
+            *object = cleaned;
+        }
+        _ => {}
+    }
+}
+
+fn without_removed_characters(text: &str) -> String {
+    text.chars()
+        .filter(|character| !is_removed_character(*character))
+        .collect()
+}
+
+/// Rules 3, 4 and 5 over a value: secret-named fields first, then every string (names included) for shapes and the
+/// home folder.
+fn clean_json_value(value: &mut Value, home_folder: &str) {
+    redact_secret_fields(value);
+    clean_strings(value, home_folder);
+}
+
+/// Rule 3: the value of any field whose name holds a secret word becomes `"<redacted>"`, at every depth.
+pub fn redact_secret_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (name, child) in object.iter_mut() {
+                if is_secret_field_name(name) {
+                    *child = Value::String(REDACTED.to_string());
+                } else {
+                    redact_secret_fields(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_secret_fields),
+        _ => {}
+    }
+}
+
+pub fn is_secret_field_name(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    SECRET_FIELD_WORDS.iter().any(|word| lowered.contains(word))
+}
+
+/// Rules 4 and 5 on every string of a value, its field names included.
+fn clean_strings(value: &mut Value, home_folder: &str) {
+    match value {
+        Value::String(text) => *text = clean_string(text, home_folder),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                clean_strings(item, home_folder);
+            }
+        }
+        Value::Object(object) => {
+            let mut cleaned = Map::new();
+            for (name, mut child) in std::mem::take(object) {
+                clean_strings(&mut child, home_folder);
+                cleaned.insert(clean_string(&name, home_folder), child);
+            }
+            *object = cleaned;
+        }
+        _ => {}
+    }
+}
+
+/// Rules 4 and 5 on one string (rule 1 already ran on it).
+fn clean_string(text: &str, home_folder: &str) -> String {
+    replace_home_folder(&redact_shapes(text), home_folder)
+}
+
+// ---- Rule 4: shapes ----
+
+/// Every secret shape of rule 4 in `text` becomes `<redacted>`.
+pub fn redact_shapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = token_end(bytes, at).or_else(|| hex_run_end(bytes, at)) {
+            output.extend_from_slice(REDACTED.as_bytes());
+            at = end;
+        } else if let Some((kept_end, end)) = auth_word(bytes, at).or_else(|| url_secrets(bytes, at, &output)) {
+            output.extend_from_slice(&bytes[at..kept_end]);
+            output.extend_from_slice(REDACTED.as_bytes());
+            at = end;
+        } else {
+            output.push(bytes[at]);
+            at += 1;
+        }
+    }
+    // Only whole ASCII runs were replaced, each by ASCII, so the bytes are still UTF-8.
+    String::from_utf8(output).unwrap_or_default()
+}
+
+/// Where a prefixed token starting at `at` ends, when one does.
+fn token_end(bytes: &[u8], at: usize) -> Option<usize> {
+    for shape in TOKEN_SHAPES {
+        if !bytes[at..].starts_with(shape.prefix.as_bytes()) {
+            continue;
+        }
+        let body_start = at + shape.prefix.len();
+        let body_end = run_end(bytes, body_start, shape.allowed);
+        if body_end - body_start >= shape.min_length {
+            return Some(body_end);
+        }
+    }
+    None
+}
+
+/// Where a run of at least `MIN_HEX_RUN` hex digits starting at `at` ends. Only a run's first digit starts one, and a
+/// run right after `blake3:` is a content hash, which stays.
+fn hex_run_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if at > 0 && bytes[at - 1].is_ascii_hexdigit() {
+        return None;
+    }
+    if bytes[..at].ends_with(BLAKE3_PREFIX.as_bytes()) {
+        return None;
+    }
+    let end = run_end(bytes, at, |byte| byte.is_ascii_hexdigit());
+    if end - at >= MIN_HEX_RUN {
+        return Some(end);
+    }
+    None
+}
+
+/// `Bearer <word>` or `Basic <word>`: keeps the scheme, hides the word (everything up to the next space or quote).
+fn auth_word(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    for scheme in AUTH_SCHEMES {
+        if !bytes[at..].starts_with(scheme.as_bytes()) {
+            continue;
+        }
+        let word_start = at + scheme.len();
+        let word_end = run_end(bytes, word_start, is_url_character);
+        if word_end > word_start {
+            return Some((word_start, word_end));
+        }
+    }
+    None
+}
+
+/// At a URL's `://`: its user and password (`scheme://<redacted>@host`) or, at a `?` inside a URL, its query string
+/// (`?<redacted>`). Answers what to keep before the redaction and where the hidden part ends.
+fn url_secrets(bytes: &[u8], at: usize, written: &[u8]) -> Option<(usize, usize)> {
+    if bytes[at..].starts_with(URL_SCHEME_SEPARATOR.as_bytes()) {
+        let authority_start = at + URL_SCHEME_SEPARATOR.len();
+        let authority_end = run_end(bytes, authority_start, is_authority_character);
+        let user_end = bytes[authority_start..authority_end]
+            .iter()
+            .rposition(|byte| *byte == b'@')
+            .map(|offset| authority_start + offset)?;
+        return Some((authority_start, user_end));
+    }
+    if bytes[at] == b'?' && inside_url(written) {
+        let query_end = run_end(bytes, at + 1, |byte| is_url_character(byte) && byte != b'#');
+        if query_end > at + 1 {
+            return Some((at + 1, query_end));
+        }
+    }
+    None
+}
+
+/// Whether the text written so far ends inside a URL: its last word (back to a space or a quote) holds `://`. The
+/// angle brackets of an earlier `<redacted>` user stay inside the word.
+fn inside_url(written: &[u8]) -> bool {
+    let word_start = written
+        .iter()
+        .rposition(|byte| !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\'' | b'`'))
+        .map_or(0, |position| position + 1);
+    written[word_start..]
+        .windows(URL_SCHEME_SEPARATOR.len())
+        .any(|window| window == URL_SCHEME_SEPARATOR.as_bytes())
+}
+
+fn run_end(bytes: &[u8], start: usize, allowed: impl Fn(u8) -> bool) -> usize {
+    let mut end = start;
+    while end < bytes.len() && allowed(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn is_letter_or_digit(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+}
+
+fn is_key_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+fn is_identifier_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_capital_or_digit(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+/// A character that can be part of a URL or a credential word: any visible ASCII but quotes and angle brackets.
+fn is_url_character(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\'' | b'<' | b'>' | b'`')
+}
+
+/// The authority of a URL ends at its path, query or fragment.
+fn is_authority_character(byte: u8) -> bool {
+    is_url_character(byte) && !matches!(byte, b'/' | b'?' | b'#')
+}
+
+// ---- Rule 5: the home folder ----
+
+/// The home folder written as `~` wherever it starts a path: followed by a separator or by the end of the path. An
+/// empty or root home folder changes nothing.
+pub fn replace_home_folder(text: &str, home_folder: &str) -> String {
+    let home = home_folder.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return text.to_string();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find(home) {
+        let after = &rest[found + home.len()..];
+        output.push_str(&rest[..found]);
+        if ends_a_path_part(after) {
+            output.push_str(HOME_REPLACEMENT);
+        } else {
+            output.push_str(home);
+        }
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+/// `/home/al` is the home folder in `/home/al/x` and `/home/al"`, never in `/home/alice`.
+fn ends_a_path_part(after: &str) -> bool {
+    match after.bytes().next() {
+        None => true,
+        Some(byte) => !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+    }
+}
+
+// ---- Rule 6: tracebacks ----
+
+/// A `stderr.log`'s end through rules 1 and 6, then 4 and 5 on what is kept: only traceback headers, frame lines and
+/// exception types, the last `kept_lines` of them; the fixed line when none is kept.
+pub fn clean_stderr(bytes: &[u8], home_folder: &str, kept_lines: usize) -> CleanText {
+    let reduced = reduce_traceback(&clean_characters(bytes));
+    let start = reduced.lines.len().saturating_sub(kept_lines);
+    let mut text = String::new();
+    for line in &reduced.lines[start..] {
+        text.push_str(&clean_string(line, home_folder));
+        text.push('\n');
+    }
+    if text.is_empty() {
+        text.push_str(NO_TRACEBACK_LINE);
+        text.push('\n');
+    }
+    CleanText {
+        text,
+        lines_dropped: reduced.lines_dropped,
+    }
+}
+
+/// The lines rule 6 keeps, in order, and how many it dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReducedTraceback {
+    pub lines: Vec<String>,
+    pub lines_dropped: u64,
+}
+
+/// Rule 6: the header line, frame lines, and the type of the exception line that ends a traceback (the first line
+/// after its frames that isn't indented). Everything else is dropped: source lines, messages, printed rows.
+pub fn reduce_traceback(text: &str) -> ReducedTraceback {
+    let mut lines = Vec::new();
+    let mut lines_dropped = 0;
+    let mut in_traceback = false;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if line == TRACEBACK_HEADER {
+            lines.push(line.to_string());
+            in_traceback = true;
+        } else if is_frame_line(line) {
+            lines.push(line.to_string());
+        } else if in_traceback && !line.starts_with([' ', '\t']) {
+            in_traceback = false;
+            match exception_type(line) {
+                Some(kept) => lines.push(kept.to_string()),
+                None => lines_dropped += 1,
+            }
+        } else {
+            lines_dropped += 1;
+        }
+    }
+    ReducedTraceback { lines, lines_dropped }
+}
+
+/// `  File "<path>", line <digits>, in <name>`, the whole line, the name an ASCII identifier or one of
+/// `SPECIAL_FRAME_NAMES`.
+pub fn is_frame_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix(FRAME_PREFIX) else {
+        return false;
+    };
+    // The path holds no quote, so the first `", line ` ends it.
+    let Some(path_end) = rest.find(FRAME_LINE_WORD) else {
+        return false;
+    };
+    if rest[..path_end].contains('"') {
+        return false;
+    }
+    let after_path = &rest[path_end + FRAME_LINE_WORD.len()..];
+    let Some((number, name)) = after_path.split_once(FRAME_IN_WORD) else {
+        return false;
+    };
+    let number_ok = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    number_ok && (is_identifier(name) || SPECIAL_FRAME_NAMES.contains(&name))
+}
+
+/// The exception's type: the text before the first `:` (or the whole line), when it is a dotted ASCII identifier.
+pub fn exception_type(line: &str) -> Option<&str> {
+    let candidate = match line.split_once(':') {
+        Some((before, _)) => before,
+        None => line,
+    };
+    if candidate.split('.').all(is_identifier) {
+        return Some(candidate);
+    }
+    None
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_identifier(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == b'_' => bytes.all(is_identifier_character),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "/home/alice";
+
+    fn redacted(text: &str) -> bool {
+        redact_shapes(text).contains(REDACTED)
+    }
+
+    #[test]
+    fn rule_1_removes_controls_and_overrides_and_replaces_bad_bytes() {
+        let input = b"a\tb\nc\x00d\x1be\x7ff\xc2\x85g\xe2\x80\xaeh\xe2\x81\xa6i\xffj\r";
+        assert_eq!(clean_characters(input), "a\tb\ncdefghi\u{FFFD}j");
+        // Ordinary text and non-ASCII letters stay.
+        assert_eq!(clean_characters("Grüße, 日本".as_bytes()), "Grüße, 日本");
+    }
+
+    #[test]
+    fn rule_2_drops_lines_that_arent_objects_and_the_user_text_fields() {
+        let log = b"{\"level\":\"info\",\"text\":\"hi\",\"inner\":{\"prompt\":\"p\",\"ok\":1}}\nnot json\n[1,2]\n\
+                    {\"content\":\"c\",\"parts_json\":\"x\",\"arguments_json\":\"{}\",\"kept\":true}\n";
+        let cleaned = clean_log(log, HOME);
+        assert_eq!(cleaned.lines_dropped, 2);
+        assert_eq!(
+            cleaned.text,
+            "{\"inner\":{\"ok\":1},\"level\":\"info\"}\n{\"kept\":true}\n"
+        );
+    }
+
+    #[test]
+    fn an_escaped_control_character_cannot_hide_a_field_name() {
+        let log = b"{\"te\\u0007xt\":\"user text\",\"tok\\u0001en\":\"abc\",\"ok\":1}\n";
+        let cleaned = clean_log(log, HOME);
+        assert_eq!(cleaned.text, "{\"ok\":1,\"token\":\"<redacted>\"}\n");
+    }
+
+    #[test]
+    fn rule_3_redacts_every_secret_field_name_and_nothing_else() {
+        for name in [
+            "token",
+            "hf_token",
+            "client_secret",
+            "Password",
+            "passwd",
+            "api_key",
+            "OpenAIApiKey",
+            "set_cookie",
+            "Authorization",
+            "credentials",
+            "tokens_per_second",
+        ] {
+            let mut value = serde_json::json!({ name: "value", "nested": [{ name: 1 }] });
+            redact_secret_fields(&mut value);
+            assert_eq!(value[name], REDACTED, "{name}");
+            assert_eq!(value["nested"][0][name], REDACTED, "{name}");
+        }
+        for name in ["tok", "secre", "pass", "api", "key", "cook", "author", "credit"] {
+            let mut value = serde_json::json!({ name: "value" });
+            redact_secret_fields(&mut value);
+            assert_eq!(value[name], "value", "{name}");
+        }
+    }
+
+    #[test]
+    fn rule_4_redacts_each_shape_and_not_its_near_miss() {
+        let thirty = "a".repeat(30);
+        let twenty = "B".repeat(20);
+        let cases = [
+            (format!("hf_{thirty}"), format!("hf_{}", "a".repeat(29))),
+            (format!("sk-{}-_x", "a".repeat(17)), format!("sk-{}", "a".repeat(19))),
+            (format!("ghp_{twenty}"), format!("ghp_{}", "B".repeat(19))),
+            (format!("gho_{twenty}"), format!("gho-{twenty}")),
+            (format!("ghu_{twenty}"), format!("ghu_{}", "B".repeat(19))),
+            (format!("ghs_{twenty}"), format!("ghs_{}", "B".repeat(19))),
+            (format!("ghr_{twenty}"), format!("ghr_{}", "B".repeat(19))),
+            (format!("github_pat_{twenty}"), format!("github_pat_{}", "B".repeat(19))),
+            ("AKIAABCDEFGHIJ012345".to_string(), "AKIAabcdefghij012345".to_string()),
+            ("ASIA0123456789ABCDEF".to_string(), "ASIA0123456789ABCDE".to_string()),
+            ("f".repeat(64), "f".repeat(63)),
+            ("Bearer abc.def".to_string(), "bearer abc.def".to_string()),
+            ("Basic dXNlcjpwYXNz".to_string(), "Basic  ".to_string()),
+            (
+                "https://user:pass@example.com/x".to_string(),
+                "https://example.com/x".to_string(),
+            ),
+            (
+                "https://example.com/file?X-Amz-Signature=abc".to_string(),
+                "what? https://example.com/".to_string(),
+            ),
+        ];
+        for (secret, near_miss) in cases {
+            assert!(redacted(&secret), "{secret} was kept");
+            assert!(
+                !redacted(&near_miss),
+                "{near_miss} was redacted: {}",
+                redact_shapes(&near_miss)
+            );
+        }
+    }
+
+    #[test]
+    fn rule_4_keeps_what_surrounds_a_shape() {
+        assert_eq!(
+            redact_shapes(&format!("key=hf_{} next", "x".repeat(34))),
+            "key=<redacted> next"
+        );
+        assert_eq!(
+            redact_shapes("Authorization: Bearer abc123 ok"),
+            "Authorization: Bearer <redacted> ok"
+        );
+        assert_eq!(
+            redact_shapes("see https://u:p@host.example/path?sig=1#frag and more"),
+            "see https://<redacted>@host.example/path?<redacted>#frag and more"
+        );
+        let hash = format!("blake3:{}", "a".repeat(64));
+        assert_eq!(redact_shapes(&hash), hash);
+        assert_eq!(
+            redact_shapes(&format!("sha256:{}", "a".repeat(64))),
+            "sha256:<redacted>"
+        );
+    }
+
+    #[test]
+    fn rule_5_writes_the_home_folder_as_a_tilde() {
+        assert_eq!(replace_home_folder("/home/alice/x and /home/alice", HOME), "~/x and ~");
+        assert_eq!(replace_home_folder("\"/home/alice\"", "/home/alice/"), "\"~\"");
+        assert_eq!(replace_home_folder("/home/alicex/y", HOME), "/home/alicex/y");
+        assert_eq!(replace_home_folder("/x", "/"), "/x");
+    }
+
+    #[test]
+    fn json_entries_go_through_rules_3_4_and_5_on_names_and_values() {
+        let value = serde_json::json!({
+            "api_key": "k",
+            "path": "/home/alice/data",
+            "/home/alice/key": format!("hf_{}", "z".repeat(31)),
+        });
+        let text = clean_json_entry(value, HOME);
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["api_key"], REDACTED);
+        assert_eq!(back["path"], "~/data");
+        assert_eq!(back["~/key"], REDACTED);
+        assert!(!text.contains("alice"));
+    }
+
+    #[test]
+    fn rule_6_keeps_frames_header_and_exception_type_only() {
+        let stderr = "loading data row 7: secret text\n\
+            Traceback (most recent call last):\n\
+            \x20 File \"/home/alice/.local/share/rastai/envs/cpu/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 1736, in _call_impl\n\
+            \x20   return forward_call(*args, **kwargs)\n\
+            \x20 File \"/home/alice/x.py\", line 3, in <module>\n\
+            \x20 File \"/x.py\", line 4, in naïve\n\
+            torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB for row 'my data'\n\
+            terminate called after throwing an instance of 'c10::Error'\n";
+        let cleaned = clean_stderr(stderr.as_bytes(), HOME, 50);
+        assert_eq!(
+            cleaned.text,
+            "Traceback (most recent call last):\n\
+             \x20 File \"~/.local/share/rastai/envs/cpu/lib/python3.12/site-packages/torch/nn/modules/module.py\", line 1736, in _call_impl\n\
+             \x20 File \"~/x.py\", line 3, in <module>\n\
+             torch.OutOfMemoryError\n"
+        );
+        assert_eq!(cleaned.lines_dropped, 4);
+    }
+
+    #[test]
+    fn rule_6_drops_an_exception_line_whose_type_isnt_an_identifier() {
+        let stderr = "Traceback (most recent call last):\n  File \"a.py\", line 1, in f\nmy error: x\n";
+        let reduced = reduce_traceback(stderr);
+        assert_eq!(reduced.lines.len(), 2);
+        assert_eq!(exception_type("ValueError"), Some("ValueError"));
+        assert_eq!(exception_type("a.b.C: msg"), Some("a.b.C"));
+        assert_eq!(exception_type("1abc: x"), None);
+        assert_eq!(exception_type("a..b: x"), None);
+        assert!(!is_frame_line("  File \"a.py\", line x, in f"));
+        assert!(!is_frame_line("  File \"a.py\", line 1, in f extra"));
+        assert!(!is_frame_line(" File \"a.py\", line 1, in f"));
+        assert!(is_frame_line("  File \"a.py\", line 12, in <genexpr>"));
+    }
+
+    #[test]
+    fn rule_6_writes_the_fixed_line_when_nothing_survives_and_keeps_the_last_lines() {
+        let cleaned = clean_stderr(b"just some output\nmore output\n", HOME, 50);
+        assert_eq!(cleaned.text, format!("{NO_TRACEBACK_LINE}\n"));
+        assert_eq!(cleaned.lines_dropped, 2);
+        let many: String = (0..60)
+            .map(|line| format!("  File \"f.py\", line {line}, in f\n"))
+            .collect();
+        let kept = clean_stderr(many.as_bytes(), HOME, 50);
+        assert_eq!(kept.text.lines().count(), 50);
+        assert!(kept.text.starts_with("  File \"f.py\", line 10, in f\n"));
+    }
+
+    /// A seeded mutation run over the rules (ADR-0037; the `bundle_text` fuzz target runs the same checks on the
+    /// nightly fuzzer): any bytes give text with no removed character, no planted secret, and a bounded size.
+    #[test]
+    fn any_bytes_pass_through_every_rule_without_a_panic() {
+        let seeds: [&[u8]; 6] = [
+            b"{\"token\":\"x\",\"text\":\"y\"}\nTraceback (most recent call last):\n",
+            b"https://u:p@h/x?q=1 Bearer abc hf_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "  File \"/home/alice/a.py\", line 1, in f\n\u{202E}x".as_bytes(),
+            b"\xff\xfe\x00\x01blake3:",
+            b"{\"a\":\"\\u202e\\u0001x\"}\n",
+            b"{\"te\\u0007xt\":\"x\",\"pass\\u0001word\":\"y\"}\n",
+        ];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        for round in 0..2000 {
+            let mut input = seeds[round % seeds.len()].to_vec();
+            for _ in 0..(round % 7) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let at = (state as usize) % (input.len() + 1);
+                input.insert(at, (state >> 32) as u8);
+            }
+            check_rules_hold(&input);
+        }
+    }
+
+    fn check_rules_hold(input: &[u8]) {
+        let log = clean_log(input, HOME);
+        let stderr = clean_stderr(input, HOME, 50);
+        let shapes = redact_shapes(&clean_characters(input));
+        for text in [&log.text, &stderr.text] {
+            assert!(!text.contains("/home/alice/"), "{text:?}");
+        }
+        for line in log.text.lines() {
+            let value: Value = serde_json::from_str(line).unwrap();
+            for field in DROPPED_LOG_FIELDS {
+                assert!(value.get(*field).is_none(), "{line}");
+            }
+        }
+        for text in [&log.text, &stderr.text, &shapes] {
+            assert!(!text.chars().any(is_removed_character), "{text:?}");
+            assert!(text.len() <= input.len() * 12 + REDACTED.len() * 4 + 64, "{text:?}");
+        }
+    }
+}

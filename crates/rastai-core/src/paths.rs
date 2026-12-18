@@ -125,6 +125,10 @@ const NODE_LOG_FILE: &str = "node.jsonl";
 const DAEMON_SESSION_FILE: &str = "daemon.session.json";
 const CRASH_REPORTS_FOLDER: &str = "crash-reports";
 
+/// The most `<data>/node/hardware_profile.json` may hold: the node's read and the support bundle's entry cap share it
+/// (contracts 4.4, 6.7, 15.10).
+pub const HARDWARE_PROFILE_MAX_BYTES: u64 = 1024 * 1024;
+
 // <runtime>
 const DAEMON_SOCKET_FILE: &str = "daemon.sock";
 const DAEMON_LOCK_FILE: &str = "daemon.lock";

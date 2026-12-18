@@ -1,5 +1,5 @@
-//! The `system` commands built so far (contracts 6.4): `system.status` and `system.shutdown`, and with them (layout
-//! 8.1) `secret.*` and `hf.*`. The others (`system.doctor`, `system.hardware`, `system.env.*`, updates, crash
+//! The `system` commands built so far (contracts 6.4): `system.status`, `system.shutdown` and `system.bundle` (6.7, its
+//! work in support_bundle.rs), and with them (layout 8.1) `secret.*` and `hf.*`. The others (`system.doctor`, `system.hardware`, `system.env.*`, updates, crash
 //! reports) answer their area's "not available yet" code from dispatch.rs until their milestones.
 //!
 //! `secret.*` goes through secrets.rs, which keeps the stores' order (contracts 8.5). `hf.login` asks the Hub whose
@@ -9,20 +9,24 @@
 //! result, a diagnostic or the log: the journal redacts the `secret` fields (commands/journal.rs).
 
 use rastai_core::commands::output::CommandOutput;
+use rastai_core::paths::read_path_environment;
 use rastai_core::states::parse_job_state;
 use rastai_core::time::now_unix_ms;
 use rastai_core::versions::{
     API_PACKAGES, APP_VERSION, NODE_PROTOCOL_VERSION, PLUGIN_API_VERSION, WORKER_PROTOCOL_VERSION,
 };
-use rastai_diag::diagnostic::Diagnostic;
+use rastai_diag::diagnostic::{Diagnostic, diagnostic};
 use rastai_formats::commands::hf::{HfLicenseCheckArgs, HfLicenseCheckResult, HfLoginArgs, HfLoginResult};
 use rastai_formats::commands::result_json;
 use rastai_formats::commands::secret::{
     SecretDeleteArgs, SecretDeleteResult, SecretListArgs, SecretListResult, SecretSetArgs, SecretSetResult,
 };
+use rastai_formats::commands::settings::SettingsGetArgs;
 use rastai_formats::commands::system::{
-    SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
+    SystemBundleArgs, SystemBundleResult, SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs,
+    SystemStatusResult,
 };
+use rastai_formats::error::FormatsError;
 use rastai_node::error::{NodeError, node_error_diagnostic};
 use rastai_node::hf_account::{
     HF_API_EGRESS_PURPOSE, HubEndpoint, hf_whoami, license_page_link, probe_license_access, read_hub_license,
@@ -37,14 +41,19 @@ use tokio::sync::mpsc;
 use crate::commands::context::{CommandContext, sync_result};
 use crate::commands::handlers::job::read_jobs;
 use crate::commands::handlers::node::node_summaries;
+use crate::commands::handlers::settings;
 use crate::error::{ServerError, server_error_diagnostic};
 use crate::events::bus::publish;
 use crate::events::daemon_events::DAEMON_SOURCE;
+use crate::nodes::node_links::{embedded_node_id, get_hardware_on_node};
 use crate::secrets::{
     HF_TOKEN_ACCOUNT, delete_secret, get_optional_secret, get_secret, list_secrets, preview_delete_secret, set_secret,
 };
 use crate::server_state::Server;
 use crate::shutdown::request_shutdown;
+use crate::support_bundle::{
+    BundleInputs, BundleLimits, build_bundle, bundle_failed_jobs, check_bundle_path, write_bundle_file,
+};
 
 /// The job states of a job whose process runs on (contracts 9.1), which a daemon stop leaves running.
 const RUNNING_JOB_STATES: &[JobState] = &[
@@ -63,6 +72,10 @@ const EGRESS_REPORT_BUFFER: usize = 16;
 /// The longest Hugging Face token `hf.login` accepts. Real tokens are under 100 characters.
 const HF_TOKEN_LIMIT_BYTES: usize = 1024;
 const HF_TOKEN_EXPECTED: &str = "a token of 1 to 1024 visible ASCII characters with no spaces";
+/// The support bundle's failed-jobs list reads only this state (contracts 6.7).
+const FAILED_JOB_STATE: &str = "failed";
+const CODE_ZIP_UNWRITABLE: &str = "RRS-E1008";
+const ZIP_FAILED_REASON: &str = "the support bundle's zip couldn't be built";
 
 /// The daemon's versions and its nodes, the embedded one first.
 pub(crate) async fn status(
@@ -340,6 +353,75 @@ pub(crate) fn hub_failure(error: &NodeError) -> Vec<Diagnostic> {
         failure.fix_command_id = HF_LOGIN_COMMAND_ID.to_string();
     }
     vec![failure]
+}
+
+// ---- system.bundle (contracts 6.7; M2-20) ----
+
+/// Writes the support bundle to `path`: the path rules, then the allowlist read into a zip in memory, then the zip
+/// written under `.partial` and hard-linked to the name (support_bundle.rs). A dry run checks the path only.
+pub(crate) async fn bundle(
+    context: &CommandContext<'_>,
+    arguments: SystemBundleArgs,
+) -> Result<CommandOutput, Vec<Diagnostic>> {
+    let server = context.server;
+    let target = check_bundle_path(&arguments.path, &server.paths).map_err(|refusal| vec![refusal])?;
+    if context.dry_run {
+        let result = SystemBundleResult {
+            path: arguments.path,
+            size_bytes: 0,
+        };
+        return Ok(sync_result(result_json(&result)));
+    }
+    let inputs = bundle_inputs(context).await?;
+    let built = build_bundle(&inputs, &BundleLimits::default()).map_err(|error| vec![zip_failure(&error)])?;
+    write_bundle_file(&target, &built.zip_bytes).map_err(|failure| vec![failure])?;
+    let result = SystemBundleResult {
+        path: target.to_string_lossy().into_owned(),
+        size_bytes: built.zip_bytes.len() as u64,
+    };
+    Ok(sync_result(result_json(&result)))
+}
+
+/// The answers the bundle computes: `system.status`, `settings.get` of every key, the embedded node's `GetHardware`
+/// (a failure is listed as skipped, not the command's failure) and the failed jobs.
+async fn bundle_inputs(context: &CommandContext<'_>) -> Result<BundleInputs, Vec<Diagnostic>> {
+    let server = context.server;
+    let status = status(context, SystemStatusArgs::default()).await?;
+    let settings = settings::get(context, SettingsGetArgs::default()).await?;
+    let node_id = embedded_node_id(server);
+    let hardware = get_hardware_on_node(server, &node_id).await;
+    let filter = JobFilter {
+        state: FAILED_JOB_STATE.to_string(),
+        ..JobFilter::default()
+    };
+    let failed_jobs = bundle_failed_jobs(read_jobs(server, &filter)?, &node_id);
+    // Without a home folder nothing is written as `~`; every other rule still runs.
+    let home_folder = read_path_environment()
+        .map(|environment| environment.home.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(BundleInputs {
+        paths: server.paths.clone(),
+        home_folder,
+        created_unix_ms: now_unix_ms(),
+        app_version: APP_VERSION.to_string(),
+        status: parsed_result(&status),
+        settings: parsed_result(&settings),
+        hardware,
+        failed_jobs,
+    })
+}
+
+/// A handler's result JSON as a value; this daemon wrote it, so it parses.
+fn parsed_result(output: &CommandOutput) -> serde_json::Value {
+    serde_json::from_str(&output.result_json).unwrap_or_default()
+}
+
+fn zip_failure(error: &FormatsError) -> Diagnostic {
+    let reason = match error {
+        FormatsError::ZipUnwritable { reason } => reason,
+        _ => ZIP_FAILED_REASON,
+    };
+    diagnostic(CODE_ZIP_UNWRITABLE, &[("reason", reason)])
 }
 
 #[cfg(test)]
