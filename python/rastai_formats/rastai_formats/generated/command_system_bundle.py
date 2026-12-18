@@ -17,7 +17,7 @@ from typing import Any
 class SystemBundleArgs:
     "Pack logs, the hardware profile and versions into one file."
 
-    # Where to write the zip, a path the user picks; a file already there is refused. The bundle never includes plugin-data.
+    # Where to write the zip: an absolute path outside Rastai's folders; a file already there is refused. The bundle reads only an allowlist of files, never auth or plugin-data.
     path: str
 
 
@@ -41,7 +41,7 @@ class SystemBundleResult:
 
     # The written zip.
     path: str
-    # The zip's size in bytes.
+    # The zip's size in bytes; 0 on a dry run.
     size_bytes: int
 
 

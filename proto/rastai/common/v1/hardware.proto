@@ -21,8 +21,9 @@ message GpuInfo {
   string driver_version = 6;
 }
 
-// One GPU's numerical self-test verdict (platform flow 1.6; contracts 10.3, RRS-H1xxx). A GPU whose verdict is not
-// usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in HardwareProfile.
+// One GPU's numerical self-test verdict (platform flow 1.6; contracts 4.4 and 10.3, RRS-H1xxx). A GPU whose verdict
+// is not usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in
+// HardwareProfile. Also the payload of the hardware.gpu_self_tested event (contracts 7.3).
 message SelfTestVerdict {
   uint32 gpu_index = 1;
   // True when the GPU passed every check the self-test ran, warnings included.
@@ -44,7 +45,8 @@ message HardwareProfile {
   string backend = 7;
   // When the last self-test finished, in Unix milliseconds; 0 when none has run on this hardware.
   int64 self_test_unix_ms = 8;
-  // One verdict per visible GPU from the last self-test; empty on a CPU-only node or before any self-test.
+  // One verdict per GPU the last self-test reached, ascending by gpu_index; empty on a CPU-only node or before any
+  // self-test. A GPU with no verdict here, or one that isn't usable, runs no job (contracts 4.4, RRS-H1005).
   repeated SelfTestVerdict self_tests = 9;
 }
 

@@ -66,8 +66,9 @@ export declare type GpuInfo = Message<"rastai.common.v1.GpuInfo"> & {
 export declare const GpuInfoSchema: GenMessage<GpuInfo>;
 
 /**
- * One GPU's numerical self-test verdict (platform flow 1.6; contracts 10.3, RRS-H1xxx). A GPU whose verdict is not
- * usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in HardwareProfile.
+ * One GPU's numerical self-test verdict (platform flow 1.6; contracts 4.4 and 10.3, RRS-H1xxx). A GPU whose verdict
+ * is not usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in
+ * HardwareProfile. Also the payload of the hardware.gpu_self_tested event (contracts 7.3).
  *
  * @generated from message rastai.common.v1.SelfTestVerdict
  */
@@ -151,7 +152,8 @@ export declare type HardwareProfile = Message<"rastai.common.v1.HardwareProfile"
   selfTestUnixMs: bigint;
 
   /**
-   * One verdict per visible GPU from the last self-test; empty on a CPU-only node or before any self-test.
+   * One verdict per GPU the last self-test reached, ascending by gpu_index; empty on a CPU-only node or before any
+   * self-test. A GPU with no verdict here, or one that isn't usable, runs no job (contracts 4.4, RRS-H1005).
    *
    * @generated from field: repeated rastai.common.v1.SelfTestVerdict self_tests = 9;
    */

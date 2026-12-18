@@ -91,6 +91,7 @@ RRS_E1004 = "RRS-E1004"
 RRS_E1005 = "RRS-E1005"
 RRS_E1006 = "RRS-E1006"
 RRS_E1007 = "RRS-E1007"
+RRS_E1008 = "RRS-E1008"
 RRS_E2001 = "RRS-E2001"
 RRS_E2002 = "RRS-E2002"
 RRS_E2003 = "RRS-E2003"
@@ -177,6 +178,7 @@ RRS_H1001 = "RRS-H1001"
 RRS_H1002 = "RRS-H1002"
 RRS_H1003 = "RRS-H1003"
 RRS_H1004 = "RRS-H1004"
+RRS_H1005 = "RRS-H1005"
 RRS_H2001 = "RRS-H2001"
 RRS_H2002 = "RRS-H2002"
 RRS_H2003 = "RRS-H2003"
@@ -188,6 +190,7 @@ RRS_H3004 = "RRS-H3004"
 RRS_H3005 = "RRS-H3005"
 RRS_H3006 = "RRS-H3006"
 RRS_H3007 = "RRS-H3007"
+RRS_H3008 = "RRS-H3008"
 RRS_H4001 = "RRS-H4001"
 RRS_H4002 = "RRS-H4002"
 RRS_H4003 = "RRS-H4003"
@@ -1069,6 +1072,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="If the weights came from a download, delete that copy and download it again. Otherwise report this bug; the log has the details.",
         fix_command_id="",
         docs_anchor="rrs-e1007",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_E1008,
+        severity="error",
+        title="A zip can't be written as asked",
+        message="A zip can't be written as asked: {reason}.",
+        basic_text="Rastai couldn't pack these files into one zip. Nothing was saved.",
+        fix_text="Report this bug; the log has the details.",
+        fix_command_id="",
+        docs_anchor="rrs-e1008",
         retired=False,
     ),
     CatalogEntry(
@@ -1976,8 +1990,8 @@ CATALOG: tuple[CatalogEntry, ...] = (
     CatalogEntry(
         code=RRS_H1001,
         severity="error",
-        title="Numerical self-test mismatch against the CPU reference; GPU not used",
-        message="GPU {gpu_index} gave results that differ from the CPU reference ({detail}); it is not used.",
+        title="Numerical self-test mismatch against the CPU reference or between two identical runs; GPU not used",
+        message="GPU {gpu_index} gave results that differ from the CPU reference or from its own repeat ({detail}); it is not used.",
         basic_text="This GPU failed Rastai's safety check, so Rastai won't use it.",
         fix_text="Update the GPU driver, then run the hardware check again.",
         fix_command_id="",
@@ -2015,6 +2029,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="",
         fix_command_id="",
         docs_anchor="rrs-h1004",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_H1005,
+        severity="error",
+        title="GPU not cleared by the self-test; no job runs on it",
+        message="GPU {gpu_index} has no passing self-test ({reason}); no job runs on it.",
+        basic_text="Rastai hasn't confirmed this GPU computes correctly, so it doesn't run work on it.",
+        fix_text="Run the hardware check, then start the job again.",
+        fix_command_id="system.doctor",
+        docs_anchor="rrs-h1005",
         retired=False,
     ),
     CatalogEntry(
@@ -2136,6 +2161,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Use a smaller batch or model, or stop other tasks on this GPU.",
         fix_command_id="",
         docs_anchor="rrs-h3007",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_H3008,
+        severity="error",
+        title="GPU memory limit of the job's lease could not be applied",
+        message="The GPU memory limit for GPU {gpu_index} could not be applied: {reason}.",
+        basic_text="Rastai couldn't hold this task to its share of graphics memory, so it stopped the task before it used the GPU.",
+        fix_text="Run the hardware check, then start the job again. If it keeps failing, report it; the log has the details.",
+        fix_command_id="system.doctor",
+        docs_anchor="rrs-h3008",
         retired=False,
     ),
     CatalogEntry(

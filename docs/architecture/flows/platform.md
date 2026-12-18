@@ -120,7 +120,7 @@ flowchart TD
 - One backend per node in the prototype. A box with GPUs of mixed generations gets the backend for its newest GPU; GPUs that backend can't run are listed as unusable with `RRS-H4004`. A box with NVIDIA and AMD uses NVIDIA.
 - A driver below 580 can still run `cuda126`. If it is too old even for that, the self-test (1.6) fails the GPU instead of guessing here.
 - The supported gfx targets are listed in `python/envs/environments.json`, filled from the pinned ROCm wheel's build targets at release time (RDNA3 and newer, for example `gfx1100`). Forcing an unsupported chip gave silently wrong matmuls in the spike, so no code path sets `HSA_OVERRIDE_GFX_VERSION`. If the user's own environment sets it, the node removes it from every job it spawns and logs warning `RRS-H4002` once (layout/rust-node-gateway-proto.md 7.4).
-- If the fingerprint (GPU list, driver version, backend version) differs from the cached profile, the self-test result is marked stale and the node runs `system.doctor` on its own (1.6). No GPU job is scheduled on a GPU whose self-test is missing, stale or failed.
+- If the GPU list, driver version, backend or environment lock differs from the cached profile's, the self-test result is stale: the node drops its verdicts, and the daemon starts a `doctor_selftest` job once the node connects (1.6; contracts 4.4). No GPU job is scheduled on a GPU whose self-test is missing, stale or failed (`RRS-H1005`).
 
 ```rust
 // rastai-node: hardware.rs detects, environments.rs picks (layout/rust-node-gateway-proto.md 7.2, 7.6)
@@ -296,7 +296,7 @@ sequenceDiagram
 
 ### 1.6 `rastai doctor` and the numerical self-test
 
-Runs on `system.doctor` (CLI alias `rastai doctor`): at the end of First Run, on demand, and by the node on its own when the hardware fingerprint changes.
+Runs on `system.doctor` (CLI alias `rastai doctor`): at the end of First Run, on demand, and when the daemon starts it on its own after a node with GPUs connects without a current self-test (a first start, or a hardware, driver or environment change made the last one stale). The contract is contracts 4.4 ("The `doctor_selftest` job") and 6.7 (M2-20).
 
 ```mermaid
 sequenceDiagram
@@ -305,25 +305,29 @@ sequenceDiagram
   participant ND as rastai-node
   participant WK as rastai_worker
   C->>SRV: Execute system.doctor
-  SRV->>ND: GetHardware with a fresh detection
-  SRV->>ND: StartJob doctor_selftest in the chosen environment
+  SRV->>ND: GetHardware (the profile detected at node start)
+  SRV->>SRV: create the doctor_selftest run
+  SRV->>ND: StartJob doctor_selftest, environment empty (the node's pick)
+  ND->>ND: fill gpu_indices with the GPUs the pick can use
   ND->>WK: spawn in its own process group
   WK->>ND: Register, then the node calls Hello
-  loop each GPU, an equal share of the 20 s budget
+  WK->>WK: CPU inputs and references (run state preparing)
+  WK->>WK: append hardware.self_test_started (GPUs, fingerprint)
+  loop each GPU, ascending, an equal share of the 20 s budget
     WK->>WK: matmuls in fp32, bf16, fp16 at 3 sizes vs CPU float64
     WK->>WK: run them twice, the two results must be identical
     WK->>WK: tiny random-weight model forward vs CPU fp32 logits
     WK->>WK: capture one static decode step on this device's own stream
-    WK->>WK: append run.metrics with errors and timings
+    WK->>WK: append run.metrics, then hardware.gpu_self_tested
   end
-  WK->>WK: append run.state_changed with per-GPU verdicts
+  WK->>WK: append run.state_changed completed
   WK-->>ND: exit 0
-  ND->>ND: update hardware_profile.json
+  ND->>ND: read the verdicts from events.log, write hardware_profile.json
   ND->>SRV: Heartbeat now, job succeeded
-  SRV-->>C: per-GPU pass or fail with codes
+  SRV-->>C: job id and run id; verdicts in system.hardware
 ```
 
-The sequence above is the request path: one `doctor_selftest` job that measures every visible GPU and writes its verdicts to the event log. The chart below is the verdict each GPU gets from those measurements, and what the node does with GPUs that fail.
+The sequence above is the request path: one `doctor_selftest` job that measures every GPU the node's environment can use and writes one verdict per GPU to the event log. The chart below is the verdict each GPU gets from those measurements, and what the node does with GPUs that fail.
 
 ```mermaid
 flowchart TD
@@ -340,31 +344,38 @@ flowchart TD
   E1 --> ANY{"Any GPU usable?"}
   E2 --> ANY
   E3 --> ANY
-  ANY -->|"no"| CPU["rastai-node schedules on CPU only<br/>UI offers the 270M model"]
-  ANY -->|"yes"| SOME["Failed GPUs excluded from leases"]
+  ANY -->|"no"| CPU["jobs run on CPU only<br/>UI offers the 270M model"]
+  ANY -->|"yes"| SOME["Failed GPUs get no jobs and no leases<br/>RRS-H1005 at StartJob"]
 ```
 
 - Two checks catch the spike's failure: comparison with a CPU float64 reference (the forced iGPU had up to 100% error) and two identical runs (its results changed from run to run).
 - TF32 is switched off for the fp32 check; otherwise fp32 matmul error is around 1e-3 by design.
 - The capture check exists because the spike found that the default capture stream lives on whichever GPU was used first, which broke the second GPU.
-- The node kills the job at 60 s if a GPU hangs (`RRS-H1003`).
-- `rastai doctor --bundle` (`system.bundle`) packs `<state>/logs/*.jsonl`, `hardware_profile.json`, versions, the compatibility-matrix row (9.1), `settings.get` output and the stderr tails of the last 10 failed jobs into one zip at a path the user picks. `<config>/auth/` and `<data>/plugin-data/` are never read.
+- The node kills the job at 60 s if a GPU hangs: the GPU in progress gets `RRS-H1003` and the job ends `failed`. A worker that crashes mid-test gives the GPU in progress `RRS-H1002`. GPUs not reached have no verdict and get no jobs until the next self-test.
+- A failed GPU stays excluded across node restarts: the verdicts are kept in `hardware_profile.json` and reloaded while the GPUs, driver, backend and environment lock are unchanged. A change makes them stale, which leaves every GPU untested until the next self-test.
+- The environment pick doesn't change when a GPU fails: a CUDA or ROCm build runs CPU jobs too.
+- `rastai doctor --bundle` (`system.bundle`, sync) packs the newest logs, `hardware_profile.json`, the live hardware, versions, `settings.get` output and the stderr tails of the last 10 failed jobs into one zip at an absolute path the user picks, from a fixed allowlist of files (contracts 6.7). `<config>/auth/` and `<data>/plugin-data/` are never read. The compatibility-matrix row joins in M9.
 
 ```python
 # rastai_worker/jobs/doctor_selftest.py
 SELF_TEST_BUDGET_SECONDS = 20                 # spec §22
 MATRIX_SIZES = (64, 1024, 4096)
-TOLERANCE_BY_DTYPE = {"float32": 1e-4, "bfloat16": 2e-2, "float16": 2e-3}  # relative error vs float64 on CPU
+TOLERANCE_BY_DTYPE = {"float32": 1e-4, "bfloat16": 2e-2, "float16": 2e-3}  # max abs error / max abs reference, vs float64 on CPU
+SELF_TEST_SEED = 20
 
 
 def run_job(job: JobSpec, host: WorkerHost, events: JobEvents, control: JobControl) -> None:
-    verdicts = [test_one_device(device, job) for device in visible_devices()]
-    write_verdicts(events, verdicts)
+    references = compute_cpu_references(SELF_TEST_SEED)
+    write_self_test_started(events, job)
+    share_seconds = SELF_TEST_BUDGET_SECONDS / max(1, len(job.resources.gpu_indices))
+    for visible_index, gpu_index in enumerate(job.resources.gpu_indices):
+        verdict = test_one_device(visible_index, gpu_index, references, share_seconds)
+        write_gpu_verdict(events, verdict)
 ```
 
-**Persisted:** a doctor run like any other: `runs/<run_id>/run.json` and `events.log` (durable); the updated `hardware_profile.json` (durable).
+**Persisted:** a doctor run like any other: `runs/<run_id>/run.json` and `events.log` (durable); the updated `hardware_profile.json` (durable, written atomically by the node).
 
-**Tests:** a fault-injection flag that exists only in test builds perturbs matmul results → `RRS-H1001` and the GPU gets no leases; nightly `tests/gpu/` runs the real self-test on the 5080 and 3090; CPU CI runs the CPU path end to end.
+**Tests:** the Python test hands the check functions a fake device whose matmul is perturbed → `RRS-H1001`, and one whose check outlasts its share → `RRS-H1003`; the shipped worker has no switch for either. A node test with fixture hardware runs a stand-in worker that hangs or dies mid-test (`RRS-H1003`, `RRS-H1002`) and checks the GPU then gets `RRS-H1005` at `StartJob`. Nightly `tests/gpu/` runs the real self-test on the 5080 and 3090; CPU CI runs the CPU path end to end.
 
 ---
 

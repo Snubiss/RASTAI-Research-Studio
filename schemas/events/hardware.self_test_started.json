@@ -1,0 +1,24 @@
+{
+  "emitter": "worker",
+  "event_class": "durable",
+  "event_type": "hardware.self_test_started",
+  "fields": [
+    {
+      "name": "gpu_indices",
+      "number": 1,
+      "optional": false,
+      "repeated": true,
+      "type": "uint32"
+    },
+    {
+      "name": "fingerprint",
+      "number": 2,
+      "optional": false,
+      "repeated": false,
+      "type": "rastai.common.v1.HardwareFingerprint"
+    }
+  ],
+  "payload_type": "rastai.events.v1.SelfTestStarted",
+  "x-rastai-since-version": "0.1.0",
+  "x-rastai-stability": "preview"
+}

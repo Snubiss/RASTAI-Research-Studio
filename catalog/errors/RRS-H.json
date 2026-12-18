@@ -32,8 +32,8 @@
   {
     "code": "RRS-H1001",
     "severity": "error",
-    "title": "Numerical self-test mismatch against the CPU reference; GPU not used",
-    "message": "GPU {gpu_index} gave results that differ from the CPU reference ({detail}); it is not used.",
+    "title": "Numerical self-test mismatch against the CPU reference or between two identical runs; GPU not used",
+    "message": "GPU {gpu_index} gave results that differ from the CPU reference or from its own repeat ({detail}); it is not used.",
     "basic_text": "This GPU failed Rastai's safety check, so Rastai won't use it.",
     "fix_text": "Update the GPU driver, then run the hardware check again.",
     "docs_anchor": "rrs-h1001",
@@ -67,6 +67,17 @@
     "basic_text": "This GPU works, but chat on it will be a little slower.",
     "fix_text": "",
     "docs_anchor": "rrs-h1004",
+    "retired": false
+  },
+  {
+    "code": "RRS-H1005",
+    "severity": "error",
+    "title": "GPU not cleared by the self-test; no job runs on it",
+    "message": "GPU {gpu_index} has no passing self-test ({reason}); no job runs on it.",
+    "basic_text": "Rastai hasn't confirmed this GPU computes correctly, so it doesn't run work on it.",
+    "fix_text": "Run the hardware check, then start the job again.",
+    "fix_command_id": "system.doctor",
+    "docs_anchor": "rrs-h1005",
     "retired": false
   },
   {
@@ -177,6 +188,17 @@
     "basic_text": "The graphics card ran out of memory.",
     "fix_text": "Use a smaller batch or model, or stop other tasks on this GPU.",
     "docs_anchor": "rrs-h3007",
+    "retired": false
+  },
+  {
+    "code": "RRS-H3008",
+    "severity": "error",
+    "title": "GPU memory limit of the job's lease could not be applied",
+    "message": "The GPU memory limit for GPU {gpu_index} could not be applied: {reason}.",
+    "basic_text": "Rastai couldn't hold this task to its share of graphics memory, so it stopped the task before it used the GPU.",
+    "fix_text": "Run the hardware check, then start the job again. If it keeps failing, report it; the log has the details.",
+    "fix_command_id": "system.doctor",
+    "docs_anchor": "rrs-h3008",
     "retired": false
   },
   {

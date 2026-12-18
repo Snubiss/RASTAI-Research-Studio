@@ -110,6 +110,16 @@
     "retired": false
   },
   {
+    "code": "RRS-E1008",
+    "severity": "error",
+    "title": "A zip can't be written as asked",
+    "message": "A zip can't be written as asked: {reason}.",
+    "basic_text": "Rastai couldn't pack these files into one zip. Nothing was saved.",
+    "fix_text": "Report this bug; the log has the details.",
+    "docs_anchor": "rrs-e1008",
+    "retired": false
+  },
+  {
     "code": "RRS-E2001",
     "severity": "error",
     "title": "Reference doesn't resolve",

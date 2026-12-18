@@ -4,14 +4,14 @@
 /**
  * Pack logs, the hardware profile and versions into one file.
  * @typedef {object} SystemBundleArgs
- * @property {string} path Where to write the zip, a path the user picks; a file already there is refused. The bundle never includes plugin-data.
+ * @property {string} path Where to write the zip: an absolute path outside Rastai's folders; a file already there is refused. The bundle reads only an allowlist of files, never auth or plugin-data.
  */
 
 /**
  * The written bundle.
  * @typedef {object} SystemBundleResult
  * @property {string} path The written zip.
- * @property {number} size_bytes The zip's size in bytes.
+ * @property {number} size_bytes The zip's size in bytes; 0 on a dry run.
  */
 
 export {};

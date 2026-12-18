@@ -110,6 +110,15 @@ Source: `catalog/errors/RRS-E.json`.
 - **In plain words:** Rastai can't lay out or identify these weights as one model. Nothing was saved.
 - **Fix:** If the weights came from a download, delete that copy and download it again. Otherwise report this bug; the log has the details.
 
+<a id="rrs-e1008"></a>
+
+### RRS-E1008: A zip can't be written as asked
+
+- **Severity:** error
+- **Message:** A zip can't be written as asked: {reason}.
+- **In plain words:** Rastai couldn't pack these files into one zip. Nothing was saved.
+- **Fix:** Report this bug; the log has the details.
+
 <a id="rrs-e2001"></a>
 
 ### RRS-E2001: Reference doesn't resolve
@@ -1940,10 +1949,10 @@ Source: `catalog/errors/RRS-H.json`.
 
 <a id="rrs-h1001"></a>
 
-### RRS-H1001: Numerical self-test mismatch against the CPU reference; GPU not used
+### RRS-H1001: Numerical self-test mismatch against the CPU reference or between two identical runs; GPU not used
 
 - **Severity:** error
-- **Message:** GPU {gpu_index} gave results that differ from the CPU reference ({detail}); it is not used.
+- **Message:** GPU {gpu_index} gave results that differ from the CPU reference or from its own repeat ({detail}); it is not used.
 - **In plain words:** This GPU failed Rastai's safety check, so Rastai won't use it.
 - **Fix:** Update the GPU driver, then run the hardware check again.
 
@@ -1972,6 +1981,16 @@ Source: `catalog/errors/RRS-H.json`.
 - **Severity:** warning
 - **Message:** Decode graph capture failed on GPU {gpu_index}; eager decode is used there.
 - **In plain words:** This GPU works, but chat on it will be a little slower.
+
+<a id="rrs-h1005"></a>
+
+### RRS-H1005: GPU not cleared by the self-test; no job runs on it
+
+- **Severity:** error
+- **Message:** GPU {gpu_index} has no passing self-test ({reason}); no job runs on it.
+- **In plain words:** Rastai hasn't confirmed this GPU computes correctly, so it doesn't run work on it.
+- **Fix:** Run the hardware check, then start the job again.
+- **Fix command:** `system.doctor`
 
 <a id="rrs-h2001"></a>
 
@@ -2069,6 +2088,16 @@ Source: `catalog/errors/RRS-H.json`.
 - **Message:** Out of GPU memory during {operation}.
 - **In plain words:** The graphics card ran out of memory.
 - **Fix:** Use a smaller batch or model, or stop other tasks on this GPU.
+
+<a id="rrs-h3008"></a>
+
+### RRS-H3008: GPU memory limit of the job's lease could not be applied
+
+- **Severity:** error
+- **Message:** The GPU memory limit for GPU {gpu_index} could not be applied: {reason}.
+- **In plain words:** Rastai couldn't hold this task to its share of graphics memory, so it stopped the task before it used the GPU.
+- **Fix:** Run the hardware check, then start the job again. If it keeps failing, report it; the log has the details.
+- **Fix command:** `system.doctor`
 
 <a id="rrs-h4001"></a>
 

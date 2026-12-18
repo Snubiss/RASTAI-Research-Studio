@@ -178,11 +178,15 @@ pub struct SystemDoctorArgs {
     pub node_id: String,
 }
 
-/// What the doctor job started on: its node and backend. The verdicts arrive as events and in `system.hardware`.
+/// What the doctor job started on: its node, backend and run (contracts 6.7). The verdicts arrive as events and in
+/// `system.hardware`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemDoctorResult {
     pub node_id: String,
     pub backend: String,
+    /// The `doctor_selftest` run; empty on a dry run.
+    #[serde(default)]
+    pub run_id: String,
 }
 
 /// `system.bundle` packs logs, the hardware profile and versions into one zip at a path the user picks.
@@ -325,6 +329,12 @@ pub fn describe_system_doctor_result() -> TypeDescription {
             REQUIRED,
             "The backend the self-test runs on; the verdicts arrive as events and in system.hardware.",
         ),
+        field(
+            "run_id",
+            FieldKind::String,
+            OPTIONAL,
+            "The doctor_selftest run the job writes; empty on a dry run.",
+        ),
     ];
     command_type(
         "SystemDoctorResult",
@@ -339,7 +349,7 @@ pub fn describe_system_bundle_args() -> TypeDescription {
         "path",
         FieldKind::String,
         REQUIRED,
-        "Where to write the zip, a path the user picks; a file already there is refused. The bundle never includes plugin-data.",
+        "Where to write the zip: an absolute path outside Rastai's folders; a file already there is refused. The bundle reads only an allowlist of files, never auth or plugin-data.",
     )];
     command_type(
         "SystemBundleArgs",
@@ -352,7 +362,12 @@ pub fn describe_system_bundle_args() -> TypeDescription {
 pub fn describe_system_bundle_result() -> TypeDescription {
     let fields = vec![
         field("path", FieldKind::String, REQUIRED, "The written zip."),
-        field("size_bytes", FieldKind::Integer, REQUIRED, "The zip's size in bytes."),
+        field(
+            "size_bytes",
+            FieldKind::Integer,
+            REQUIRED,
+            "The zip's size in bytes; 0 on a dry run.",
+        ),
     ];
     command_type("SystemBundleResult", BUNDLE_COMMAND_ID, "The written bundle.", fields)
 }

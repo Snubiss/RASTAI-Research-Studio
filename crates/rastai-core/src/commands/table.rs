@@ -310,10 +310,10 @@ pub const COMMANDS: &[CommandRow] = &[
     CommandRow {
         command_id: "system.bundle",
         title: "Make support bundle",
-        summary: "Pack logs, the hardware profile and versions into one zip. Never plugin data.",
+        summary: "Pack logs, the hardware profile and versions into one zip. Never credentials or plugin data.",
         section: "settings",
         scope: Scope::SystemAdmin,
-        kind: CommandKind::Job,
+        kind: CommandKind::Sync,
         stability: Stability::Preview,
         undoable: false,
         basic: false,
