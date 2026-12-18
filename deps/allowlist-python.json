@@ -28,7 +28,7 @@
       },
       "regex": {
         "license": "CNRI-Python",
-        "reason": "A transitive package of transformers (dev group of the cpu lock only, the parity reference; spec §27 engine row), which imports it in every modeling file; no Rastai file imports it and it never reaches a user's machine. Its wheel's license file says it was derived from CPython's `re` module under CNRI's Python 1.6 license, with every addition under Apache-2.0, hence `Apache-2.0 AND CNRI-Python`. CNRI-Python is a permissive, OSI-approved license, but not one of the standard identifiers above. Added by the M2-08 pull request (#342) so the gates can run while that PR is held: the owner has not approved this exception, and the PR is held until the owner approves it or the entry is removed (the spec §27 row and the contracts §1 note come with the approval)."
+        "reason": "A transitive package of transformers (dev group of the cpu lock only, the parity reference; spec §27 engine row), which imports it in every modeling file; no Rastai file imports it and it never reaches a user's machine. Its wheel's license file says it was derived from CPython's `re` module under CNRI's Python 1.6 license, with every addition under Apache-2.0, hence `Apache-2.0 AND CNRI-Python`. CNRI-Python is a permissive, OSI-approved license, but not one of the standard identifiers above. Approved as a dev-only, test-only dependency: in the dev group of the cpu environment, used only by the parity tests, never shipped, and not imported by Rastai's own code (spec §27, owner approval of 2026-12-18, M2-08)."
       },
       "typing-extensions": {
         "license": "PSF-2.0",
