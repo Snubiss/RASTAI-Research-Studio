@@ -16,7 +16,9 @@ One launch, in order:
 
 A launch whose run log already holds this job's `hardware.self_test_started` is a follow-up: the node started it for
 the GPUs a killed or crashed launch left without a verdict. It writes no run state and no second started record, and
-takes its budget share from the started record's list. An empty follow-up only lets the edge write `completed`.
+takes its budget share from the started record's list. An empty follow-up only lets the edge write `completed`. A
+launch whose run log already holds a final run state of this job is refused before the log opens (RRS-J2001, exit 2),
+so no state can follow a final one.
 
 The checks, and the verdict each failure gives:
 - Matmul: each available dtype, each size, computed twice on the GPU. RRS-H1001 when max|C - ref| / max|ref| is over
@@ -46,11 +48,12 @@ from rastai_models.attention_kernel import KERNEL_EAGER
 from rastai_models.families.gemma3 import Gemma3Family
 from rastai_plugin.catalog import find_catalog_entry
 from rastai_plugin.catalog.generated import RRS_H1001, RRS_H1002, RRS_H1003, RRS_H1004, RRS_J1005, RRS_J2001
+from rastai_proto.common.v1.states_pb2 import RunState
 from rastai_proto.node.v1.jobs_pb2 import JobSpec
 
 from rastai_models import CompiledModel, ForwardContext, compile_model
 from rastai_plugin import JobControl, JobEvents, WorkerHost
-from rastai_worker.diagnostics import coded_diagnostic
+from rastai_worker.diagnostics import coded_diagnostic, print_traceback
 from rastai_worker.errors import WorkerError
 from rastai_worker.event_log import read_log_records
 from rastai_worker.hardware_fingerprint import ComputeSettings, hardware_fingerprint
@@ -139,6 +142,8 @@ RUN_METRICS = "run.metrics"
 RUN_STATE_CHANGED = "run.state_changed"
 RUN_STATE_PREPARING = "RUN_STATE_PREPARING"
 RUN_STATE_RUNNING = "RUN_STATE_RUNNING"
+# A run state after which no launch of the job may write anything (contracts 9.5).
+FINAL_RUN_STATES = (RunState.RUN_STATE_COMPLETED, RunState.RUN_STATE_FAILED, RunState.RUN_STATE_CANCELLED)
 
 
 @dataclass(frozen=True)
@@ -183,13 +188,23 @@ class GpuResult:
 
 def run_job(job_spec: JobSpec, host: WorkerHost, events: JobEvents, control: JobControl) -> None:
     """The doctor_selftest kind's entry (contracts 12.3)."""
-    check_launch(job_spec)
+    # The log is open now: only the checks that don't read it (check_launch ran them all before it opened).
+    check_job_spec(job_spec)
     launch = read_job_file(host.job_file_path)
     run_self_test(launch, events, control, TorchBackend(), SelfTestPlan())
 
 
-def check_launch(job_spec: JobSpec) -> None:
-    """Refusals before the event log opens (dispatch.run_launch_check): RRS-J2001, exit 2."""
+def check_launch(launch: WorkerLaunch) -> None:
+    """Refusals before the event log opens (dispatch.run_launch_check): RRS-J2001, exit 2, nothing written."""
+    check_job_spec(launch.job_spec)
+    ended_state = final_run_state(launch)
+    if ended_state is not None:
+        state_name = RunState.Name(ended_state)
+        reason = f"its run log already holds its final state {state_name}, after which nothing is written"
+        raise launch_error(launch.job_spec, reason)
+
+
+def check_job_spec(job_spec: JobSpec) -> None:
     if job_spec.arguments_json:
         raise launch_error(job_spec, "its arguments_json isn't empty; this kind takes no arguments")
     if HSA_OVERRIDE_VARIABLE in os.environ:
@@ -230,6 +245,18 @@ def started_gpu_indices(launch: WorkerLaunch) -> list[int] | None:
     for record in read_log_records(launch.event_log_path):
         if record.job_id == launch.job_id and record.event_type == SELF_TEST_STARTED:
             return list(record.payload.hardware_self_test_started.gpu_indices)
+    return None
+
+
+def final_run_state(launch: WorkerLaunch) -> int | None:
+    """A final run state among this job's records in the run log, or None. Read before the log opens, so a torn tail
+    isn't cut yet: reading stops at it."""
+    for record in read_log_records(launch.event_log_path):
+        if record.job_id != launch.job_id or record.event_type != RUN_STATE_CHANGED:
+            continue
+        run_state = record.payload.run_state_changed.run_state
+        if run_state in FINAL_RUN_STATES:
+            return run_state
     return None
 
 
@@ -361,13 +388,13 @@ def warm_up(backend: SelfTestBackend, position: int, gpu_index: int, inputs: Sel
             if case.dtype_name in SKIPPABLE_DTYPES and is_unsupported_dtype(error, backend, position):
                 leave_dtype_out(result, gpu_index, case.dtype_name, first_line(str(error)))
                 continue
-            result.failures.append(kernel_failure(gpu_index, kernel))
+            fail_with_device_error(result, gpu_index, kernel, error)
             return
     try:
         backend.prepare_model(position, inputs.model)
         backend.warm_up_forward(position, inputs.tokens)
-    except Exception:  # noqa: BLE001 - as above
-        result.failures.append(kernel_failure(gpu_index, FORWARD_KERNEL))
+    except Exception as error:  # noqa: BLE001 - as above
+        fail_with_device_error(result, gpu_index, FORWARD_KERNEL, error)
 
 
 def largest_case_per_dtype(cases: list[MatmulCase]) -> list[MatmulCase]:
@@ -425,8 +452,8 @@ def run_matmul_check(
     try:
         first, first_seconds = backend.matmul(position, case.left, case.right)
         second, second_seconds = backend.matmul(position, case.left, case.right)
-    except Exception:  # noqa: BLE001 - every device failure is a verdict
-        result.failures.append(kernel_failure(gpu_index, matmul_kernel(case)))
+    except Exception as error:  # noqa: BLE001 - every device failure is a verdict
+        fail_with_device_error(result, gpu_index, matmul_kernel(case), error)
         return False
     result.gpu_seconds += first_seconds + second_seconds
     error = relative_error(first, case.reference)
@@ -444,8 +471,8 @@ def run_forward_check(
 ) -> bool:
     try:
         logits, seconds = backend.forward(position, inputs.tokens)
-    except Exception:  # noqa: BLE001 - every device failure is a verdict
-        result.failures.append(kernel_failure(gpu_index, FORWARD_KERNEL))
+    except Exception as error:  # noqa: BLE001 - every device failure is a verdict
+        fail_with_device_error(result, gpu_index, FORWARD_KERNEL, error)
         return False
     result.gpu_seconds += seconds
     error = relative_error(logits, inputs.reference_logits)
@@ -486,6 +513,15 @@ def matmul_kernel(case: MatmulCase) -> str:
 
 
 # ---- Verdicts ----
+
+
+def fail_with_device_error(result: GpuResult, gpu_index: int, kernel: str, error: Exception) -> None:
+    """The GPU's RRS-H1002, which names only the work; the exception goes to stderr.log, whole. Its text can hold
+    paths, so it never reaches a record. The support bundle keeps the traceback's frame lines and the exception's
+    type from it (contracts 6.7 text rule 6)."""
+    print(f"GPU {gpu_index}: {kernel} raised:", file=sys.stderr)
+    print_traceback(error)
+    result.failures.append(kernel_failure(gpu_index, kernel))
 
 
 def kernel_failure(gpu_index: int, kernel: str) -> dict:

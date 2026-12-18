@@ -23,6 +23,7 @@ from rastai_proto.node.v1.jobs_pb2 import JobKind, JobSpec
 
 from rastai_worker.diagnostics import JobEntry
 from rastai_worker.errors import WorkerError
+from rastai_worker.job_file import WorkerLaunch
 
 # Python job kind (contracts 9.1) -> its entry (python layout 7.4). "plugin_module" runs in plugin mode
 # (plugin_module.py) instead.
@@ -39,8 +40,8 @@ JOB_ENTRIES = {
     "doctor_selftest": "rastai_worker.jobs.doctor_selftest:run_job",
 }
 # Kinds whose module also refuses a launch before the event log opens (exit 2, nothing written): kind -> the
-# `<module>:<function>` that takes the JobSpec and raises RRS-J2001. The doctor self-test refuses arguments and
-# HSA_OVERRIDE_GFX_VERSION this way (contracts 4.4).
+# `<module>:<function>` that takes the WorkerLaunch and raises RRS-J2001. The doctor self-test refuses arguments,
+# HSA_OVERRIDE_GFX_VERSION and a launch for a job its run log already ended this way (contracts 4.4).
 LAUNCH_CHECKS = {
     "doctor_selftest": "rastai_worker.jobs.doctor_selftest:check_launch",
 }
@@ -89,15 +90,16 @@ def find_job_entry(job_spec: JobSpec) -> JobEntry:
     return entry
 
 
-def run_launch_check(job_spec: JobSpec) -> None:
-    """The kind's own refusals of a launch (LAUNCH_CHECKS), run after find_job_entry imported its module. A kind
-    without one has nothing to check."""
+def run_launch_check(launch: WorkerLaunch) -> None:
+    """The kind's own refusals of a launch (LAUNCH_CHECKS), run after find_job_entry imported its module and before
+    the event log opens. A kind without one has nothing to check."""
+    job_spec = launch.job_spec
     name = LAUNCH_CHECKS.get(job_kind_name(job_spec))
     if name is None:
         return
     module_name, function_name = split_entry_name(job_spec, name)
     check = getattr(importlib.import_module(module_name), function_name)
-    check(job_spec)
+    check(launch)
 
 
 def split_entry_name(job_spec: JobSpec, name: str) -> tuple[str, str]:

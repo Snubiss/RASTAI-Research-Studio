@@ -52,7 +52,7 @@ def run_job_process(job_file: Path) -> int:
     try:
         launch = read_job_file(job_file)
         entry = find_job_entry(launch.job_spec)
-        run_launch_check(launch.job_spec)
+        run_launch_check(launch)
         check_vram_leases(launch)
     except WorkerError as error:
         return report_start_failure(error, EXIT_BAD_LAUNCH)

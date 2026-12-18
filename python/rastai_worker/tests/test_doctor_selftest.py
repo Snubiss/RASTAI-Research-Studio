@@ -10,6 +10,7 @@ launches, the verdicts it applies) is Rust and isn't tested here.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,7 +23,7 @@ from rastai_proto.common.v1.states_pb2 import RunState
 from rastai_worker.diagnostics import run_entry_with_diagnostics
 from rastai_worker.errors import WorkerError
 from rastai_worker.event_log import EventLogWriter, read_log_records
-from rastai_worker.event_payloads import encode_message, job_spec_from_dict
+from rastai_worker.event_payloads import encode_message
 from rastai_worker.exit_codes import EXIT_BAD_LAUNCH, EXIT_OK, EXIT_PREEMPTED
 from rastai_worker.job_events import WorkerJobEvents
 from rastai_worker.job_file import read_job_file
@@ -69,6 +70,11 @@ FIXTURE_CONFIG = Path("models/gemma3/config.json")
 CONTRACTS_FILE = Path("docs/architecture/contracts.md")
 # A torch error that isn't about a missing dtype.
 OTHER_DEVICE_ERROR = "CUDA error: an illegal memory access was encountered"
+# Another job of the same run, for the follow-up and final-state rules, which read only this job's records.
+OTHER_JOB_ID = "job_01JA2B3C4D5E6F7G8H9J0K1M2C"
+# Contracts 6.7 text rule 6: the frame lines the support bundle keeps from stderr.log.
+FRAME_LINE = re.compile(r'^  File "[^"]*", line [0-9]+, in ([A-Za-z_][A-Za-z0-9_]*|<module>|<lambda>)$')
+TRACEBACK_HEADER = "Traceback (most recent call last):"
 # Guards against a hang, not a slow machine.
 PROCESS_TIMEOUT_SECONDS = 600.0
 
@@ -117,6 +123,8 @@ class FakeGpu:
         self.forward_seconds = FAST_SECONDS
         # Wall time each timed matmul takes, which isn't device time.
         self.matmul_wall_seconds = 0.0
+        # dtype name -> every result of that dtype is multiplied by this.
+        self.matmul_scale: dict[str, float] = {}
         self.forward_offset = 0.0
         self.forward_crash: Exception | None = None
         self.matmul_result: torch.Tensor | None = None
@@ -126,19 +134,28 @@ class FakeGpu:
 class FakeBackend(SelfTestBackend):
     """The GPUs as a list of FakeGpu; position i is the i-th."""
 
-    def __init__(self, gpus: list[FakeGpu], on_matmul=None) -> None:
+    def __init__(self, gpus: list[FakeGpu], on_matmul=None, events: "RecordingEvents | None" = None) -> None:
         self.gpus = gpus
         self.models: dict[int, object] = {}
         self.released: list[int] = []
         self.on_matmul = on_matmul
+        # With events: how many begun records they held at each position's first device call.
+        self.events = events
+        self.begun_at_first_call: dict[int, int] = {}
+
+    def note_device_call(self, position: int) -> None:
+        if self.events is not None and position not in self.begun_at_first_call:
+            self.begun_at_first_call[position] = len(self.events.payloads(GPU_SELF_TEST_BEGUN))
 
     def device_count(self) -> int:
         return len(self.gpus)
 
     def dtype_supported(self, position: int, dtype: torch.dtype) -> bool:
+        self.note_device_call(position)
         return dtype_label(dtype) not in self.gpus[position].unsupported
 
     def warm_up_matmul(self, position: int, left: torch.Tensor, right: torch.Tensor) -> None:
+        self.note_device_call(position)
         gpu = self.gpus[position]
         gpu.calls.append(f"warm_up {dtype_label(left.dtype)} {left.shape[0]}")
         error = gpu.warm_up_errors.get(dtype_label(left.dtype))
@@ -157,7 +174,7 @@ class FakeBackend(SelfTestBackend):
         if gpu.matmul_wall_seconds:
             time.sleep(gpu.matmul_wall_seconds)
         result = left.double() @ right.double()
-        result = result + gpu.matmul_offset.get(name, 0.0)
+        result = result * gpu.matmul_scale.get(name, 1.0) + gpu.matmul_offset.get(name, 0.0)
         if gpu.repeat_differs == name and gpu.calls.count(f"matmul {name} {size}") % 2 == 0:
             result = torch.nextafter(result, result + 1)
         if gpu.matmul_result is not None:
@@ -330,6 +347,45 @@ def test_an_error_just_over_the_tolerance_fails_and_just_under_passes(tmp_path: 
     assert verdict_code(events.verdicts()[0]) == RRS_H1001
 
 
+def test_a_forward_error_just_over_its_tolerance_fails_and_just_under_passes(tmp_path: Path) -> None:
+    """The forward's tolerance is float32's (1e-4), not bf16's: offsets of 1e-3 and 1e-5 of max|ref logits|."""
+    plan = SelfTestPlan(matrix_sizes=(8,))
+    logits_max = doctor_selftest.make_inputs(plan).reference_logits.abs().max().item()
+    under = FakeGpu()
+    under.forward_offset = 1e-5 * logits_max
+    events, _backend = run_fake(tmp_path / "under", [under], [0], plan)
+    assert events.verdicts()[0]["usable"]
+    over = FakeGpu()
+    over.forward_offset = 1e-3 * logits_max
+    events, _backend = run_fake(tmp_path / "over", [over], [0], plan)
+    verdict = events.verdicts()[0]
+    assert verdict_code(verdict) == RRS_H1001
+    assert "(forward)" in verdict["diagnostic"]["message"]
+
+
+def test_the_relative_error_is_over_max_abs_reference(tmp_path: Path) -> None:
+    """C = 2 x ref: max|C - ref| / max|ref| is exactly 1 (over max|C| it would be 0.5)."""
+    doubled = FakeGpu()
+    doubled.matmul_scale["float32"] = 2.0
+    events, _backend = run_fake(tmp_path, [doubled], [0], SelfTestPlan(matrix_sizes=(8,)))
+    values = events.payloads(RUN_METRICS)[0]["values"]
+    assert values["self_test.matmul_relative_error.float32.8"] == 1.0
+    assert values["self_test.matmul_relative_error.float16.8"] == 0.0
+
+
+def test_each_reference_is_the_float64_product_of_the_cast_inputs() -> None:
+    """The reference is computed in float64 from the inputs as cast to the dtype; a float32 product differs in the
+    last bits, which the exact equality sees."""
+    cases = doctor_selftest.make_matmul_cases((8, 16))
+    assert [(case.dtype_name, case.size) for case in cases] == [
+        (name, size) for name in TOLERANCE_BY_DTYPE for size in (8, 16)
+    ]
+    for case in cases:
+        assert case.left.dtype == getattr(torch, case.dtype_name)
+        assert case.reference.dtype == torch.float64
+        assert torch.equal(case.reference, case.left.double() @ case.right.double())
+
+
 def test_a_repeat_that_differs_fails_with_h1001(tmp_path: Path) -> None:
     flaky = FakeGpu()
     flaky.repeat_differs = "float16"
@@ -438,6 +494,16 @@ def test_over_budget_wins_over_a_wrong_result(tmp_path: Path) -> None:
     assert verdict_code(events.verdicts()[0]) == RRS_H1003
 
 
+def test_a_forward_that_takes_the_gpu_over_its_share_fails_with_h1003(tmp_path: Path) -> None:
+    """The matmuls fit the 20 s share; the forward alone takes 25 s."""
+    slow_forward = FakeGpu()
+    slow_forward.forward_seconds = 25.0
+    events, _backend = run_fake(tmp_path, [slow_forward], [0])
+    verdict = events.verdicts()[0]
+    assert verdict_code(verdict) == RRS_H1003
+    assert verdict["diagnostic"]["message"] == "The self-test on GPU 0 took longer than 20.0 seconds."
+
+
 # ---- A dtype the GPU can't run ----
 
 
@@ -520,6 +586,63 @@ def test_the_event_order_of_a_first_launch(tmp_path: Path) -> None:
     assert list(started.gpu_indices) == [0, 1]
     assert started.fingerprint.deterministic
     assert started.fingerprint.seed == SELF_TEST_SEED
+
+
+def test_each_gpus_begun_record_comes_before_its_first_device_call(tmp_path: Path) -> None:
+    """The node's 60 s watchdog for a GPU starts at its begun record, so the record must be written before the
+    warm-up touches the device: a hang there then blames that GPU."""
+    events = RecordingEvents()
+    backend = FakeBackend([FakeGpu(), FakeGpu()], events=events)
+    run_self_test(write_launch(tmp_path, [0, 1]), events, JobControl(), backend, SMALL_PLAN)
+    assert backend.begun_at_first_call == {0: 1, 1: 2}
+
+
+def test_another_jobs_started_record_does_not_make_a_follow_up(tmp_path: Path) -> None:
+    """Only this job's records count: another job's started record and final state in the same log change nothing,
+    so this launch is a first launch with the whole share."""
+    launch = write_launch(tmp_path, [0])
+    write_other_jobs_records(launch)
+    check_launch(launch)
+    slow = FakeGpu()
+    slow.matmul_seconds = 3.5
+    events = RecordingEvents()
+    run_self_test(launch, events, JobControl(), FakeBackend([slow]), SMALL_PLAN)
+    assert events.types()[:3] == [RUN_STATE_CHANGED, SELF_TEST_STARTED, RUN_STATE_CHANGED]
+    # The share is 20 s for this launch's one GPU, not 20 / 3 s from the other job's three.
+    message = events.verdicts()[0]["diagnostic"]["message"]
+    assert message == "The self-test on GPU 0 took longer than 20.0 seconds."
+
+
+def write_other_jobs_records(launch) -> None:
+    log = EventLogWriter(launch.event_log_path, RUN_ID, OTHER_JOB_ID)
+    events = WorkerJobEvents(log, LiveStream(), JobControl(), OTHER_JOB_ID)
+    events.emit_durable(SELF_TEST_STARTED, {"gpu_indices": [0, 1, 2]})
+    events.emit_durable(RUN_STATE_CHANGED, {"run_state": "RUN_STATE_COMPLETED"})
+    log.close()
+
+
+@pytest.mark.parametrize("final_state", ["RUN_STATE_COMPLETED", "RUN_STATE_CANCELLED", "RUN_STATE_FAILED"])
+def test_a_launch_after_a_final_state_is_refused_with_j2001(tmp_path: Path, final_state: str) -> None:
+    launch = write_launch(tmp_path, [0])
+    log = EventLogWriter(launch.event_log_path, RUN_ID, JOB_ID)
+    events = WorkerJobEvents(log, LiveStream(), JobControl(), JOB_ID)
+    events.emit_durable(RUN_STATE_CHANGED, {"run_state": "RUN_STATE_PREPARING"})
+    events.emit_durable(RUN_STATE_CHANGED, {"run_state": final_state})
+    log.close()
+    with pytest.raises(WorkerError) as raised:
+        check_launch(launch)
+    assert raised.value.code == RRS_J2001
+    assert final_state in raised.value.message
+
+
+def test_a_follow_up_without_a_final_state_is_not_refused(tmp_path: Path) -> None:
+    """A killed launch leaves the started record and some verdicts but no final state: the next launch goes on."""
+    first = write_launch(tmp_path, [0, 1])
+    log = EventLogWriter(first.event_log_path, RUN_ID, JOB_ID)
+    events = WorkerJobEvents(log, LiveStream(), JobControl(), JOB_ID)
+    run_self_test(first, events, JobControl(), FakeBackend([FakeGpu()]), SMALL_PLAN)
+    log.close()
+    check_launch(write_launch(tmp_path, [1]))
 
 
 def test_a_failed_gpu_is_a_verdict_not_a_failed_job(tmp_path: Path) -> None:
@@ -612,6 +735,8 @@ def test_gpus_are_tested_in_the_launchs_order_at_their_visible_position(tmp_path
 
 
 def test_no_secret_or_path_reaches_a_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Records only: the crash text goes to stderr.log (the next test), which the node keeps and the support bundle
+    reduces to frame lines and exception types."""
     monkeypatch.setenv("RASTAI_JOB_TOKEN", SECRET)
     crashing = FakeGpu()
     crashing.crash_at = ("float32", 16)
@@ -622,6 +747,32 @@ def test_no_secret_or_path_reaches_a_record(tmp_path: Path, monkeypatch: pytest.
     assert SECRET.encode() not in everything
     assert b"/home/someone" not in everything
     assert str(tmp_path).encode() not in everything
+
+
+@pytest.mark.parametrize("where", ["warm_up", "matmul", "forward"])
+def test_a_device_error_goes_to_stderr_with_its_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture, where: str
+) -> None:
+    """The verdict names only the work; stderr.log gets which GPU and work, then the traceback. What the bundle keeps
+    of it (contracts 6.7 rule 6) still says something: the header, frame lines and the exception's type."""
+    gpu = FakeGpu()
+    if where == "warm_up":
+        gpu.warm_up_errors["float16"] = RuntimeError(OTHER_DEVICE_ERROR)
+        work = "a float16 16 × 16 matmul"
+    elif where == "matmul":
+        gpu.crash_at = ("float32", 16)
+        work = "a float32 16 × 16 matmul"
+    else:
+        gpu.forward_crash = RuntimeError(OTHER_DEVICE_ERROR)
+        work = "the model forward pass"
+    events, _backend = run_fake(tmp_path, [gpu], [0])
+    assert verdict_code(events.verdicts()[0]) == RRS_H1002
+    lines = capsys.readouterr().err.splitlines()
+    start = lines.index(f"GPU 0: {work} raised:")
+    assert lines[start + 1] == TRACEBACK_HEADER
+    assert any(FRAME_LINE.match(line) for line in lines[start + 2 :])
+    exception_lines = [line for line in lines[start + 2 :] if line.startswith("RuntimeError: ")]
+    assert len(exception_lines) == 1
 
 
 # ---- The CPU path, the real backend and the launch checks ----
@@ -666,18 +817,18 @@ def test_the_real_backend_on_the_cpu_passes(tmp_path: Path) -> None:
 def test_arguments_are_refused_with_j2001(tmp_path: Path) -> None:
     launch = write_launch(tmp_path, [0], arguments_json='{"sizes": [64]}')
     with pytest.raises(WorkerError) as raised:
-        check_launch(launch.job_spec)
+        check_launch(launch)
     assert raised.value.code == RRS_J2001
 
 
-def test_hsa_override_is_refused_with_j2001(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hsa_override_is_refused_with_j2001(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(HSA_OVERRIDE_VARIABLE, "10.3.0")
-    job_spec = job_spec_from_dict({"job_id": JOB_ID, "run_id": RUN_ID, "kind": JOB_KIND})
+    launch = write_launch(tmp_path, [0])
     with pytest.raises(WorkerError) as raised:
-        check_launch(job_spec)
+        check_launch(launch)
     assert raised.value.code == RRS_J2001
     monkeypatch.delenv(HSA_OVERRIDE_VARIABLE)
-    check_launch(job_spec)
+    check_launch(launch)
 
 
 def test_the_determinism_settings_are_applied(tmp_path: Path) -> None:
@@ -756,3 +907,17 @@ def test_a_refused_launch_exits_2_before_the_log(
     assert finished.returncode == EXIT_BAD_LAUNCH, finished.stderr
     assert finished.stderr.strip().splitlines()[-1].startswith(f"{RRS_J2001}: ")
     assert not launch.event_log_path.exists()
+
+
+@pytest.mark.posix_only
+def test_a_launch_after_the_jobs_end_exits_2_and_writes_nothing(tmp_path: Path) -> None:
+    """A last launch that completed, then one more launch (contracts 4.4: never after a final state): the worker
+    refuses it before the log opens, and the log keeps its bytes."""
+    launch = write_launch(tmp_path, [0])
+    exit_code, _records = run_under_edge(launch, FakeBackend([FakeGpu()]))
+    assert exit_code == EXIT_OK
+    log_bytes = launch.event_log_path.read_bytes()
+    finished = run_worker_process(write_launch(tmp_path, []), {})
+    assert finished.returncode == EXIT_BAD_LAUNCH, finished.stderr
+    assert finished.stderr.strip().splitlines()[-1].startswith(f"{RRS_J2001}: ")
+    assert launch.event_log_path.read_bytes() == log_bytes
