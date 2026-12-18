@@ -154,6 +154,11 @@
  */
 
 /**
+ * identity: its one input, unchanged, under its own node and observation point.
+ * @typedef {object} IdentityAttributes
+ */
+
+/**
  * unembed: [..., hidden_size] to [..., vocab_size], the logits.
  * @typedef {object} UnembedAttributes
  * @property {number} hidden_size Size of its input's last axis.

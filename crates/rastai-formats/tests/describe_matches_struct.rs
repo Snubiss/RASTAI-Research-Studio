@@ -43,8 +43,8 @@ use rastai_formats::documents::model::{
 use rastai_formats::documents::model_ops::{
     ActivationAttributes, ActivationFunction, AttentionAttributes, AttentionVariant, ClassifierHeadAttributes,
     ConcatAttributes, Conv1dAttributes, DropoutAttributes, EmbeddingAttributes, FeedForwardAttributes,
-    FeedForwardVariant, LayerNormAttributes, LinearAttributes, PoolAttributes, PoolMode, ResidualAddAttributes,
-    RmsNormAttributes, RopeScaling, RopeSettings, UnembedAttributes,
+    FeedForwardVariant, IdentityAttributes, LayerNormAttributes, LinearAttributes, PoolAttributes, PoolMode,
+    ResidualAddAttributes, RmsNormAttributes, RopeScaling, RopeSettings, UnembedAttributes,
 };
 use rastai_formats::documents::plugin_manifest::{
     CommandContribution, EventHandlerContribution, PanelContribution, PanelPlacement, PluginCommandKind,
@@ -175,9 +175,9 @@ fn a_header_with_only_required_fields_still_writes_every_key() {
     assert_eq!(written["license"], Value::String(String::new()));
 }
 
-// A command that takes nothing (`system.status`) has arguments with no fields, and so does residual_add, which takes
-// no attributes: its empty type makes an attribute on it an unknown field. Every other type has some.
-const OP_TYPES_WITH_NO_FIELDS: &[&str] = &["ResidualAddAttributes"];
+// A command that takes nothing (`system.status`) has arguments with no fields, and so do residual_add and identity,
+// which take no attributes: an empty type makes an attribute on them an unknown field. Every other type has some.
+const OP_TYPES_WITH_NO_FIELDS: &[&str] = &["ResidualAddAttributes", "IdentityAttributes"];
 
 #[test]
 fn every_registered_description_has_fields() {
@@ -973,6 +973,7 @@ fn every_decoder_op_attributes_type_matches_its_description() {
     };
     assert_description_matches(&feed_forward, "FeedForwardAttributes");
     assert_description_matches(&ResidualAddAttributes {}, "ResidualAddAttributes");
+    assert_description_matches(&IdentityAttributes {}, "IdentityAttributes");
     let unembed = UnembedAttributes {
         hidden_size: 1152,
         vocab_size: 262144,
