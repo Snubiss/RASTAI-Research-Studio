@@ -1,8 +1,10 @@
 """The normalizations over the last axis: RMSNorm (op `rms_norm`) and LayerNorm (op `layer_norm`), contracts 5.3.
 
-RMSNorm computes in float32 and multiplies by the scale before it casts back down. Casting first loses precision in
-bf16, and the Gemma 3 parity of spike 01 depends on this order (layout python.md 2.8). The `scale_offset` form adds
-the learned scale to one, which is how Gemma 3 stores it.
+RMSNorm normalizes in float32. By default it multiplies by the scale before it casts back down: casting first loses
+precision in bf16, and the Gemma 3 parity of spike 01 depends on this order (layout python.md 2.8). With
+`scale_after_cast` it casts the normalized values down first and multiplies by the scale in the input's dtype, the
+order Llama was trained with (transformers' `LlamaRMSNorm`), so its bf16 logits match bit for bit. The `scale_offset`
+form adds the learned scale to one, which is how Gemma 3 stores it.
 """
 
 import torch
@@ -16,6 +18,7 @@ from rastai_models.forward_context import ForwardContext
 DEFAULT_RMS_EPSILON = 1e-6
 DEFAULT_LAYER_EPSILON = 1e-5
 DEFAULT_SCALE_OFFSET = False
+DEFAULT_SCALE_AFTER_CAST = False
 DEFAULT_LAYER_BIAS = True
 
 
@@ -27,6 +30,7 @@ class RmsNorm(OpModule):
         parsed = rms_norm_attributes_from_json(attributes)
         self.epsilon = DEFAULT_RMS_EPSILON if parsed.epsilon is None else parsed.epsilon
         self.scale_offset = DEFAULT_SCALE_OFFSET if parsed.scale_offset is None else parsed.scale_offset
+        self.scale_after_cast = DEFAULT_SCALE_AFTER_CAST if parsed.scale_after_cast is None else parsed.scale_after_cast
         self.weight = new_parameter((parsed.size,), device, dtype)
 
     def forward(self, values: torch.Tensor, context: ForwardContext | None = None) -> torch.Tensor:
@@ -38,7 +42,10 @@ class RmsNorm(OpModule):
         scale = self.weight.float()
         if self.scale_offset:
             scale = 1.0 + scale
-        # Multiply before casting down, as the reference does.
+        if self.scale_after_cast:
+            # Llama's order: cast down, then multiply in the input's dtype.
+            return normalized.type_as(values) * scale.type_as(values)
+        # Gemma 3's order: multiply in float32, then cast down once.
         return (normalized * scale).type_as(values)
 
     def init_parameters(self, generator: torch.Generator) -> None:

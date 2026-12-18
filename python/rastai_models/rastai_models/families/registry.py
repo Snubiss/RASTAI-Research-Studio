@@ -6,8 +6,9 @@ family that claims a config's `model_type` builds it; at most one should, and te
 
 from rastai_models.families.family import Family
 from rastai_models.families.gemma3 import Gemma3Family
+from rastai_models.families.llama import LlamaFamily
 
-FAMILIES: list[Family] = [Gemma3Family()]
+FAMILIES: list[Family] = [Gemma3Family(), LlamaFamily()]
 
 
 def find_family(config: dict) -> Family | None:

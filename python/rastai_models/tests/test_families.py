@@ -16,6 +16,7 @@ import json
 import math
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,8 @@ from rastai_models import (
 )
 
 GEMMA3_FIXTURES = Path("models/gemma3")
+LLAMA2_FIXTURES = Path("models/llama/llama2")
+LLAMA3_2_FIXTURES = Path("models/llama/llama3_2")
 CONFIG_FILE = "config.json"
 COUNTS_FILE = "expected_counts.json"
 SEED = 62
@@ -87,6 +90,7 @@ HF_TOP_LEVEL_TENSORS = ("model.embed_tokens.weight", "model.norm.weight")
 # Mutation testing of config.json (contracts 12.5, ADR-0037).
 CONFIG_MUTATIONS = 400
 MUTATION_SEED_PREFIX = "rastai_models.gemma3_config_mutations"
+LLAMA_MUTATION_SEED_PREFIX = "rastai_models.llama_config_mutations"
 MAX_EDITS_PER_MUTATION = 3
 MAX_SECONDS_PER_BUILD = 5.0
 # A built spec with at most this many parameters also runs one token on the CPU; a bigger one (a mutated size far
@@ -96,13 +100,44 @@ MAX_RUN_PARAMETERS = 2_000_000
 MAX_MESSAGE_CHARACTERS = 300
 INTERESTING_BYTES = (b"{", b"}", b"[", b"]", b'"', b",", b":", b"null", b"-", b"0", b"1e999", b"\xff", b"NaN")
 INTERESTING_VALUES = (None, True, False, 0, -1, 1, 2, 1.5, 2**31, 10**400, "", "linear", [], {}, [1], {"factor": 0})
+GEMMA3_EXTRA_KEYS = ("layer_types", "tie_word_embeddings")
+# Llama's own awkward values: the activation and scaling names it accepts, and llama3 rope_scaling objects with one
+# field broken, so the mutations reach the scaling reader and the band check as well as the top-level fields.
+LLAMA3_SCALING = {
+    "factor": 32.0,
+    "high_freq_factor": 4.0,
+    "low_freq_factor": 1.0,
+    "original_max_position_embeddings": 8192,
+    "rope_type": "llama3",
+}
+LLAMA_INTERESTING_VALUES = INTERESTING_VALUES + (
+    "silu",
+    "llama3",
+    {"rope_type": "default"},
+    dict(LLAMA3_SCALING, low_freq_factor=4.0),
+    dict(LLAMA3_SCALING, high_freq_factor=1e-12),
+    dict(LLAMA3_SCALING, factor=1e-12),
+    dict(LLAMA3_SCALING, factor=2**31 - 1),
+    dict(LLAMA3_SCALING, original_max_position_embeddings=2**31 - 1),
+    dict(LLAMA3_SCALING, low_freq_factor=1e-12, high_freq_factor=2**31 - 1),
+    dict(LLAMA3_SCALING, low_freq_factor=1e-6, high_freq_factor=1e6),
+    dict(LLAMA3_SCALING, factor=1.0),
+    dict(LLAMA3_SCALING, rope_type="yarn"),
+)
+LLAMA_EXTRA_KEYS = (
+    "head_dim",
+    "num_key_value_heads",
+    "tie_word_embeddings",
+    "rope_parameters",
+    "partial_rotary_factor",
+)
 
 
 # ---- shared helpers ----
 
 
-def tiny_config(fixtures_folder: Path) -> dict:
-    return json.loads((fixtures_folder / GEMMA3_FIXTURES / CONFIG_FILE).read_text(encoding="utf-8"))
+def tiny_config(fixtures_folder: Path, fixtures: Path = GEMMA3_FIXTURES) -> dict:
+    return json.loads((fixtures_folder / fixtures / CONFIG_FILE).read_text(encoding="utf-8"))
 
 
 def changed_config(fixtures_folder: Path, **changes) -> dict:
@@ -269,7 +304,9 @@ def test_find_family_picks_gemma3_for_the_tiny_config(fixtures_folder) -> None:
     assert family.name == "gemma3"
 
 
-@pytest.mark.parametrize("model_type", ["llama", "gemma2", "Gemma3_text", "", None, 3, ["gemma3_text"]])
+@pytest.mark.parametrize(
+    "model_type", ["mistral", "llama4_text", "gemma2", "Llama", "Gemma3_text", "", None, 3, ["gemma3_text"]]
+)
 def test_no_family_claims_an_unknown_model_type(fixtures_folder, model_type) -> None:
     config = changed_config(fixtures_folder, model_type=model_type)
     assert find_family(config) is None
@@ -288,7 +325,7 @@ def test_no_two_families_claim_one_model_type() -> None:
 
 
 def test_load_model_refuses_a_folder_no_family_claims(tmp_path, fixtures_folder) -> None:
-    config = changed_config(fixtures_folder, model_type="llama")
+    config = changed_config(fixtures_folder, model_type="mistral")
     write_model_folder(tmp_path, config, {"model.norm.weight": torch.ones(4)}, ONE_SHARD_BYTES)
     with pytest.raises(ModelError) as raised:
         load_model(tmp_path, "cpu", torch.float32)
@@ -821,23 +858,36 @@ def mutate_bytes(original: bytes, rng: random.Random) -> bytes:
     return bytes(data)
 
 
-def mutate_values(config: dict, rng: random.Random) -> dict:
+@dataclass(frozen=True)
+class MutationPlan:
+    """What one family's config is mutated with: the seed prefix, the awkward values and the keys a config may lack."""
+
+    seed_prefix: str
+    interesting_values: tuple
+    extra_keys: tuple[str, ...]
+
+
+GEMMA3_MUTATIONS = MutationPlan(MUTATION_SEED_PREFIX, INTERESTING_VALUES, GEMMA3_EXTRA_KEYS)
+LLAMA_MUTATIONS = MutationPlan(LLAMA_MUTATION_SEED_PREFIX, LLAMA_INTERESTING_VALUES, LLAMA_EXTRA_KEYS)
+
+
+def mutate_values(config: dict, rng: random.Random, plan: MutationPlan) -> dict:
     """The config with a few fields set to an awkward JSON value or removed: past the JSON reader, into the fields."""
     mutated = dict(config)
     for _ in range(rng.randint(1, MAX_EDITS_PER_MUTATION)):
-        key = rng.choice(sorted(mutated) + ["layer_types", "tie_word_embeddings"])
+        key = rng.choice(sorted(mutated) + list(plan.extra_keys))
         if rng.random() < 0.2:
             mutated.pop(key, None)
         else:
-            mutated[key] = rng.choice(INTERESTING_VALUES)
+            mutated[key] = rng.choice(plan.interesting_values)
     return mutated
 
 
-def mutated_config_bytes(original: dict, mutation_index: int) -> bytes:
-    rng = random.Random(f"{MUTATION_SEED_PREFIX}:{mutation_index}")
+def mutated_config_bytes(original: dict, mutation_index: int, plan: MutationPlan) -> bytes:
+    rng = random.Random(f"{plan.seed_prefix}:{mutation_index}")
     if rng.random() < 0.5:
         return mutate_bytes(json.dumps(original).encode("utf-8"), rng)
-    return json.dumps(mutate_values(original, rng)).encode("utf-8")
+    return json.dumps(mutate_values(original, rng, plan)).encode("utf-8")
 
 
 def run_one_token(spec) -> bool:
@@ -856,15 +906,19 @@ def run_one_token(spec) -> bool:
 
 
 @pytest.mark.fuzz
-def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder) -> None:
-    """Every damaged config.json is either refused with RRS-M1001, RRS-M1004 or RRS-M1005, or builds a spec that
-    compiles on the meta device and, when it has at most MAX_RUN_PARAMETERS parameters, compiles on the CPU and runs
-    one token to finite logits. Nothing else escapes and nothing hangs."""
-    original = tiny_config(fixtures_folder)
+@pytest.mark.parametrize(
+    ("fixtures", "plan"),
+    [(GEMMA3_FIXTURES, GEMMA3_MUTATIONS), (LLAMA2_FIXTURES, LLAMA_MUTATIONS), (LLAMA3_2_FIXTURES, LLAMA_MUTATIONS)],
+)
+def test_mutated_configs_give_a_spec_or_a_config_error(tmp_path, fixtures_folder, fixtures, plan) -> None:
+    """Every damaged config.json of each tiny config is either refused with RRS-M1001, RRS-M1004 or RRS-M1005, or
+    builds a spec that compiles on the meta device and, when it has at most MAX_RUN_PARAMETERS parameters, compiles
+    on the CPU and runs one token to finite logits. Nothing else escapes and nothing hangs."""
+    original = tiny_config(fixtures_folder, fixtures)
     outcomes = {"built": 0, NO_FAMILY_CODE: 0, CONFIG_UNREADABLE_CODE: 0, UNSUPPORTED_CODE: 0}
     run_count = 0
     for mutation_index in range(CONFIG_MUTATIONS):
-        (tmp_path / CONFIG_FILE).write_bytes(mutated_config_bytes(original, mutation_index))
+        (tmp_path / CONFIG_FILE).write_bytes(mutated_config_bytes(original, mutation_index, plan))
         started = time.monotonic()
         try:
             config = read_model_config(tmp_path)

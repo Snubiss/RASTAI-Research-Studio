@@ -414,6 +414,32 @@ def test_bfloat16_rms_norm_multiplies_by_the_scale_before_it_casts_down() -> Non
     assert torch.equal(module(values), expected)
 
 
+@pytest.mark.parametrize("scale_offset", [False, True], ids=["plain", "offset"])
+def test_bfloat16_rms_norm_with_scale_after_cast_casts_down_before_it_multiplies(scale_offset: bool) -> None:
+    """Llama's order: the normalized values are rounded to bf16, then multiplied by the scale (one plus the weight
+    with an offset) in bf16. The result differs from the default order's somewhere in the tensor."""
+    attributes = {"size": HIDDEN_SIZE, "scale_offset": scale_offset}
+    after_cast = RmsNorm(dict(attributes, scale_after_cast=True), "cpu", torch.bfloat16)
+    default_order = RmsNorm(attributes, "cpu", torch.bfloat16)
+    weight = random_tensor((HIDDEN_SIZE,), SEED).to(torch.bfloat16)
+    after_cast.weight.data = weight.clone()
+    default_order.weight.data = weight.clone()
+    values = (sample_hidden() * 3.0).to(torch.bfloat16)
+    values_32 = values.float()
+    normalized = (values_32 * torch.rsqrt(values_32.pow(2).mean(-1, keepdim=True) + RMS_EPSILON)).to(torch.bfloat16)
+    scale = (1.0 + weight.float()).to(torch.bfloat16) if scale_offset else weight
+    assert torch.equal(after_cast(values), normalized * scale)
+    assert not torch.equal(after_cast(values), default_order(values))
+
+
+def test_the_two_rms_norm_orders_agree_in_float32() -> None:
+    after_cast = RmsNorm({"size": HIDDEN_SIZE, "scale_after_cast": True}, "cpu", torch.float32)
+    default_order = RmsNorm({"size": HIDDEN_SIZE}, "cpu", torch.float32)
+    after_cast.weight.data = random_tensor((HIDDEN_SIZE,), SEED)
+    default_order.weight.data = after_cast.weight.data.clone()
+    assert torch.equal(after_cast(sample_hidden()), default_order(sample_hidden()))
+
+
 def test_layer_norm_equals_the_reference() -> None:
     module = LayerNorm({"size": HIDDEN_SIZE}, "cpu", torch.float32)
     module.init_parameters(torch.Generator().manual_seed(SEED))
