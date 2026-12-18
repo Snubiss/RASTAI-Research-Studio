@@ -131,7 +131,8 @@ pub struct JobInfo {
     pub last_error: ::core::option::Option<super::super::common::v1::Diagnostic>,
     /// A download job's outcome once it has ended (contracts 4.4, "The node-native download job"): the download.finished
     /// payload, carried in every heartbeat like the job's state, from which the daemon writes download.finished. Unset
-    /// for every other kind, and for a download job that ended before it began.
+    /// for every other kind, for a download job that ended before it began, and for one that ended with its node
+    /// (RRS-J3007).
     #[prost(message, optional, tag="10")]
     pub download_finished: ::core::option::Option<super::super::events::v1::DownloadFinished>,
 }

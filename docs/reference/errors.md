@@ -2225,6 +2225,15 @@ Source: `catalog/errors/RRS-J.json`.
 - **In plain words:** This task is already running, so Rastai didn't start a second copy of it.
 - **Fix:** Wait for the running copy to finish, or cancel it, then try again.
 
+<a id="rrs-j3007"></a>
+
+### RRS-J3007: Job ran inside the node and stopped with it
+
+- **Severity:** error
+- **Message:** Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.
+- **In plain words:** This download stopped when Rastai stopped. Nothing it had fetched was lost.
+- **Fix:** Start the same download again: it resumes from the partial file.
+
 ## RRS-G: Gateway and inference
 
 Source: `catalog/errors/RRS-G.json`.

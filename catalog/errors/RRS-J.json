@@ -169,5 +169,15 @@
     "fix_text": "Wait for the running copy to finish, or cancel it, then try again.",
     "docs_anchor": "rrs-j3006",
     "retired": false
+  },
+  {
+    "code": "RRS-J3007",
+    "severity": "error",
+    "title": "Job ran inside the node and stopped with it",
+    "message": "Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.",
+    "basic_text": "This download stopped when Rastai stopped. Nothing it had fetched was lost.",
+    "fix_text": "Start the same download again: it resumes from the partial file.",
+    "docs_anchor": "rrs-j3007",
+    "retired": false
   }
 ]
