@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::commands::command_type;
-use crate::describe::types::{FieldKind, REQUIRED, TypeDescription, field, list_of};
+use crate::describe::types::{FieldDescription, FieldKind, REQUIRED, TypeDescription, field, list_of};
 
 const MODEL_DOWNLOAD_COMMAND_ID: &str = "model.download";
 const ENVIRONMENT_INSTALL_COMMAND_ID: &str = "system.env.install";
@@ -71,7 +71,19 @@ pub struct EnvironmentInstallPlan {
 }
 
 pub fn describe_model_download_plan() -> TypeDescription {
-    let fields = vec![
+    let mut fields = download_plan_files_fields();
+    fields.extend(download_plan_disk_and_license_fields());
+    command_type(
+        "ModelDownloadPlan",
+        MODEL_DOWNLOAD_COMMAND_ID,
+        "What a model download would fetch, with its license and the disk check.",
+        fields,
+    )
+}
+
+/// What the download fetches and how much of it is still to come.
+fn download_plan_files_fields() -> Vec<FieldDescription> {
+    vec![
         field(
             "model_ref",
             FieldKind::String,
@@ -108,6 +120,12 @@ pub fn describe_model_download_plan() -> TypeDescription {
             REQUIRED,
             "The bytes still to fetch: the total less what the cache already holds.",
         ),
+    ]
+}
+
+/// The disk check and the repository's license and gated flag.
+fn download_plan_disk_and_license_fields() -> Vec<FieldDescription> {
+    vec![
         field(
             "free_bytes",
             FieldKind::Integer,
@@ -138,13 +156,7 @@ pub fn describe_model_download_plan() -> TypeDescription {
             REQUIRED,
             "True when the repository is gated: a real run needs hf.license.check to answer accepted first.",
         ),
-    ];
-    command_type(
-        "ModelDownloadPlan",
-        MODEL_DOWNLOAD_COMMAND_ID,
-        "What a model download would fetch, with its license and the disk check.",
-        fields,
-    )
+    ]
 }
 
 pub fn describe_model_download_plan_file() -> TypeDescription {

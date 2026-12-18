@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::commands::command_type;
-use crate::describe::types::{FieldKind, OPTIONAL, REQUIRED, TypeDescription, enum_of, field, list_of};
+use crate::describe::types::{
+    FieldDescription, FieldKind, OPTIONAL, REQUIRED, TypeDescription, enum_of, field, list_of,
+};
 use crate::documents::plans::ModelDownloadPlan;
 
 const LIST_COMMAND_ID: &str = "model.list";
@@ -191,7 +193,19 @@ pub fn describe_model_inspect_args() -> TypeDescription {
 }
 
 pub fn describe_model_inspect_result() -> TypeDescription {
-    let fields = vec![
+    let mut fields = inspected_model_fields();
+    fields.extend(inspected_index_and_fit_fields());
+    command_type(
+        "ModelInspectResult",
+        INSPECT_COMMAND_ID,
+        "A model's config, family, size, license and fit.",
+        fields,
+    )
+}
+
+/// The model, its family and size: what the snapshot's files say.
+fn inspected_model_fields() -> Vec<FieldDescription> {
+    vec![
         field(
             "model_ref",
             FieldKind::String,
@@ -216,6 +230,12 @@ pub fn describe_model_inspect_result() -> TypeDescription {
             REQUIRED,
             "The bytes the model's weights take, from their safetensors headers.",
         ),
+    ]
+}
+
+/// License, gated flag and hash from the index, the replay twin, the fits and the config.
+fn inspected_index_and_fit_fields() -> Vec<FieldDescription> {
+    vec![
         field(
             "license",
             FieldKind::String,
@@ -252,13 +272,7 @@ pub fn describe_model_inspect_result() -> TypeDescription {
             REQUIRED,
             "The model's config.json, as it is.",
         ),
-    ];
-    command_type(
-        "ModelInspectResult",
-        INSPECT_COMMAND_ID,
-        "A model's config, family, size, license and fit.",
-        fields,
-    )
+    ]
 }
 
 pub fn describe_gpu_fit() -> TypeDescription {

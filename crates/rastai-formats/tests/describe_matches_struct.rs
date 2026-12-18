@@ -51,12 +51,12 @@ use rastai_formats::documents::model_ops::{
     FeedForwardVariant, LayerNormAttributes, LinearAttributes, PoolAttributes, PoolMode, ResidualAddAttributes,
     RmsNormAttributes, RopeScaling, RopeSettings, UnembedAttributes,
 };
+use rastai_formats::documents::plans::{EnvironmentInstallPlan, ModelDownloadPlan, ModelDownloadPlanFile};
 use rastai_formats::documents::plugin_manifest::{
     CommandContribution, EventHandlerContribution, PanelContribution, PanelPlacement, PluginCommandKind,
     PluginContributions, PluginEngines, PluginManifest, PluginProvider, PluginPython, PluginUi, PluginUiKind,
     SectionContribution, SettingsPageContribution, ThemeContribution,
 };
-use rastai_formats::documents::plans::{EnvironmentInstallPlan, ModelDownloadPlan, ModelDownloadPlanFile};
 use rastai_formats::documents::project::Project;
 use rastai_formats::documents::resume::{ResumeDataloader, ResumeState};
 use rastai_formats::documents::run_record::{
@@ -1290,8 +1290,8 @@ fn the_secret_types_match_their_descriptions() {
     );
 }
 
-/// The First Run's model commands (contracts 6.5, M2-19): a plan with its files' sizes, its license and the disk
-/// check, and an inspection with its family, model_type, gated flag, model hash and fit per GPU.
+/// The First Run's list and inspect types (contracts 6.5, M2-19): a summary with its hash and gated flag, and an
+/// inspection with its family, model_type, gated flag, model hash and fit per GPU.
 #[test]
 fn the_model_types_match_their_descriptions() {
     assert_description_matches(&ModelListArgs {}, "ModelListArgs");
@@ -1329,6 +1329,12 @@ fn the_model_types_match_their_descriptions() {
         config: json!({"model_type": "gemma3_text", "num_hidden_layers": 26}),
     };
     assert_description_matches(&inspected, "ModelInspectResult");
+}
+
+/// The First Run's download types (contracts 6.5, M2-19): the arguments with their planned commit, and a plan with its
+/// files' sizes, its license and the disk check.
+#[test]
+fn the_model_download_types_match_their_descriptions() {
     let file = ModelDownloadFile {
         name: "layer_7/params.safetensors".to_string(),
         url: "https://example.org/layer_7.json".to_string(),
