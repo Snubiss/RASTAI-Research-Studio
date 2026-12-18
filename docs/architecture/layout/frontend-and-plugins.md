@@ -2046,7 +2046,7 @@ src/sections/
   home/
     HomeSection.jsx             outcome cards, the First Run checklist, "Take the tour" (Phase 2 with the tutorials, plan §10 row 45)
     OutcomeCard.jsx
-    FirstRunChecklist.jsx       hardware, environment, model and SAE download, HF sign-in; each step is a command
+    FirstRunChecklist.jsx       system.first_run.status: each step's state and the command it names (contracts 6.8)
     HardwareSummary.jsx         system.hardware and the doctor result; says plainly when no GPU is usable, offers 270M
     DownloadSizes.jsx           download size and time per backend before starting (spike numbers as estimates)
     HfSignIn.jsx                hf.login, hf.license.check, the model license text

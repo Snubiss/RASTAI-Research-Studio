@@ -433,6 +433,20 @@ pub const COMMANDS: &[CommandRow] = &[
         experimental: false,
         since_version: M2_VERSION,
     },
+    CommandRow {
+        command_id: "system.first_run.status",
+        title: "Show First Run status",
+        summary: "Each First Run step's state and the command that moves it on, read from the node and the index.",
+        section: "home",
+        scope: Scope::Read,
+        kind: CommandKind::Sync,
+        stability: Stability::Preview,
+        undoable: false,
+        basic: true,
+        default_shortcut: "",
+        experimental: false,
+        since_version: M2_VERSION,
+    },
 ];
 
 /// A command that was replaced. Its id is never reused, `ListCommands` doesn't list it, and `Execute` on it answers

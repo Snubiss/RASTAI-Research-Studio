@@ -634,7 +634,6 @@ are not listed here.
 | `eta_seconds`, `step`, `total_steps`, `epoch`, `total_epochs` | fields of `job.progress` or `run.get` (time left and step/epoch totals; today `JobProgress` has only `fraction` and `message`) | §6.5, §7 R5 | the Training milestone's contract PR |
 | `classification.accuracy` | metric name | §6.5, §7 R14 | contracts §15.7 confirmation (R14) |
 | `theme.list` | command | §7 R12 | the milestone that adds themes (M8) |
-| `system.first_run.status` | command | §6.2, §7 R1 | the Home milestone's contract PR |
 | `project.recent.list` | command | §6.2, §7 R2 | the Home milestone's contract PR |
 | `job.log.read` | command | §6.5, §7 R7 | the Training milestone's contract PR |
 | `design.op.list` | command | §6.6, §7 R8 | the Designer milestone's contract PR |

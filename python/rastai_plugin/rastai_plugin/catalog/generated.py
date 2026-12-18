@@ -44,6 +44,7 @@ RRS_C0008 = "RRS-C0008"
 RRS_C0009 = "RRS-C0009"
 RRS_C0010 = "RRS-C0010"
 RRS_C0011 = "RRS-C0011"
+RRS_C0012 = "RRS-C0012"
 RRS_C0401 = "RRS-C0401"
 RRS_C0501 = "RRS-C0501"
 RRS_C0502 = "RRS-C0502"
@@ -555,6 +556,17 @@ CATALOG: tuple[CatalogEntry, ...] = (
         fix_text="Remove items you no longer need, then look again.",
         fix_command_id="",
         docs_anchor="rrs-c0011",
+        retired=False,
+    ),
+    CatalogEntry(
+        code=RRS_C0012,
+        severity="error",
+        title="A model setting isn't a model ref Rastai can use",
+        message="The setting {key} holds {value}, which isn't an hf: model ref Rastai can use.",
+        basic_text="A model setting names a model in a form Rastai can't read, so the First Run can't download it.",
+        fix_text="Set it to an hf: model ref, such as hf:google/gemma-3-1b-it@main.",
+        fix_command_id="settings.set",
+        docs_anchor="rrs-c0012",
         retired=False,
     ),
     CatalogEntry(

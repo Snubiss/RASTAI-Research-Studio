@@ -1,5 +1,5 @@
 //! The `system` area's types (contracts 6.4): `system.status` and `system.shutdown`, and from M2 the hardware,
-//! environment, doctor and bundle commands.
+//! environment, doctor and bundle commands, and the First Run's status (M2-21).
 //!
 //! A command that names a node takes `node_id`; empty means the embedded node, so a CLI call needs no node flag.
 
@@ -18,12 +18,19 @@ const ENV_LIST_COMMAND_ID: &str = "system.env.list";
 const ENV_INSTALL_COMMAND_ID: &str = "system.env.install";
 const DOCTOR_COMMAND_ID: &str = "system.doctor";
 const BUNDLE_COMMAND_ID: &str = "system.bundle";
+const FIRST_RUN_STATUS_COMMAND_ID: &str = "system.first_run.status";
+const FIRST_RUN_STEP_TYPE: &str = "FirstRunStep";
+const DIAGNOSTIC_MESSAGE: &str = "rastai.common.v1.Diagnostic";
 /// The wire messages a result carries as protobuf JSON (contracts 4, 4.9).
 const HARDWARE_PROFILE_MESSAGE: &str = "rastai.common.v1.HardwareProfile";
 const ENVIRONMENT_INFO_MESSAGE: &str = "rastai.node.v1.EnvironmentInfo";
 const ENVIRONMENT_INSTALL_PLAN_TYPE: &str = "EnvironmentInstallPlan";
 /// The backends a node can pick (node layout 7.6, contracts 4.1 `HardwareProfile.backend`).
 const BACKENDS: &[&str] = &["cuda13", "cuda126", "rocm", "cpu"];
+/// The First Run's steps, in the order the checklist shows them (contracts 6.8).
+const FIRST_RUN_STEP_IDS: &[&str] = &["hardware", "environment", "hf_sign_in", "model", "doctor", "sae"];
+/// A First Run step's state (contracts 6.8): what the daemon read, never a flag the First Run stores.
+const FIRST_RUN_STEP_STATES: &[&str] = &["waiting", "ready", "running", "done", "failed", "not_available"];
 
 /// `system.status` takes nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,4 +377,144 @@ pub fn describe_system_bundle_result() -> TypeDescription {
         ),
     ];
     command_type("SystemBundleResult", BUNDLE_COMMAND_ID, "The written bundle.", fields)
+}
+
+/// `system.first_run.status` names the node whose First Run to read; empty means the embedded node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemFirstRunStatusArgs {
+    #[serde(default)]
+    pub node_id: String,
+}
+
+/// One step of the First Run (contracts 6.8), with the command that moves it on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FirstRunStep {
+    /// One of `FIRST_RUN_STEP_IDS`.
+    pub step_id: String,
+    /// One of `FIRST_RUN_STEP_STATES`.
+    pub state: String,
+    /// A `Diagnostic` as protobuf JSON: why the step is in its state. Left out when there is nothing to say, because
+    /// a field is never `null`.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub detail: Value,
+    /// The command that moves the step on; empty when there is none.
+    #[serde(default)]
+    pub command_id: String,
+    /// That command's arguments as JSON; empty when `command_id` is.
+    #[serde(default)]
+    pub arguments_json: String,
+    /// The live job of the step; empty when there is none.
+    #[serde(default)]
+    pub job_id: String,
+    /// The live job's last progress, 0 to 1; 0 when there is no live job or no progress yet.
+    #[serde(default)]
+    pub progress: f64,
+}
+
+/// The First Run as the daemon reads it from state now: each step, and whether Chat can start.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemFirstRunStatusResult {
+    pub node_id: String,
+    /// True when the environment and model steps are done.
+    pub ready: bool,
+    /// The model the First Run downloads, as an `hf:` ref resolved from the settings.
+    pub model_ref: String,
+    pub steps: Vec<FirstRunStep>,
+}
+
+pub fn describe_system_first_run_status_args() -> TypeDescription {
+    command_type(
+        "SystemFirstRunStatusArgs",
+        FIRST_RUN_STATUS_COMMAND_ID,
+        "The node whose First Run to read; empty for the embedded node.",
+        vec![field(
+            "node_id",
+            FieldKind::String,
+            OPTIONAL,
+            "The node whose First Run to read; empty for the embedded node.",
+        )],
+    )
+}
+
+pub fn describe_system_first_run_status_result() -> TypeDescription {
+    let fields = vec![
+        field("node_id", FieldKind::String, REQUIRED, "The node the status is of."),
+        field(
+            "ready",
+            FieldKind::Boolean,
+            REQUIRED,
+            "True when the environment and model steps are done, so Chat can start.",
+        ),
+        field(
+            "model_ref",
+            FieldKind::String,
+            REQUIRED,
+            "The model the First Run downloads, an hf: ref: inference.small_model when the node has no usable GPU, else inference.default_model.",
+        ),
+        field(
+            "steps",
+            list_of(FieldKind::Type(FIRST_RUN_STEP_TYPE.to_string())),
+            REQUIRED,
+            "Every step, in the order the checklist shows them.",
+        ),
+    ];
+    command_type(
+        "SystemFirstRunStatusResult",
+        FIRST_RUN_STATUS_COMMAND_ID,
+        "The First Run, read from state: each step and whether Chat can start.",
+        fields,
+    )
+}
+
+pub fn describe_first_run_step() -> TypeDescription {
+    let fields = vec![
+        field(
+            "step_id",
+            enum_of(FIRST_RUN_STEP_IDS),
+            REQUIRED,
+            "The step: hardware, environment, hf_sign_in, model, doctor or sae.",
+        ),
+        field(
+            "state",
+            enum_of(FIRST_RUN_STEP_STATES),
+            REQUIRED,
+            "Where the step is: waiting on an earlier step, ready to run, running, done, failed, or not available in this version.",
+        ),
+        field(
+            "detail",
+            FieldKind::Proto(DIAGNOSTIC_MESSAGE.to_string()),
+            OPTIONAL,
+            "Why the step is in its state, as a diagnostic; absent when there is nothing to say.",
+        ),
+        field(
+            "command_id",
+            FieldKind::String,
+            OPTIONAL,
+            "The command that moves the step on; empty when there is none.",
+        ),
+        field(
+            "arguments_json",
+            FieldKind::String,
+            OPTIONAL,
+            "That command's arguments as JSON; empty when there is no command.",
+        ),
+        field(
+            "job_id",
+            FieldKind::String,
+            OPTIONAL,
+            "The step's live job; empty when there is none.",
+        ),
+        field(
+            "progress",
+            FieldKind::Number,
+            OPTIONAL,
+            "The live job's last progress, from 0 to 1; 0 without a live job or before its first progress.",
+        ),
+    ];
+    command_type(
+        FIRST_RUN_STEP_TYPE,
+        FIRST_RUN_STATUS_COMMAND_ID,
+        "One step of the First Run, with the command that moves it on.",
+        fields,
+    )
 }

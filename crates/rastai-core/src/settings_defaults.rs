@@ -86,7 +86,8 @@ fn gateway_defaults() -> Value {
 fn inference_defaults() -> Value {
     json!({
         "default_runtime": "inspectable",
-        "default_model": "",
+        "default_model": "hf:google/gemma-3-1b-it@main",
+        "small_model": "hf:google/gemma-3-270m-it@main",
         "sampling": {
             "temperature": 0.7,
             "top_k": 64,

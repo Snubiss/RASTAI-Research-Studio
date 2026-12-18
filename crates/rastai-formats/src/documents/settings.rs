@@ -182,6 +182,9 @@ pub struct SettingsInference {
     pub default_runtime: Option<RuntimeSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// The model the First Run offers when the node has no usable GPU (contracts 6.8, 11.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling: Option<SettingsSampling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,6 +541,11 @@ fn describe_inference() -> TypeDescription {
         vec![
             key("default_runtime", enum_of(RUNTIME_VALUES), "inspectable or fast."),
             key("default_model", FieldKind::String, "Model ref used when none is named."),
+            key(
+                "small_model",
+                FieldKind::String,
+                "Model ref the First Run offers when the node has no usable GPU.",
+            ),
             key(
                 "sampling",
                 FieldKind::Type(SAMPLING_NAME.to_string()),

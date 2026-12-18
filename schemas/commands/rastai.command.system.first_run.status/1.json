@@ -1,0 +1,113 @@
+{
+  "$defs": {
+    "FirstRunStep": {
+      "additionalProperties": false,
+      "description": "One step of the First Run, with the command that moves it on.",
+      "properties": {
+        "arguments_json": {
+          "description": "That command's arguments as JSON; empty when there is no command.",
+          "type": "string"
+        },
+        "command_id": {
+          "description": "The command that moves the step on; empty when there is none.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Why the step is in its state, as a diagnostic; absent when there is nothing to say. Protobuf JSON of rastai.common.v1.Diagnostic.",
+          "type": "object"
+        },
+        "job_id": {
+          "description": "The step's live job; empty when there is none.",
+          "type": "string"
+        },
+        "progress": {
+          "description": "The live job's last progress, from 0 to 1; 0 without a live job or before its first progress.",
+          "type": "number"
+        },
+        "state": {
+          "description": "Where the step is: waiting on an earlier step, ready to run, running, done, failed, or not available in this version.",
+          "enum": [
+            "waiting",
+            "ready",
+            "running",
+            "done",
+            "failed",
+            "not_available"
+          ],
+          "type": "string"
+        },
+        "step_id": {
+          "description": "The step: hardware, environment, hf_sign_in, model, doctor or sae.",
+          "enum": [
+            "hardware",
+            "environment",
+            "hf_sign_in",
+            "model",
+            "doctor",
+            "sae"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id",
+        "state"
+      ],
+      "title": "FirstRunStep",
+      "type": "object"
+    },
+    "arguments": {
+      "additionalProperties": false,
+      "description": "The node whose First Run to read; empty for the embedded node.",
+      "properties": {
+        "node_id": {
+          "description": "The node whose First Run to read; empty for the embedded node.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "title": "SystemFirstRunStatusArgs",
+      "type": "object"
+    },
+    "result": {
+      "additionalProperties": false,
+      "description": "The First Run, read from state: each step and whether Chat can start.",
+      "properties": {
+        "model_ref": {
+          "description": "The model the First Run downloads, an hf: ref: inference.small_model when the node has no usable GPU, else inference.default_model.",
+          "type": "string"
+        },
+        "node_id": {
+          "description": "The node the status is of.",
+          "type": "string"
+        },
+        "ready": {
+          "description": "True when the environment and model steps are done, so Chat can start.",
+          "type": "boolean"
+        },
+        "steps": {
+          "description": "Every step, in the order the checklist shows them.",
+          "items": {
+            "$ref": "#/$defs/FirstRunStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "node_id",
+        "ready",
+        "model_ref",
+        "steps"
+      ],
+      "title": "SystemFirstRunStatusResult",
+      "type": "object"
+    }
+  },
+  "$id": "https://schemas.rastai.dev/commands/rastai.command.system.first_run.status/1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Show First Run status",
+  "title": "system.first_run.status",
+  "x-rastai-kind": "sync",
+  "x-rastai-since-version": "0.1.0",
+  "x-rastai-stability": "preview"
+}

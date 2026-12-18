@@ -24,6 +24,7 @@ export * from "./command-system-bundle.js";
 export * from "./command-system-doctor.js";
 export * from "./command-system-env-install.js";
 export * from "./command-system-env-list.js";
+export * from "./command-system-first-run-status.js";
 export * from "./command-system-hardware.js";
 export * from "./command-system-shutdown.js";
 export * from "./command-system-status.js";

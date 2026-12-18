@@ -159,6 +159,15 @@ export declare type HardwareProfile = Message<"rastai.common.v1.HardwareProfile"
    * @generated from field: repeated rastai.common.v1.SelfTestVerdict self_tests = 9;
    */
   selfTests: SelfTestVerdict[];
+
+  /**
+   * What detection and the environment pick noted about this hardware, in the order they were found: RRS-H0001 (no
+   * usable GPU, running on the CPU), RRS-H0002 (a detection tool failed), RRS-H4001 to RRS-H4004 (driver, AMD
+   * override, device permissions, an unsupported gfx target). Empty when there is nothing to say (contracts 6.6, M2-21).
+   *
+   * @generated from field: repeated rastai.common.v1.Diagnostic notes = 10;
+   */
+  notes: Diagnostic[];
 };
 
 /**
