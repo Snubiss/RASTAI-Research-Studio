@@ -5,7 +5,7 @@
       "description": "One GPU's fit for a model.",
       "properties": {
         "fits": {
-          "description": "True when that GPU has the VRAM free.",
+          "description": "True when that GPU has that much VRAM free now.",
           "type": "boolean"
         },
         "gpu_index": {
@@ -13,7 +13,7 @@
           "type": "integer"
         },
         "vram_bytes_needed": {
-          "description": "The VRAM the weights need on that GPU.",
+          "description": "The VRAM the weights need on that GPU: their bytes plus 15 percent.",
           "type": "integer"
         }
       },
@@ -42,28 +42,40 @@
     },
     "result": {
       "additionalProperties": false,
-      "description": "A model's config, family, size and fit.",
+      "description": "A model's config, family, size, license and fit.",
       "properties": {
         "config": {
           "description": "The model's config.json, as it is."
         },
         "family": {
-          "description": "The model family, such as llama.",
+          "description": "The in-house family that builds the model_type, such as llama; empty when none does.",
           "type": "string"
         },
         "fits": {
-          "description": "Whether the weights fit on each visible GPU.",
+          "description": "Whether the weights fit on each GPU of the embedded node.",
           "items": {
             "$ref": "#/$defs/GpuFit"
           },
           "type": "array"
         },
+        "gated": {
+          "description": "True when the index says the repository is gated.",
+          "type": "boolean"
+        },
         "license": {
           "description": "The license the model names, or empty.",
           "type": "string"
         },
+        "model_hash": {
+          "description": "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
+          "type": "string"
+        },
         "model_ref": {
-          "description": "The model inspected.",
+          "description": "The model inspected, with the commit its revision resolved to.",
+          "type": "string"
+        },
+        "model_type": {
+          "description": "The config.json model_type, as it is; empty when it has none.",
           "type": "string"
         },
         "replay_twin": {
@@ -71,15 +83,17 @@
           "type": "string"
         },
         "size_bytes": {
-          "description": "The bytes the model's weights take.",
+          "description": "The bytes the model's weights take, from their safetensors headers.",
           "type": "integer"
         }
       },
       "required": [
         "model_ref",
         "family",
+        "model_type",
         "size_bytes",
         "license",
+        "gated",
         "fits",
         "config"
       ],

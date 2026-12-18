@@ -32,7 +32,9 @@
           "fix_text": "Nothing to fix: the download continues when the other program finishes.",
           "fix_command_id": "model.download",
           "fix_arguments_json": "{\"model_ref\":\"Qwen/Qwen3-0.6B\"}"
-        }
+        },
+        "license": "apache-2.0",
+        "gated": true
       }
     },
     {
@@ -67,7 +69,9 @@
           "fix_text": "Nothing to fix: the download continues when the other program finishes.",
           "fix_command_id": "model.download",
           "fix_arguments_json": "{\"model_ref\":\"Qwen/Qwen3-0.6B\"}"
-        }
+        },
+        "license": "apache-2.0",
+        "gated": true
       }
     }
   ]

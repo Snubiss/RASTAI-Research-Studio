@@ -143,6 +143,14 @@ export declare type EnvironmentInfo = Message<"rastai.node.v1.EnvironmentInfo"> 
    * @generated from field: bool ready = 7;
    */
   ready: boolean;
+
+  /**
+   * The bytes a sync of this environment is expected to download (environments.json's expected_download_gib; one not
+   * measured yet counts as the largest measured locked one), the figure the node's own disk check uses (M2-19).
+   *
+   * @generated from field: uint64 expected_download_bytes = 8;
+   */
+  expectedDownloadBytes: bigint;
 };
 
 /**

@@ -20,8 +20,10 @@
  * @property {string} environment_id The environment that would be synced.
  * @property {string} backend The backend it is for.
  * @property {string} lock_hash The hash of the lockfile the sync uses, as blake3:<64 hex>.
- * @property {number} size_bytes The bytes the backend's packages need, PyTorch included.
+ * @property {number} size_bytes The bytes the backend's packages need, PyTorch included: the node's expected download.
  * @property {number} free_bytes The free space under the data directory before the sync starts.
+ * @property {boolean} ready True when the environment is already ready with this lock; a real run only checks it again.
+ * @property {boolean} enough_space True when the expected download and the free-space margin fit on the disk.
  */
 
 export {};

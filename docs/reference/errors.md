@@ -2231,8 +2231,8 @@ Source: `catalog/errors/RRS-J.json`.
 
 - **Severity:** error
 - **Message:** Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.
-- **In plain words:** This download stopped when Rastai stopped. Nothing it had fetched was lost.
-- **Fix:** Start the same download again: it resumes from the partial file.
+- **In plain words:** This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.
+- **Fix:** If Rastai didn't send it again on its own, start it again: it continues from what was saved.
 
 ## RRS-G: Gateway and inference
 

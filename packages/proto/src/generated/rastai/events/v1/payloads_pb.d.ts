@@ -767,6 +767,21 @@ export declare type DownloadFinished = Message<"rastai.events.v1.DownloadFinishe
    * @generated from field: rastai.common.v1.Diagnostic diagnostic = 6;
    */
   diagnostic?: Diagnostic | undefined;
+
+  /**
+   * The license id the repository's model card names, from the same Hub answer that fixed the commit (several ids
+   * joined with ", "); empty when it names none or the download failed before that answer (M2-19).
+   *
+   * @generated from field: string license = 7;
+   */
+  license: string;
+
+  /**
+   * True when that answer said the repository is gated; false when it isn't or the download failed before it (M2-19).
+   *
+   * @generated from field: bool gated = 8;
+   */
+  gated: boolean;
 };
 
 /**

@@ -188,7 +188,7 @@ sequenceDiagram
   - a wheel whose hash doesn't match the lockfile → `RRS-H2005`, the folder is deleted;
   - disk full mid-sync → `RRS-S3002` (recognised in uv's stderr), the folder is deleted;
   - the import check fails, for example torch can't see the GPU → `RRS-H2003` with the check's JSON attached. No ready marker is written. The folder is kept until the next ensure, so `rastai doctor --bundle` can include its output.
-- **A job whose environment isn't ready** stays `queued` with `RRS-H2006` and a fix button that runs `system.env.install`. Admission in `rastai-node` never half-starts a job (layout/rust-node-gateway-proto.md 7.4). The scheduler tries the job again when the environment becomes ready. If the folder disappears between admission and spawn (GC, a manual delete), the job goes `starting → failed` with the same code (contracts §9.1).
+- **A job whose environment isn't ready** stays `queued` with `RRS-H2006` and a fix button that runs `system.env.install`: the daemon's scheduler holds it, from the node's `GetHardware` list of environments, and never installs one on its own (contracts 4.4, M2-19). Admission in `rastai-node` never half-starts a job (layout/rust-node-gateway-proto.md 7.4). The scheduler tries the job again when the environment becomes ready. If the folder disappears between admission and spawn (GC, a manual delete), the job goes `starting → failed` with the same code (contracts §9.1).
 
 **Persisted:** `<data>/envs/<environment_id>-<lock_hash12>/` (durable once `.rastai-ready` exists); `<cache>/uv/` (safe to delete); the job row in `rastai.db`. Progress is ephemeral.
 
@@ -288,7 +288,7 @@ sequenceDiagram
   - `hf.offline` or `HF_HUB_OFFLINE=1` → `RRS-N3006` without any network call; cached files still work;
   - cancel → partial kept for a later resume.
 - The data leaves the machine only as requests to HF; the egress badge shows while the job runs.
-- A daemon crash kills the embedded node and this node-native job with it. On restart the job is marked lost, then failed with info `RRS-J3004`, and `rastai-server` resubmits it; it resumes from the `.incomplete` files (2.3).
+- A daemon crash kills the embedded node and this node-native job with it. On restart the node ends the job `failed` with `RRS-J3007`; `rastai-server` sees that in the node's first `ListJobs`, records the note `RRS-J3004` and sends the download again as a new job of the same run (at most 3 times), which resumes from the `.incomplete` files (contracts 4.4, 2.3).
 
 **Persisted:** HF cache files (durable; the user's cache, outside Rastai's quota); the `models` row and job row in `rastai.db`. Progress is ephemeral.
 
@@ -530,7 +530,7 @@ The sequence above is the happy path: the worker re-registers and the daemon cat
 ```mermaid
 flowchart TD
   A["rastai-node reads one job.json"] --> K{"Node-native download or transfer?"}
-  K -->|"yes"| NN["lost, then failed with info RRS-J3004<br/>rastai-server resubmits, resumes from the partial file"]
+  K -->|"yes"| NN["failed with RRS-J3007<br/>rastai-server resubmits a download with note RRS-J3004,<br/>resumes from the partial file"]
   K -->|"no"| P{"pid alive, same boot id,<br/>start ticks and process group,<br/>leading that group?"}
   P -->|"no"| X{"No record of the job in the log,<br/>and stderr.log ends with RRS-J3006?<br/>(exit 5)"}
   X -->|"yes"| LOCKED["failed, RRS-J3006<br/>no outcome taken from another writer's frames"]

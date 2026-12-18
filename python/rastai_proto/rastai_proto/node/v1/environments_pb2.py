@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from rastai_proto.common.v1 import diagnostic_pb2 as rastai_dot_common_dot_v1_dot_diagnostic__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n!rastai/node/v1/environments.proto\x12\x0erastai.node.v1\x1a!rastai/common/v1/diagnostic.proto\"\xa2\x01\n\x18\x45nsureEnvironmentRequest\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1b\n\tlock_hash\x18\x02 \x01(\tR\x08lockHash\x12\x1b\n\tplugin_id\x18\x03 \x01(\tR\x08pluginId\x12%\n\x0eplugin_version\x18\x04 \x01(\tR\rpluginVersion\"\xc6\x01\n\x13\x45nvironmentProgress\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x14\n\x05state\x18\x02 \x01(\tR\x05state\x12\x1a\n\x08\x66raction\x18\x03 \x01(\x02R\x08\x66raction\x12\x18\n\x07message\x18\x04 \x01(\tR\x07message\x12<\n\ndiagnostic\x18\x05 \x01(\x0b\x32\x1c.rastai.common.v1.DiagnosticR\ndiagnostic\"\xea\x01\n\x0f\x45nvironmentInfo\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1b\n\tlock_hash\x18\x02 \x01(\tR\x08lockHash\x12\x12\n\x04path\x18\x03 \x01(\tR\x04path\x12%\n\x0epython_version\x18\x04 \x01(\tR\rpythonVersion\x12#\n\rtorch_version\x18\x05 \x01(\tR\x0ctorchVersion\x12\x1d\n\nsize_bytes\x18\x06 \x01(\x04R\tsizeBytes\x12\x14\n\x05ready\x18\x07 \x01(\x08R\x05ready\"\x9d\x01\n\x16\x45nsureEnvironmentEvent\x12\x41\n\x08progress\x18\x01 \x01(\x0b\x32#.rastai.node.v1.EnvironmentProgressH\x00R\x08progress\x12\x35\n\x04info\x18\x02 \x01(\x0b\x32\x1f.rastai.node.v1.EnvironmentInfoH\x00R\x04infoB\t\n\x07payloadb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n!rastai/node/v1/environments.proto\x12\x0erastai.node.v1\x1a!rastai/common/v1/diagnostic.proto\"\xa2\x01\n\x18\x45nsureEnvironmentRequest\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1b\n\tlock_hash\x18\x02 \x01(\tR\x08lockHash\x12\x1b\n\tplugin_id\x18\x03 \x01(\tR\x08pluginId\x12%\n\x0eplugin_version\x18\x04 \x01(\tR\rpluginVersion\"\xc6\x01\n\x13\x45nvironmentProgress\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x14\n\x05state\x18\x02 \x01(\tR\x05state\x12\x1a\n\x08\x66raction\x18\x03 \x01(\x02R\x08\x66raction\x12\x18\n\x07message\x18\x04 \x01(\tR\x07message\x12<\n\ndiagnostic\x18\x05 \x01(\x0b\x32\x1c.rastai.common.v1.DiagnosticR\ndiagnostic\"\xa2\x02\n\x0f\x45nvironmentInfo\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x1b\n\tlock_hash\x18\x02 \x01(\tR\x08lockHash\x12\x12\n\x04path\x18\x03 \x01(\tR\x04path\x12%\n\x0epython_version\x18\x04 \x01(\tR\rpythonVersion\x12#\n\rtorch_version\x18\x05 \x01(\tR\x0ctorchVersion\x12\x1d\n\nsize_bytes\x18\x06 \x01(\x04R\tsizeBytes\x12\x14\n\x05ready\x18\x07 \x01(\x08R\x05ready\x12\x36\n\x17\x65xpected_download_bytes\x18\x08 \x01(\x04R\x15\x65xpectedDownloadBytes\"\x9d\x01\n\x16\x45nsureEnvironmentEvent\x12\x41\n\x08progress\x18\x01 \x01(\x0b\x32#.rastai.node.v1.EnvironmentProgressH\x00R\x08progress\x12\x35\n\x04info\x18\x02 \x01(\x0b\x32\x1f.rastai.node.v1.EnvironmentInfoH\x00R\x04infoB\t\n\x07payloadb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -37,7 +37,7 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_ENVIRONMENTPROGRESS']._serialized_start=254
   _globals['_ENVIRONMENTPROGRESS']._serialized_end=452
   _globals['_ENVIRONMENTINFO']._serialized_start=455
-  _globals['_ENVIRONMENTINFO']._serialized_end=689
-  _globals['_ENSUREENVIRONMENTEVENT']._serialized_start=692
-  _globals['_ENSUREENVIRONMENTEVENT']._serialized_end=849
+  _globals['_ENVIRONMENTINFO']._serialized_end=745
+  _globals['_ENSUREENVIRONMENTEVENT']._serialized_start=748
+  _globals['_ENSUREENVIRONMENTEVENT']._serialized_end=905
 # @@protoc_insertion_point(module_scope)

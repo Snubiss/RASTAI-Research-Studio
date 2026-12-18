@@ -11,10 +11,10 @@ import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegen
 import type { Message } from "@bufbuild/protobuf";
 import type { HardwareProfile, NodeTelemetry } from "../../common/v1/hardware_pb.js";
 import type { Diagnostic } from "../../common/v1/diagnostic_pb.js";
+import type { EnsureEnvironmentEventSchema, EnsureEnvironmentRequestSchema, EnvironmentInfo } from "./environments_pb.js";
 import type { JobInfoSchema, JobSpecSchema, ListJobsRequestSchema, ListJobsResponseSchema, SignalJobRequestSchema, SignalJobResponseSchema, WatchRunEventsRequestSchema } from "./jobs_pb.js";
 import type { EventRecordSchema } from "../../events/v1/event_record_pb.js";
 import type { LiveEventSchema, WatchLiveRequestSchema } from "./live_pb.js";
-import type { EnsureEnvironmentEventSchema, EnsureEnvironmentRequestSchema } from "./environments_pb.js";
 
 /**
  * Describes the file rastai/node/v1/node_service.proto.
@@ -181,6 +181,15 @@ export declare type GetHardwareResponse = Message<"rastai.node.v1.GetHardwareRes
    * @generated from field: rastai.common.v1.NodeTelemetry telemetry = 2;
    */
   telemetry?: NodeTelemetry | undefined;
+
+  /**
+   * Every environment this node can run jobs in on its hardware (M2-19; contracts 4.4): each uv environment its bundle
+   * ships for a backend the hardware can use, ready or not, and each environment its starter named. system.env.list
+   * returns them and system.env.install plans from them.
+   *
+   * @generated from field: repeated rastai.node.v1.EnvironmentInfo environments = 3;
+   */
+  environments: EnvironmentInfo[];
 };
 
 /**

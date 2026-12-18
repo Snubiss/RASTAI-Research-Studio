@@ -25,12 +25,20 @@
     },
     "ModelDownloadPlan": {
       "additionalProperties": false,
-      "description": "What a model download would fetch, with the disk check.",
+      "description": "What a model download would fetch, with its license and the disk check.",
       "properties": {
+        "download_bytes": {
+          "description": "The bytes still to fetch: the total less what the cache already holds.",
+          "type": "integer"
+        },
+        "enough_space": {
+          "description": "True when the bytes to fetch and the free-space margin fit on the disk; a real run that doesn't fit is refused with RRS-S3001.",
+          "type": "boolean"
+        },
         "files": {
-          "description": "The files the download fetches, in order.",
+          "description": "The files the download fetches, in order, with their sizes.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/ModelDownloadPlanFile"
           },
           "type": "array"
         },
@@ -38,27 +46,69 @@
           "description": "The free space on the cache's disk before the download starts.",
           "type": "integer"
         },
+        "gated": {
+          "description": "True when the repository is gated: a real run needs hf.license.check to answer accepted first.",
+          "type": "boolean"
+        },
         "headers_only": {
           "description": "True when only the safetensors headers would be fetched.",
           "type": "boolean"
         },
+        "license": {
+          "description": "The license id the model card names; empty when it names none. The repository's own text, shown as text.",
+          "type": "string"
+        },
+        "license_url": {
+          "description": "The page with the license's text, or the model's page for a gated repository; empty when there is none.",
+          "type": "string"
+        },
         "model_ref": {
-          "description": "The model that would be downloaded.",
+          "description": "The repository that would be downloaded, a Hugging Face repository id.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The commit the requested revision resolved to; the job downloads exactly this commit.",
           "type": "string"
         },
         "size_bytes": {
-          "description": "The bytes the files need in total.",
+          "description": "The bytes the files take in total.",
           "type": "integer"
         }
       },
       "required": [
         "model_ref",
+        "revision",
         "files",
         "headers_only",
         "size_bytes",
-        "free_bytes"
+        "download_bytes",
+        "free_bytes",
+        "enough_space",
+        "license",
+        "license_url",
+        "gated"
       ],
       "title": "ModelDownloadPlan",
+      "type": "object"
+    },
+    "ModelDownloadPlanFile": {
+      "additionalProperties": false,
+      "description": "One file of a download's plan.",
+      "properties": {
+        "name": {
+          "description": "The file's name in the repository.",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "The file's size as the Hub lists it.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "size_bytes"
+      ],
+      "title": "ModelDownloadPlanFile",
       "type": "object"
     },
     "arguments": {

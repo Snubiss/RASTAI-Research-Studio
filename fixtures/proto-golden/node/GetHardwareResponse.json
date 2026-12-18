@@ -75,5 +75,27 @@
     "ram_used_bytes": "21474836480",
     "ram_total_bytes": "68719476736",
     "disk_free_bytes": "1099511627776"
-  }
+  },
+  "environments": [
+    {
+      "environment_id": "cuda13",
+      "lock_hash": "blake3:a76c73298caa55e868782537caf9ea82e9b405937d255601e006956bb886b133",
+      "path": "/home/user/.local/share/rastai/envs/cuda13-a76c73298caa/",
+      "python_version": "3.12.11",
+      "torch_version": "2.8.0+cu130",
+      "size_bytes": "5584123904",
+      "ready": true,
+      "expected_download_bytes": "5529563136"
+    },
+    {
+      "environment_id": "cpu",
+      "lock_hash": "blake3:0b5d2c4e8f7a91c3d6e2f4a8b1c9d7e3f5a2b8c4d6e1f9a7b3c5d2e8f4a6b1c9",
+      "path": "/home/user/.local/share/rastai/envs/cpu-0b5d2c4e8f7a/",
+      "python_version": "3.12.11",
+      "torch_version": "2.8.0+cpu",
+      "size_bytes": "812646400",
+      "ready": true,
+      "expected_download_bytes": "794568294"
+    }
+  ]
 }

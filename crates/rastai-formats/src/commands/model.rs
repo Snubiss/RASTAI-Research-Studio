@@ -30,6 +30,12 @@ pub struct ModelSummary {
     /// Empty when the model names no license.
     #[serde(default)]
     pub license: String,
+    /// The model hash (contracts 8.6) the `models` index holds; empty when no download recorded one.
+    #[serde(default)]
+    pub model_hash: String,
+    /// True when the index says the repository is gated.
+    #[serde(default)]
+    pub gated: bool,
 }
 
 /// `model.list` takes nothing.
@@ -59,10 +65,19 @@ pub struct ModelInspectArgs {
 /// A model's config, family, size, license, replay twin and fit per GPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInspectResult {
+    /// The model inspected, with the commit its revision resolved to.
     pub model_ref: String,
+    /// The in-house family that builds `model_type` (`gemma3`, `llama`); empty when none does.
     pub family: String,
+    /// `config.json`'s `model_type`, as it is; empty when it has none.
+    pub model_type: String,
     pub size_bytes: u64,
     pub license: String,
+    /// True when the index says the repository is gated.
+    pub gated: bool,
+    /// The model hash (contracts 8.6) the `models` index holds; empty when no download recorded one.
+    #[serde(default)]
+    pub model_hash: String,
     /// The full-precision model a quantized one replays on; empty when there is none.
     #[serde(default)]
     pub replay_twin: String,
@@ -150,6 +165,18 @@ pub fn describe_model_summary() -> TypeDescription {
             OPTIONAL,
             "The license the model names, if any.",
         ),
+        field(
+            "model_hash",
+            FieldKind::String,
+            OPTIONAL,
+            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
+        ),
+        field(
+            "gated",
+            FieldKind::Boolean,
+            OPTIONAL,
+            "True when the index says the repository is gated.",
+        ),
     ];
     command_type(MODEL_SUMMARY_TYPE, LIST_COMMAND_ID, "One model in model.list.", fields)
 }
@@ -161,24 +188,47 @@ pub fn describe_model_inspect_args() -> TypeDescription {
 
 pub fn describe_model_inspect_result() -> TypeDescription {
     let fields = vec![
-        field("model_ref", FieldKind::String, REQUIRED, "The model inspected."),
+        field(
+            "model_ref",
+            FieldKind::String,
+            REQUIRED,
+            "The model inspected, with the commit its revision resolved to.",
+        ),
         field(
             "family",
             FieldKind::String,
             REQUIRED,
-            "The model family, such as llama.",
+            "The in-house family that builds the model_type, such as llama; empty when none does.",
+        ),
+        field(
+            "model_type",
+            FieldKind::String,
+            REQUIRED,
+            "The config.json model_type, as it is; empty when it has none.",
         ),
         field(
             "size_bytes",
             FieldKind::Integer,
             REQUIRED,
-            "The bytes the model's weights take.",
+            "The bytes the model's weights take, from their safetensors headers.",
         ),
         field(
             "license",
             FieldKind::String,
             REQUIRED,
             "The license the model names, or empty.",
+        ),
+        field(
+            "gated",
+            FieldKind::Boolean,
+            REQUIRED,
+            "True when the index says the repository is gated.",
+        ),
+        field(
+            "model_hash",
+            FieldKind::String,
+            OPTIONAL,
+            "The model hash the index holds, blake3:<64 hex>; empty when no download recorded one.",
         ),
         field(
             "replay_twin",
@@ -190,7 +240,7 @@ pub fn describe_model_inspect_result() -> TypeDescription {
             "fits",
             list_of(FieldKind::Type(GPU_FIT_TYPE.to_string())),
             REQUIRED,
-            "Whether the weights fit on each visible GPU.",
+            "Whether the weights fit on each GPU of the embedded node.",
         ),
         field(
             "config",
@@ -202,7 +252,7 @@ pub fn describe_model_inspect_result() -> TypeDescription {
     command_type(
         "ModelInspectResult",
         INSPECT_COMMAND_ID,
-        "A model's config, family, size and fit.",
+        "A model's config, family, size, license and fit.",
         fields,
     )
 }
@@ -214,13 +264,13 @@ pub fn describe_gpu_fit() -> TypeDescription {
             "vram_bytes_needed",
             FieldKind::Integer,
             REQUIRED,
-            "The VRAM the weights need on that GPU.",
+            "The VRAM the weights need on that GPU: their bytes plus 15 percent.",
         ),
         field(
             "fits",
             FieldKind::Boolean,
             REQUIRED,
-            "True when that GPU has the VRAM free.",
+            "True when that GPU has that much VRAM free now.",
         ),
     ];
     command_type(GPU_FIT_TYPE, INSPECT_COMMAND_ID, "One GPU's fit for a model.", fields)

@@ -72,10 +72,14 @@ class EnvironmentInstallPlan:
     backend: str
     # The hash of the lockfile the sync uses, as blake3:<64 hex>.
     lock_hash: str
-    # The bytes the backend's packages need, PyTorch included.
+    # The bytes the backend's packages need, PyTorch included: the node's expected download.
     size_bytes: int
     # The free space under the data directory before the sync starts.
     free_bytes: int
+    # True when the environment is already ready with this lock; a real run only checks it again.
+    ready: bool
+    # True when the expected download and the free-space margin fit on the disk.
+    enough_space: bool
 
 
 def environment_install_plan_from_json(data: dict[str, Any]) -> EnvironmentInstallPlan:
@@ -86,6 +90,8 @@ def environment_install_plan_from_json(data: dict[str, Any]) -> EnvironmentInsta
         lock_hash=data["lock_hash"],
         size_bytes=data["size_bytes"],
         free_bytes=data["free_bytes"],
+        ready=data["ready"],
+        enough_space=data["enough_space"],
     )
 
 
@@ -97,4 +103,6 @@ def environment_install_plan_to_json(value: EnvironmentInstallPlan) -> dict[str,
     data["lock_hash"] = value.lock_hash
     data["size_bytes"] = value.size_bytes
     data["free_bytes"] = value.free_bytes
+    data["ready"] = value.ready
+    data["enough_space"] = value.enough_space
     return data

@@ -8,6 +8,10 @@
           "description": "The backend it is for.",
           "type": "string"
         },
+        "enough_space": {
+          "description": "True when the expected download and the free-space margin fit on the disk.",
+          "type": "boolean"
+        },
         "environment_id": {
           "description": "The environment that would be synced.",
           "type": "string"
@@ -20,8 +24,12 @@
           "description": "The hash of the lockfile the sync uses, as blake3:<64 hex>.",
           "type": "string"
         },
+        "ready": {
+          "description": "True when the environment is already ready with this lock; a real run only checks it again.",
+          "type": "boolean"
+        },
         "size_bytes": {
-          "description": "The bytes the backend's packages need, PyTorch included.",
+          "description": "The bytes the backend's packages need, PyTorch included: the node's expected download.",
           "type": "integer"
         }
       },
@@ -30,7 +38,9 @@
         "backend",
         "lock_hash",
         "size_bytes",
-        "free_bytes"
+        "free_bytes",
+        "ready",
+        "enough_space"
       ],
       "title": "EnvironmentInstallPlan",
       "type": "object"

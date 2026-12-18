@@ -25,13 +25,26 @@
  */
 
 /**
- * What a model download would fetch, with the disk check.
+ * What a model download would fetch, with its license and the disk check.
  * @typedef {object} ModelDownloadPlan
- * @property {string} model_ref The model that would be downloaded.
- * @property {string[]} files The files the download fetches, in order.
+ * @property {string} model_ref The repository that would be downloaded, a Hugging Face repository id.
+ * @property {string} revision The commit the requested revision resolved to; the job downloads exactly this commit.
+ * @property {ModelDownloadPlanFile[]} files The files the download fetches, in order, with their sizes.
  * @property {boolean} headers_only True when only the safetensors headers would be fetched.
- * @property {number} size_bytes The bytes the files need in total.
+ * @property {number} size_bytes The bytes the files take in total.
+ * @property {number} download_bytes The bytes still to fetch: the total less what the cache already holds.
  * @property {number} free_bytes The free space on the cache's disk before the download starts.
+ * @property {boolean} enough_space True when the bytes to fetch and the free-space margin fit on the disk; a real run that doesn't fit is refused with RRS-S3001.
+ * @property {string} license The license id the model card names; empty when it names none. The repository's own text, shown as text.
+ * @property {string} license_url The page with the license's text, or the model's page for a gated repository; empty when there is none.
+ * @property {boolean} gated True when the repository is gated: a real run needs hf.license.check to answer accepted first.
+ */
+
+/**
+ * One file of a download's plan.
+ * @typedef {object} ModelDownloadPlanFile
+ * @property {string} name The file's name in the repository.
+ * @property {number} size_bytes The file's size as the Hub lists it.
  */
 
 export {};

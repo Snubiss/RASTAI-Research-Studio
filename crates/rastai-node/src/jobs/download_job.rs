@@ -406,6 +406,9 @@ async fn settle_transfer(
                 model_hash: hash,
                 size_bytes: outcome.bytes_total,
                 diagnostic: note,
+                // The listing's license and gated flag join with M2-19's code (contracts 4.4); empty until then.
+                license: String::new(),
+                gated: false,
             };
             (ended_as(JobState::Succeeded, "", None), finished)
         }
@@ -448,6 +451,8 @@ fn unfinished_download(request: &DownloadRequest, reason: Option<ProtoDiagnostic
         model_hash: String::new(),
         size_bytes: 0,
         diagnostic: reason,
+        license: String::new(),
+        gated: false,
     }
 }
 

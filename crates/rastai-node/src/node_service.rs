@@ -58,6 +58,8 @@ impl NodeService for NodeServiceHandler {
         let response = GetHardwareResponse {
             hardware: Some(current_hardware(&self.state)),
             telemetry: Some(current_telemetry(&self.state)),
+            // The node's environments join with M2-19's code (contracts 4.4); none are listed until then.
+            environments: Vec::new(),
         };
         Ok(Response::new(response))
     }
