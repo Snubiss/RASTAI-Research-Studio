@@ -1,7 +1,8 @@
 # The cargo-fuzz crate for rastai-server (contracts 12.5, ADR-0037): one target per in-house parser of untrusted
 # input. Every request head and body on the daemon's port comes from whatever process or web page reached it, so the
 # header reading in front of the request gate has one (`request_gate`), and so do the hand-written Connect JSON
-# decoders and the argument check every Execute body reaches (`connect_json`). It is its own workspace (the root
+# decoders and the argument check every Execute body reaches (`connect_json`). The support bundle's text rules read
+# logs and stderr that jobs, plugins and users wrote (`bundle_text`). It is its own workspace (the root
 # Cargo.toml excludes this folder) because it builds only on the nightly toolchain `just fuzz` pins. Run a target
 # with: just fuzz rastai-server connect_json 60
 [package]
@@ -20,7 +21,8 @@ libfuzzer-sys = "=0.4.13"
 [dependencies.rastai-server]
 path = ".."
 
-# For `hash_bytes`: the target plants a session and an owner token whose hashes the gate compares against.
+# For `hash_bytes`: the target plants a session and an owner token whose hashes the gate compares against. For
+# `read_json`: bundle_text reads every log line it gets back.
 [dependencies.rastai-formats]
 path = "../../rastai-formats"
 
@@ -50,6 +52,13 @@ bench = false
 [[bin]]
 name = "connect_json"
 path = "fuzz_targets/connect_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_text"
+path = "fuzz_targets/bundle_text.rs"
 test = false
 doc = false
 bench = false

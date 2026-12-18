@@ -17,6 +17,8 @@ rastai-core = { path = "../../crates/rastai-core" }
 rastai-store = { path = "../../crates/rastai-store" }
 # The records those logs hold.
 rastai-proto = { path = "../../crates/rastai-proto" }
+# The zip reader: the support bundle's row lists the retried bundle's entries.
+rastai-formats = { path = "../../crates/rastai-formats" }
 # The catalog: every failure a row shows must carry one of its codes.
 rastai-diag = { path = "../../crates/rastai-diag" }
 # Commands over daemon.sock, as the CLI sends them.

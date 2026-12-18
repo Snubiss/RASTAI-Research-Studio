@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/home/fuzz-user/a.py", line 3, in <module>
+    x()
+RuntimeError: bad /home/fuzz-user
