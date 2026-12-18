@@ -447,7 +447,7 @@
     "title": "The Hub's answer names a file Rastai refuses",
     "message": "The Hugging Face Hub's answer for {repository} names {name}, which Rastai refuses: {reason}.",
     "basic_text": "This model's listing on Hugging Face names a file in a way Rastai won't accept, so nothing was downloaded.",
-    "fix_text": "Tell the model's publisher, or download only the files you need from it.",
+    "fix_text": "Tell the model's publisher. Rastai refuses this repository's file list as a whole, so it can't be downloaded as it is, not even in part.",
     "docs_anchor": "rrs-n3017",
     "retired": false
   },

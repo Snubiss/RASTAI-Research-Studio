@@ -409,6 +409,8 @@ async fn settle_transfer(
                 // The listing's license and gated flag join with M2-19's code (contracts 4.4); empty until then.
                 license: String::new(),
                 gated: false,
+                // Set from the outcome's fetched files with M2-19's code (contracts 8.2); false until then.
+                fetched_every_file: false,
             };
             (ended_as(JobState::Succeeded, "", None), finished)
         }
@@ -453,6 +455,7 @@ fn unfinished_download(request: &DownloadRequest, reason: Option<ProtoDiagnostic
         diagnostic: reason,
         license: String::new(),
         gated: false,
+        fetched_every_file: false,
     }
 }
 

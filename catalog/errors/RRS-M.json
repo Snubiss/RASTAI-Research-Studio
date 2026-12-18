@@ -235,7 +235,7 @@
     "title": "A download hashed differently from the hash recorded for its commit; the recorded hash is kept",
     "message": "The download of {model_ref} hashed to {found_hash}, but {model_hash} is recorded for that commit; the recorded hash is kept.",
     "basic_text": "This model's files on disk no longer match what Rastai recorded when it first downloaded them.",
-    "fix_text": "Delete the model from the Hugging Face cache and download it again.",
+    "fix_text": "Delete this model's folder from the Hugging Face cache, then download it again: a download that fetches every file anew replaces the recorded hash.",
     "docs_anchor": "rrs-m2010",
     "retired": false
   },

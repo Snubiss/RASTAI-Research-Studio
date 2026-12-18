@@ -34,7 +34,8 @@
           "fix_arguments_json": "{\"model_ref\":\"Qwen/Qwen3-0.6B\"}"
         },
         "license": "apache-2.0",
-        "gated": true
+        "gated": true,
+        "fetched_every_file": true
       }
     },
     {
@@ -71,7 +72,8 @@
           "fix_arguments_json": "{\"model_ref\":\"Qwen/Qwen3-0.6B\"}"
         },
         "license": "apache-2.0",
-        "gated": true
+        "gated": true,
+        "fetched_every_file": true
       }
     }
   ]

@@ -58,6 +58,13 @@
       "optional": false,
       "repeated": false,
       "type": "bool"
+    },
+    {
+      "name": "fetched_every_file",
+      "number": 9,
+      "optional": false,
+      "repeated": false,
+      "type": "bool"
     }
   ],
   "payload_type": "rastai.events.v1.DownloadFinished",
