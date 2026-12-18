@@ -152,7 +152,7 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
 }
 
 /// The spec the job was submitted with: a download's `job_spec.json`, else the run's `run.json`.
-fn job_spec_of(server: &Server, job: &JobRow) -> Result<JobSpec, Diagnostic> {
+pub fn job_spec_of(server: &Server, job: &JobRow) -> Result<JobSpec, Diagnostic> {
     if job.kind == DOWNLOAD_KIND {
         return read_download_spec(&server.paths, &job.run_id);
     }

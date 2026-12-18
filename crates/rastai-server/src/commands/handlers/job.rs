@@ -4,7 +4,11 @@
 //! `job.cancel` checks two scopes: its own row's (`training`, checked before the handler, flows/platform.md 3.2) and
 //! the scope of the command that started the job, so a caller can't cancel a kind of job it couldn't start. A queued
 //! job is cancelled on the spot; a started one is sent `CANCEL` and stops at its next step boundary, without a new
-//! checkpoint (contracts 4.4).
+//! checkpoint (contracts 4.4). A `daemon_task` (M2-19: `system.env.install`'s) is the daemon's own: it is recorded
+//! `cancelled` and its stream dropped, never signalled on a node.
+//!
+//! A queued job held for its environment (contracts 4.4, M2-19) shows `RRS-H2006` as its `error_code` in `job.list`
+//! and `job.get`, from the scheduler's list; its row's `error_code` stays `''`.
 
 use rastai_core::commands::output::CommandOutput;
 use rastai_core::commands::registry::{check_scope, find_command};
@@ -24,7 +28,9 @@ use rastai_store::index::runs::{JobFilter, JobRow, get_job, list_jobs};
 use crate::commands::context::{CommandContext, store_failure, sync_result};
 use crate::nodes::node_links::signal_job_on_node;
 use crate::nodes::reconcile::{cancel_queued_job, record_download_stopping};
+use crate::scheduler::daemon_tasks::{DAEMON_TASK_KIND, cancel_daemon_task};
 use crate::scheduler::downloads::DOWNLOAD_KIND;
+use crate::scheduler::environment_holds::{CODE_ENVIRONMENT_NOT_READY, job_is_held_for_environment};
 use crate::server_state::Server;
 
 const CODE_NO_SUCH_JOB: &str = "RRS-J0005";
@@ -53,7 +59,7 @@ pub(crate) async fn list(
     };
     let rows = read_jobs(context.server, &filter)?;
     let result = JobListResult {
-        jobs: rows.iter().map(job_summary).collect(),
+        jobs: rows.iter().map(|row| summary_with_hold(context.server, row)).collect(),
     };
     Ok(sync_result(result_json(&result)))
 }
@@ -61,7 +67,9 @@ pub(crate) async fn list(
 /// One job; `RRS-J0005` for an id the daemon doesn't know.
 pub(crate) async fn get(context: &CommandContext<'_>, arguments: JobGetArgs) -> Result<CommandOutput, Vec<Diagnostic>> {
     let row = find_job(context.server, &arguments.job_id)?;
-    let result = JobGetResult { job: job_summary(&row) };
+    let result = JobGetResult {
+        job: summary_with_hold(context.server, &row),
+    };
     Ok(sync_result(result_json(&result)))
 }
 
@@ -82,6 +90,12 @@ pub(crate) async fn cancel(
         return Ok(cancel_answer(job_summary(&row)));
     }
     let mut summary = job_summary(&row);
+    if row.kind == DAEMON_TASK_KIND {
+        if let Some(recorded) = cancel_daemon_task(context.server, &row.job_id).await {
+            summary.state = recorded;
+        }
+        return Ok(cancel_answer(summary));
+    }
     if state == JobState::Queued && cancel_queued_job(context.server, &row.job_id).await {
         summary.state = job_state_name(JobState::Cancelled).to_string();
         return Ok(cancel_answer(summary));
@@ -110,6 +124,16 @@ pub(crate) fn job_summary(row: &JobRow) -> JobSummary {
         state: row.state.clone(),
         error_code: row.error_code.clone(),
     }
+}
+
+/// `job_summary`, with `RRS-H2006` as the `error_code` of a queued job the scheduler holds for its environment.
+fn summary_with_hold(server: &Server, row: &JobRow) -> JobSummary {
+    let mut summary = job_summary(row);
+    let queued = row.state == job_state_name(JobState::Queued);
+    if queued && job_is_held_for_environment(server, &row.job_id) {
+        summary.error_code = CODE_ENVIRONMENT_NOT_READY.to_string();
+    }
+    summary
 }
 
 /// The jobs that match `filter`, newest first.

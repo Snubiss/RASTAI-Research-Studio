@@ -538,9 +538,10 @@ async fn a_job_never_runs_in_a_folder_without_a_marker() {
     assert_ne!(refusal.as_deref(), Some("RRS-N0004"), "{started:?}");
 }
 
-// B2 (review round 1): a named folder shaped like a uv folder, `cpu-<12 hex>`, without its own marker (one a sync of an
-// older bundle left, say) is no environment: the job is refused and its interpreter never runs. With its own marker it
-// is one.
+// B2 (review round 1), changed by M2-19 part B (contracts 4.4, "Which folder runs an id's jobs"): a named folder shaped
+// like a uv folder, `cpu-<12 hex>`, without its own marker (one a sync of an older bundle left, say) is no environment:
+// the job is refused and its interpreter never runs. With its own complete marker of that older lock it still isn't
+// one (M2-16 let it run; M2-19 doesn't): it holds an older bundle's packages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_uv_named_folder_without_its_marker_never_runs_a_job() {
     let mut node = start_test_node_with(NO_GPU, |options, folder| {
@@ -565,13 +566,101 @@ async fn a_uv_named_folder_without_its_marker_never_runs_a_job() {
         "0".repeat(52)
     );
     fs::write(named.join(READY_MARKER_FILE), marker).unwrap();
-    let started = node.client.start_job(job_spec()).await.unwrap().into_inner();
-    let refusal = started.last_error.as_ref().map(|diagnostic| diagnostic.code.clone());
-    assert_ne!(refusal.as_deref(), Some("RRS-N0004"), "{started:?}");
-    wait_until("the worker to start in the marked folder", || {
-        calls().contains("rastai_worker run")
+    let still_refused = node.client.start_job(job_spec()).await.unwrap().into_inner();
+    assert_eq!(still_refused.last_error.unwrap().code, "RRS-N0004");
+    assert!(
+        !calls().contains("rastai_worker run"),
+        "an older lock's folder ran a job"
+    );
+    let listed = environments(&mut node.client).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(!listed[0].ready, "the older lock's folder is never listed: {listed:?}");
+    assert_eq!(listed[0].lock_hash, cpu_lock_hash());
+}
+
+async fn environments(client: &mut NodeServiceClient<Channel>) -> Vec<EnvironmentInfo> {
+    let response = client.get_hardware(GetHardwareRequest {}).await.unwrap().into_inner();
+    response.environments
+}
+
+fn named_folder(folder: &Path, name: &str) -> PathBuf {
+    let named = test_paths(folder).data.join("envs").join(name);
+    fs::create_dir_all(named.join("bin")).unwrap();
+    fs::copy(folder.join("fake-python"), named.join("bin/python")).unwrap();
+    named
+}
+
+// ---- GetHardware's environments (M2-19 part B; contracts 4.4) ----
+
+// A fresh node lists the one environment its hardware can use, not ready, with the bundle's lock and the expected
+// download environments.json gives (the figure its own disk check uses). After the install it is the ready uv folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_hardware_lists_each_usable_environment_ready_or_not() {
+    let mut node = start_test_node(NO_GPU).await;
+    let before = environments(&mut node.client).await;
+    let expected_download = (0.74_f64 * 1024.0 * 1024.0 * 1024.0).ceil() as u64;
+    assert_eq!(
+        before,
+        [EnvironmentInfo {
+            environment_id: "cpu".to_string(),
+            lock_hash: cpu_lock_hash(),
+            ready: false,
+            expected_download_bytes: expected_download,
+            ..EnvironmentInfo::default()
+        }]
+    );
+    let info = ensure(&mut node.client, cpu_request()).await.info.unwrap();
+    let after = environments(&mut node.client).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0], info);
+    assert_eq!(PathBuf::from(&after[0].path), cpu_folder(&node.folder.path));
+    assert_eq!(after[0].expected_download_bytes, expected_download);
+}
+
+// A developer's `cpu-dev` serves cpu until the bundle's uv folder is ready, then the uv folder does (for listing and
+// for jobs alike); a named folder of an id the bundle doesn't ship is listed after the bundle's, ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_developer_folder_serves_its_id_until_the_uv_folder_is_ready() {
+    let mut node = start_test_node_with(NO_GPU, |options, folder| {
+        let named = |id: &str, name: &str| JobEnvironment {
+            environment_id: id.to_string(),
+            folder: named_folder(folder, name),
+        };
+        options.jobs.environments = vec![named("zz", "zz-dev"), named("cpu", "cpu-dev"), named("cpu", "cpu-alt")];
     })
     .await;
+    let folder = node.folder.path.clone();
+    let envs = test_paths(&folder).data.join("envs");
+    let listed = environments(&mut node.client).await;
+    let ids: Vec<&str> = listed.iter().map(|info| info.environment_id.as_str()).collect();
+    assert_eq!(ids, ["cpu", "zz"], "{listed:?}");
+    assert!(
+        listed.iter().all(|info| info.ready && info.lock_hash.is_empty()),
+        "{listed:?}"
+    );
+    assert_eq!(PathBuf::from(&listed[0].path), envs.join("cpu-alt"), "first by name");
+    assert_eq!(PathBuf::from(&listed[1].path), envs.join("zz-dev"));
+
+    let info = ensure(&mut node.client, cpu_request()).await.info.unwrap();
+    let listed = environments(&mut node.client).await;
+    assert_eq!(listed[0], info, "the ready uv folder wins");
+    assert_eq!(listed[1].environment_id, "zz");
+}
+
+// A sync killed or failed before its marker leaves a uv folder that is never listed: the id stays `ready` false, so
+// the First Run offers the install again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_sync_leaves_its_environment_not_ready() {
+    let mut node = start_test_node(NO_GPU).await;
+    let folder = node.folder.path.clone();
+    set_check(&folder, r#"{"format_version": 1, "error": "ImportError: no torch"}"#, 1);
+    let failed = ensure(&mut node.client, cpu_request()).await;
+    assert_eq!(failed.failure_code().as_deref(), Some("RRS-H2003"));
+    assert!(cpu_folder(&folder).exists(), "the check's failure keeps the folder");
+    let listed = environments(&mut node.client).await;
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].ready);
+    assert!(listed[0].path.is_empty());
 }
 
 fn job_spec() -> JobSpec {

@@ -40,6 +40,7 @@ use tokio::task::JoinHandle;
 use crate::events::daemon_events::record_daemon_event;
 use crate::indexing::run_tail::{spawn_run_tail, start_run_tails};
 use crate::nodes::node_links::{list_jobs_on_node, mark_jobs_listed, nodes_waiting_for_job_list, run_event_source};
+use crate::scheduler::daemon_tasks::DAEMON_TASK_KIND;
 use crate::scheduler::downloads::{DOWNLOAD_KIND, record_download_finished};
 use crate::scheduler::queue::wake_scheduler;
 use crate::scheduler::self_tests::start_automatic_self_test;
@@ -435,6 +436,40 @@ pub async fn record_download_stopping(server: &Server, job_id: &str) -> Option<S
     read_job(server, job_id).map(|row| row.state)
 }
 
+/// A `daemon_task` job's move, recorded by the task that holds it (scheduler/daemon_tasks.rs; contracts 4.4), under
+/// the job lock: `running` only from `starting`, an end only from a live state, never anything once the row is final.
+/// True when the move was recorded.
+pub async fn record_daemon_task_move(
+    server: &Server,
+    job_id: &str,
+    to: JobState,
+    problem: Option<&Diagnostic>,
+) -> bool {
+    let _held = server.scheduler.job_state_lock.lock().await;
+    let Some(row) = read_job(server, job_id) else {
+        return false;
+    };
+    let Some(from) = parse_job_state(&row.state) else {
+        return false;
+    };
+    if row.kind != DAEMON_TASK_KIND || !daemon_task_may_move(from, to) {
+        return false;
+    }
+    // A daemon task has no run, so no run ends here; a record that fails is logged by `record_changes`.
+    let change = moved(&row, to, problem);
+    record_changes(server, vec![(row.run_id.clone(), change)]).await;
+    true
+}
+
+/// The moves a daemon task makes (contracts 4.4, 9.1): `starting → running`, then an end from a live state; nothing
+/// once final, and never `running` again.
+pub fn daemon_task_may_move(from: JobState, to: JobState) -> bool {
+    match to {
+        JobState::Running => from == JobState::Starting,
+        _ => !is_terminal_job_state(from),
+    }
+}
+
 /// The row's job moved by the daemon itself, with the reason when there is one.
 fn moved(row: &JobRow, to: JobState, problem: Option<&Diagnostic>) -> JobStateChanged {
     let from = parse_job_state(&row.state).unwrap_or(JobState::Unspecified);
@@ -448,13 +483,16 @@ fn moved(row: &JobRow, to: JobState, problem: Option<&Diagnostic>) -> JobStateCh
     }
 }
 
+/// The node's job rows that follow the node: every kind but `daemon_task`, whose moves only the daemon code that holds
+/// the task records (contracts 4.4), so a snapshot, a heartbeat or a lost link never takes one.
 fn jobs_on_node(server: &Server, node_id: &str) -> Result<Vec<JobRow>, StoreError> {
     let reader = open_index_reader(&server.store.index_readers)?;
     let filter = JobFilter {
         node_id: node_id.to_string(),
         ..JobFilter::default()
     };
-    list_jobs(&reader, &filter)
+    let rows = list_jobs(&reader, &filter)?;
+    Ok(rows.into_iter().filter(|row| row.kind != DAEMON_TASK_KIND).collect())
 }
 
 /// The job's row as it is now; None when it can't be read.
@@ -600,6 +638,20 @@ mod tests {
     }
 
     // The daemon writes a run's end only for a job that ended badly, from a state that hasn't ended, along a 9.5 edge.
+    #[test]
+    fn a_daemon_task_moves_only_forward() {
+        assert!(daemon_task_may_move(JobState::Starting, JobState::Running));
+        assert!(!daemon_task_may_move(JobState::Running, JobState::Running));
+        assert!(!daemon_task_may_move(JobState::Cancelled, JobState::Running));
+        assert!(daemon_task_may_move(JobState::Starting, JobState::Failed));
+        assert!(daemon_task_may_move(JobState::Running, JobState::Succeeded));
+        assert!(daemon_task_may_move(JobState::Running, JobState::Cancelled));
+        for end in [JobState::Succeeded, JobState::Failed, JobState::Cancelled] {
+            assert!(!daemon_task_may_move(end, JobState::Failed), "a final row never moves");
+            assert!(!daemon_task_may_move(end, JobState::Cancelled));
+        }
+    }
+
     #[test]
     fn the_daemon_writes_only_the_end_a_worker_could_not() {
         let cases = [

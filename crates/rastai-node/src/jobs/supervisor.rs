@@ -27,10 +27,11 @@
 //! ends it through `finish_download_job` with its `download_finished`, and `signal_job` stops its transfer through the
 //! stop handle in its record (contracts 4.4, "The node-native download job").
 //!
-//! A job runs in an environment its starter named (`JobOptions.environments`) or in a ready uv environment
-//! (environments.rs, M2-16). Not here yet: leases and sandbox reservations at admission (M3, M5), a job whose
-//! environment isn't ready kept `queued` with `RRS-H2006` while the daemon installs it (the daemon's scheduler runs
-//! `system.env.install` and starts the job again, M2-19; until then the node refuses it with `RRS-N0004`), and the
+//! A job runs in the folder `environment_folder` picks (environments.rs; contracts 4.4, M2-19): the ready uv
+//! environment of the bundle's current lock, else a developer-named folder its starter named
+//! (`JobOptions.environments`). A job with no such folder is refused with `RRS-N0004`, the backstop behind the
+//! daemon, which holds a job whose environment the node lists not ready (`RRS-H2006`) until the user installs it with
+//! `system.env.install` (M2-19). Not here yet: leases and sandbox reservations at admission (M3, M5), and the
 //! disk-free check at admission (`RRS-S3001`, with a job's space estimate).
 
 use std::path::{Path, PathBuf};
@@ -62,9 +63,7 @@ use rastai_transport::grpc_channel::connect_grpc_channel;
 use tokio::process::Child;
 use tonic::transport::Channel;
 
-use crate::environments::{
-    EnvironmentOptions, is_usable_named_environment, production_environment_options, ready_environment_folder,
-};
+use crate::environments::{EnvironmentOptions, environment_folder, production_environment_options};
 use crate::error::node_error_diagnostic;
 use crate::hardware::{AMD_VENDOR, NVIDIA_VENDOR};
 use crate::hardware_profile::gpu_refusal_reason;
@@ -108,7 +107,7 @@ pub const ENDED_JOBS_KEPT: usize = 256;
 const STDERR_TAIL_LINES: usize = 20;
 /// The kinds a Python worker runs (contracts 9.1). `plugin_module` joins with plugin_modules.rs (M4); `download`,
 /// `transfer` and `serve_fast` are node-native (M2, M9, M3); `daemon_task` never reaches a node.
-const PYTHON_JOB_KINDS: &[JobKind] = &[
+pub const PYTHON_JOB_KINDS: &[JobKind] = &[
     JobKind::ServeInspectable,
     JobKind::Train,
     JobKind::Eval,
@@ -133,8 +132,9 @@ pub struct JobOptions {
     pub host_reconnect_timeout: Duration,
     /// Environments named by whoever starts the node, beside the uv environments it syncs itself: the embedded node's
     /// start (rastai-server's daemon.rs) gives it one per folder of `<data>/envs/`, where a developer links the cpu
-    /// environment that `just env-cpu` syncs, and the tests give stand-ins. A job's environment is looked up here
-    /// first, then among the ready uv environments (environments.rs).
+    /// environment that `just env-cpu` syncs, and the tests give stand-ins. A job's environment is the ready uv
+    /// environment of the bundle's current lock, else the first developer-named folder here by name; a uv-shaped
+    /// folder here is never used (`environment_folder`, environments.rs; contracts 4.4).
     pub environments: Vec<JobEnvironment>,
     /// Where `download` jobs reach the Hub and how they wait (download_job.rs).
     pub downloads: DownloadJobOptions,
@@ -724,22 +724,6 @@ pub(crate) fn new_job_token() -> Result<String, String> {
     let bytes = random_bytes(JOB_TOKEN_BYTES).map_err(|error| format!("no job token could be made: {error:?}"))?;
     let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(hex.concat())
-}
-
-/// A ready uv environment's folder (one whose `.rastai-ready` holds the bundle's lock), else the first named folder
-/// of this id that is an environment at all: a folder named like a uv folder only with its own marker
-/// (`is_usable_named_environment`), so a folder a failed or killed sync left is never a job's environment.
-pub(crate) fn environment_folder(state: &NodeState, environment_id: &str) -> Option<PathBuf> {
-    if let Some(folder) = ready_environment_folder(state, environment_id) {
-        return Some(folder);
-    }
-    state
-        .job_options
-        .environments
-        .iter()
-        .filter(|environment| environment.environment_id == environment_id)
-        .find(|environment| is_usable_named_environment(&environment.folder))
-        .map(|environment| environment.folder.clone())
 }
 
 // ---- Watching a running job ----
