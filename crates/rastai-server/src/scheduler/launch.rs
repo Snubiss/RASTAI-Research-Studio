@@ -40,6 +40,8 @@ use crate::nodes::node_links::start_job_on_node;
 use crate::nodes::reconcile::{
     SnapshotScope, fail_unlaunchable_job, read_job, record_job_changes, settle_runs_later, tail_then_settle,
 };
+use crate::scheduler::downloads::{DOWNLOAD_KIND, download_is_held, read_download_spec};
+use crate::scheduler::queue::set_job_in_launch;
 use crate::server_state::Server;
 
 /// `runs/<run_id>/run.json` (contracts 8.4).
@@ -107,7 +109,12 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
     if !is_still_queued(server, &job.job_id).await {
         return;
     }
-    let spec = match read_run_job_spec(&server.paths, &job.run_id) {
+    // A download waits while an overlapping one is active or queued before it (6.6 step 8), checked under this lock.
+    let is_download = job.kind == DOWNLOAD_KIND;
+    if is_download && download_is_held(server, job) {
+        return;
+    }
+    let spec = match job_spec_of(server, job) {
         Ok(spec) if spec.job_id == job.job_id => spec,
         Ok(_) => {
             let problem = invalid_run_record("its job_spec is another job's");
@@ -119,9 +126,11 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
             return;
         }
     };
+    set_job_in_launch(server, &job.job_id);
     let info = match start_job_on_node(server, &job.node_id, spec).await {
         Ok(info) => info,
         Err(problem) => {
+            set_job_in_launch(server, "");
             log_warn(
                 "a queued job couldn't reach its node; it stays queued",
                 &[
@@ -137,7 +146,16 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
         let _held = server.scheduler.job_state_lock.lock().await;
         record_start(server, job, info).await
     };
+    set_job_in_launch(server, "");
     settle_runs_later(server, ended_runs);
+}
+
+/// The spec the job was submitted with: a download's `job_spec.json`, else the run's `run.json`.
+fn job_spec_of(server: &Server, job: &JobRow) -> Result<JobSpec, Diagnostic> {
+    if job.kind == DOWNLOAD_KIND {
+        return read_download_spec(&server.paths, &job.run_id);
+    }
+    read_run_job_spec(&server.paths, &job.run_id)
 }
 
 /// The tail starts before the job's state is recorded, so a settle the new state asks for waits for the tail to
@@ -147,7 +165,8 @@ pub async fn launch_job(server: &Arc<Server>, job: &JobRow) {
 /// A heartbeat that arrived during `StartJob` may have recorded the job's state already; what it brought is at
 /// least as new as this answer, so the answer is then not recorded, which keeps a job from moving back.
 async fn record_start(server: &Arc<Server>, job: &JobRow, info: JobInfo) -> Vec<String> {
-    if !is_terminal_job_state(info.state()) {
+    // A download writes no events.log: it has no run tail (contracts 4.4).
+    if !is_terminal_job_state(info.state()) && job.kind != DOWNLOAD_KIND {
         tail_then_settle(server, &job.node_id, &job.run_id);
     }
     if !job_row_is_queued(server, &job.job_id) {

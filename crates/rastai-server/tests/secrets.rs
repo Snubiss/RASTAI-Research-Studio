@@ -31,6 +31,7 @@ use rastai_server::error::server_error_diagnostic;
 use rastai_server::events::bus::subscribe;
 use rastai_server::keychain::{Keychain, KeychainFailure};
 use rastai_server::nodes::node_hub::{GET_SECRET_LIFETIME_SECONDS, answer_get_secret};
+use rastai_server::scheduler::queue::set_job_in_launch;
 use rastai_server::secrets::{
     SECRET_NAME_LIMIT_BYTES, SECRET_VALUE_LIMIT_BYTES, get_optional_secret, get_secret, list_secrets, replace_keychain,
 };
@@ -1336,6 +1337,27 @@ async fn get_secret_hands_a_starting_download_job_the_token() {
     let answer = answer_get_secret(&running.server, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
     assert_eq!(answer.value, HF_TOKEN);
     assert!(answer.diagnostic.is_none() && answer.expires_unix_ms > now_unix_ms());
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// M2-19: the daemon launches downloads, and its row stays `queued` until the node's StartJob answer is recorded, while
+// the node's job already asks for its token. A queued job whose StartJob is in flight is starting: it gets the token,
+// and the same queued row before or after that launch gets nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_secret_hands_a_download_in_launch_the_token() {
+    let paths = test_paths("sec-get-in-launch");
+    let running = start_test_daemon(&paths).await;
+    assert!(set(&running, "hf_token", HF_TOKEN).await.ok);
+    insert_job(&running, ELSEWHERE_NODE_ID, "download", "queued").await;
+    set_job_in_launch(&running.server, JOB_ID);
+    let answer = answer_get_secret(&running.server, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(answer.value, HF_TOKEN);
+    let refused = refusal(&running, "node_another", &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("other_node"));
+    set_job_in_launch(&running.server, "");
+    let refused = refusal(&running, ELSEWHERE_NODE_ID, &ask("hf_download", JOB_ID));
+    assert_eq!(refused, s4007("job_not_running"));
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }

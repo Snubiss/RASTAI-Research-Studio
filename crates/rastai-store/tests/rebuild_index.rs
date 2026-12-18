@@ -754,6 +754,91 @@ fn a_run_folder_without_a_run_json_is_passed_over_quietly() {
     remove_test_folder(&paths);
 }
 
+/// A download's `job_spec.json` as the daemon writes it: the spec in protobuf JSON and nothing else.
+fn download_spec_bytes(run_id: &str, job_id: &str, kind: JobKind) -> Vec<u8> {
+    let spec = JobSpec {
+        job_id: job_id.to_string(),
+        run_id: run_id.to_string(),
+        kind: kind as i32,
+        arguments_json: r#"{"model_ref":"acme/tiny","commit":"0123456789abcdef0123456789abcdef01234567"}"#.to_string(),
+        ..JobSpec::default()
+    };
+    serde_json::to_vec(&job_spec_to_json(&spec)).unwrap()
+}
+
+/// Run B made a download's folder: its run.json gone, its job_spec.json naming job B.
+fn make_run_b_a_download(paths: &DataPaths, spec_bytes: &[u8]) -> std::path::PathBuf {
+    let run_b = run_dir(paths, RUN_B);
+    std::fs::remove_file(run_b.join("run.json")).unwrap();
+    let spec_path = run_b.join("job_spec.json");
+    std::fs::write(&spec_path, spec_bytes).unwrap();
+    spec_path
+}
+
+// M2-19 (contracts 8.2): a folder with no run.json and a job_spec.json is a download's. Its job comes back queued,
+// kind download, on the embedded node, before the daemon log moves it to the state it reached; it has no runs row.
+#[test]
+fn a_downloads_job_spec_gives_its_job_row_back_before_the_daemon_log() {
+    let paths = test_paths("rebuild-download");
+    copy_fixture(&paths);
+    let live = index_live(&paths);
+    make_run_b_a_download(&paths, &download_spec_bytes(RUN_B, JOB_B, JobKind::Download));
+
+    let report = rebuild(&paths);
+
+    assert!(codes(&report).is_empty(), "reported {:?}", codes(&report));
+    let rebuilt = read_index(&paths);
+    assert_eq!(rows_of(&rebuilt, "runs").len(), 1, "a download has no runs row");
+    let quoted_job = format!("{JOB_B:?}");
+    let job_of = |tables: &[TableRows]| {
+        rows_of(tables, "jobs")
+            .iter()
+            .find(|row| row[0] == quoted_job)
+            .cloned()
+            .unwrap()
+    };
+    let job = job_of(&rebuilt);
+    // Columns: job_id, run_id, node_id, kind, state, pid, process_group_id, exit_code, error_code (contracts 8.2).
+    assert_eq!(job[1], format!("{RUN_B:?}"));
+    assert_eq!(job[2], format!("{NODE_ID:?}"), "the embedded node");
+    assert_eq!(job[3], "\"download\"");
+    let live_job = job_of(&live);
+    assert_eq!(job[4], live_job[4], "the daemon log moved it to the state it reached");
+    assert_eq!(job[8], live_job[8]);
+    remove_test_folder(&paths);
+}
+
+// A job_spec.json that can't be read, or is larger than 1 MiB, is RRS-S0006; one whose spec doesn't fit (not a
+// download, another folder's run, no job id, not JSON) is RRS-E2006. Neither fails the rebuild, and the job is left
+// out.
+#[test]
+fn a_job_spec_json_that_cant_be_used_is_reported_and_left_out() {
+    let too_large = vec![b' '; 1024 * 1024 + 1];
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("too-large", too_large, "RRS-S0006"),
+        ("train", download_spec_bytes(RUN_B, JOB_B, JobKind::Train), "RRS-E2006"),
+        (
+            "other-run",
+            download_spec_bytes(RUN_A, JOB_B, JobKind::Download),
+            "RRS-E2006",
+        ),
+        ("no-job", download_spec_bytes(RUN_B, "", JobKind::Download), "RRS-E2006"),
+        ("not-json", b"{ not json".to_vec(), "RRS-E2006"),
+    ];
+    for (name, bytes, code) in cases {
+        let paths = test_paths(&format!("rebuild-bad-spec-{name}"));
+        copy_fixture(&paths);
+        make_run_b_a_download(&paths, &bytes);
+
+        let report = rebuild(&paths);
+
+        assert_eq!(codes(&report), [code], "{name}");
+        let rebuilt = read_index(&paths);
+        assert_eq!(rows_of(&rebuilt, "jobs").len(), 1, "{name}: only run A's job");
+        remove_test_folder(&paths);
+    }
+}
+
 #[test]
 fn a_run_json_that_names_another_run_is_left_out() {
     let paths = test_paths("rebuild-foreign-record");

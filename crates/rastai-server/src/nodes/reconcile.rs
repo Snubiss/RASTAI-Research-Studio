@@ -39,7 +39,8 @@ use tokio::task::JoinHandle;
 
 use crate::events::daemon_events::record_daemon_event;
 use crate::indexing::run_tail::{spawn_run_tail, start_run_tails};
-use crate::nodes::node_links::{list_jobs_on_node, run_event_source};
+use crate::nodes::node_links::{list_jobs_on_node, mark_jobs_listed, nodes_waiting_for_job_list, run_event_source};
+use crate::scheduler::downloads::{DOWNLOAD_KIND, record_download_finished};
 use crate::scheduler::queue::wake_scheduler;
 use crate::scheduler::self_tests::start_automatic_self_test;
 use crate::server_state::Server;
@@ -50,6 +51,10 @@ const RUN_STATE_CHANGED_EVENT: &str = "run.state_changed";
 const EXIT_PREEMPTED: i32 = 75;
 const PREEMPTED_REASON: &str = "preempted";
 const CODE_GONE_WITHOUT_RECORD: &str = "RRS-J3002";
+/// A download that ended with its node (contracts 9.1).
+const CODE_LOST_WITH_NODE: &str = "RRS-J3007";
+/// The reason of a download the node took a cancel for but stopped before it ended (contracts 4.4).
+pub const CANCELLED_BEFORE_THE_END_REASON: &str = "cancelled; the node stopped before the job ended";
 /// Another worker writes the run's log (contracts 9.1): the run's state is that worker's, never this job's.
 const CODE_EVENT_LOG_LOCKED: &str = "RRS-J3006";
 /// The job states of a job that runs on its node: the node must list it.
@@ -82,18 +87,33 @@ pub enum SnapshotScope {
 pub async fn reconcile_node(server: &Arc<Server>, node_id: &str) {
     let listed = list_jobs_on_node(server, node_id).await;
     tail_open_runs(server, node_id);
+    record_job_list(server, node_id, listed).await;
+    wake_scheduler(server);
+}
+
+/// The scheduler's pass asks each connected node whose job list after its connect isn't recorded yet (its
+/// `ListJobs` failed) again, so the node opens to launches once one succeeds (contracts 4.4).
+pub async fn list_jobs_of_waiting_nodes(server: &Arc<Server>) {
+    for node_id in nodes_waiting_for_job_list(server) {
+        let listed = list_jobs_on_node(server, &node_id).await;
+        record_job_list(server, &node_id, listed).await;
+    }
+}
+
+/// Records a full snapshot and opens the node to launches; a failed `ListJobs` leaves it closed for the next pass.
+async fn record_job_list(server: &Arc<Server>, node_id: &str, listed: Result<Vec<JobInfo>, Diagnostic>) {
     match listed {
         Ok(jobs) => {
             apply_job_snapshot(server, node_id, &jobs, SnapshotScope::EveryJob).await;
+            mark_jobs_listed(server, node_id);
             // Once per connection, once the node's job list is recorded (contracts 4.4, "The automatic run").
             start_automatic_self_test(server, node_id);
         }
         Err(problem) => log_warn(
-            "a node's jobs couldn't be listed; the next heartbeat brings them",
+            "a node's jobs couldn't be listed; nothing is launched on it until they are",
             &[("node_id", node_id), ("code", &problem.code)],
         ),
     }
-    wake_scheduler(server);
 }
 
 /// Records every job state the snapshot changes, then settles the runs whose jobs ended.
@@ -115,19 +135,29 @@ pub async fn record_job_changes(server: &Server, node_id: &str, jobs: &[JobInfo]
             return Vec::new();
         }
     };
-    let mut changes = Vec::new();
+    let mut ended_runs = Vec::new();
     for info in jobs {
-        let row = rows.iter().find(|row| row.job_id == info.job_id);
-        if let Some(change) = row.and_then(|row| job_change(row, info)) {
-            changes.push((row.map(|row| row.run_id.clone()).unwrap_or_default(), change));
+        let Some(row) = rows.iter().find(|row| row.job_id == info.job_id) else {
+            continue;
+        };
+        let Some(change) = job_change(row, info) else {
+            continue;
+        };
+        // download.finished goes to the log before the job's final state (contracts 4.4).
+        let ends = JobState::try_from(change.to_state).is_ok_and(is_terminal_job_state);
+        if let (true, true, Some(finished)) = (ends, row.kind == DOWNLOAD_KIND, &info.download_finished) {
+            record_download_finished(server, row, finished).await;
         }
+        ended_runs.extend(record_changes(server, vec![(row.run_id.clone(), change)]).await);
     }
     if scope == SnapshotScope::EveryJob {
+        let mut changes = Vec::new();
         for row in rows.iter().filter(|row| is_vanished(row, jobs)) {
             changes.push((row.run_id.clone(), vanished_job_change(row)));
         }
+        ended_runs.extend(record_changes(server, changes).await);
     }
-    record_changes(server, changes).await
+    ended_runs
 }
 
 /// The move from a `jobs` row to what the node reports, or None when there is nothing to record: the same state, a
@@ -140,6 +170,9 @@ pub fn job_change(row: &JobRow, info: &JobInfo) -> Option<JobStateChanged> {
     }
     if moves_back_to_start(from, to) {
         return None;
+    }
+    if ends_a_taken_cancel(row, to, info.last_error.as_ref().map(|found| found.code.as_str())) {
+        return Some(cancelled_after_stopping(row));
     }
     let reason = match info.exit_code {
         Some(EXIT_PREEMPTED) => PREEMPTED_REASON.to_string(),
@@ -365,8 +398,41 @@ fn is_vanished(row: &JobRow, listed: &[JobInfo]) -> bool {
 }
 
 fn vanished_job_change(row: &JobRow) -> JobStateChanged {
+    if ends_a_taken_cancel(row, JobState::Failed, Some(CODE_GONE_WITHOUT_RECORD)) {
+        return cancelled_after_stopping(row);
+    }
     let gone = diagnostic(CODE_GONE_WITHOUT_RECORD, &[("job_id", &row.job_id)]);
     moved(row, JobState::Failed, Some(&gone))
+}
+
+/// A download the daemon recorded `stopping` (the node took its cancel) that then ended with its node or vanished:
+/// the user asked it to stop, so it ends `cancelled`, never resent (contracts 4.4, "A cancel is recorded once the node
+/// has taken it").
+fn ends_a_taken_cancel(row: &JobRow, to: JobState, code: Option<&str>) -> bool {
+    let lost = to == JobState::Failed && matches!(code, Some(CODE_LOST_WITH_NODE | CODE_GONE_WITHOUT_RECORD));
+    row.kind == DOWNLOAD_KIND && row.state == job_state_name(JobState::Stopping) && lost
+}
+
+fn cancelled_after_stopping(row: &JobRow) -> JobStateChanged {
+    JobStateChanged {
+        reason: CANCELLED_BEFORE_THE_END_REASON.to_string(),
+        ..moved(row, JobState::Cancelled, None)
+    }
+}
+
+/// `job.cancel` of a running download, once the node took the signal: `running → stopping`, under the job lock and
+/// only while the row is still `running` (a heartbeat may have recorded the end already). Returns the row's state
+/// after it.
+pub async fn record_download_stopping(server: &Server, job_id: &str) -> Option<String> {
+    let _held = server.scheduler.job_state_lock.lock().await;
+    let row = read_job(server, job_id)?;
+    if row.kind != DOWNLOAD_KIND || row.state != job_state_name(JobState::Running) {
+        return Some(row.state);
+    }
+    // `stopping` isn't final, so no run ends here and nothing is settled.
+    let change = moved(&row, JobState::Stopping, None);
+    record_changes(server, vec![(row.run_id.clone(), change)]).await;
+    read_job(server, job_id).map(|row| row.state)
 }
 
 /// The row's job moved by the daemon itself, with the reason when there is one.
@@ -490,6 +556,47 @@ mod tests {
         let gone = vanished_job_change(&row("running"));
         assert_eq!(gone.to_state, JobState::Failed as i32);
         assert_eq!(gone.diagnostic.unwrap().code, "RRS-J3002");
+    }
+
+    fn download_row(state: &str) -> JobRow {
+        JobRow {
+            kind: DOWNLOAD_KIND.to_string(),
+            ..row(state)
+        }
+    }
+
+    fn ended_with(code: &str) -> JobInfo {
+        JobInfo {
+            last_error: Some(diagnostic_to_proto(&diagnostic(code, &[("job_id", "job_a")]))),
+            ..info(JobState::Failed, None)
+        }
+    }
+
+    // A download whose cancel the node took ends `cancelled`, never `failed` with a code that would resend it
+    // (contracts 4.4, "A cancel is recorded once the node has taken it"; 9.1 stopping → cancelled).
+    #[test]
+    fn a_stopping_download_that_dies_with_its_node_or_vanishes_is_cancelled() {
+        let lost = job_change(&download_row("stopping"), &ended_with(CODE_LOST_WITH_NODE)).unwrap();
+        assert_eq!(lost.to_state, JobState::Cancelled as i32);
+        assert_eq!(lost.reason, CANCELLED_BEFORE_THE_END_REASON);
+        assert_eq!(lost.diagnostic, None);
+        let vanished = vanished_job_change(&download_row("stopping"));
+        assert_eq!(vanished.to_state, JobState::Cancelled as i32);
+        assert_eq!(vanished.diagnostic, None);
+    }
+
+    // Only a `stopping` download is turned: a running one, a train job, or another code keep the node's end.
+    #[test]
+    fn a_lost_download_that_was_not_stopping_keeps_its_failure() {
+        let running = job_change(&download_row("running"), &ended_with(CODE_LOST_WITH_NODE)).unwrap();
+        assert_eq!(running.to_state, JobState::Failed as i32);
+        assert_eq!(running.diagnostic.unwrap().code, CODE_LOST_WITH_NODE);
+        let train = job_change(&row("stopping"), &ended_with(CODE_LOST_WITH_NODE)).unwrap();
+        assert_eq!(train.to_state, JobState::Failed as i32);
+        let other = job_change(&download_row("stopping"), &ended_with("RRS-N3001")).unwrap();
+        assert_eq!(other.to_state, JobState::Failed as i32);
+        let vanished_running = vanished_job_change(&download_row("running"));
+        assert_eq!(vanished_running.diagnostic.unwrap().code, CODE_GONE_WITHOUT_RECORD);
     }
 
     // The daemon writes a run's end only for a job that ended badly, from a state that hasn't ended, along a 9.5 edge.

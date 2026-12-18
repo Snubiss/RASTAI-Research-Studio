@@ -3,6 +3,7 @@
 //!
 //! This file is a list of `pub mod` lines (contracts 12.2).
 
+pub mod downloads;
 pub mod launch;
 pub mod placement;
 pub mod queue;

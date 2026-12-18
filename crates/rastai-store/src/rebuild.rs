@@ -22,8 +22,10 @@
 //!   kept copy takes the old file's mode.
 //! - **Reading is tolerant.** A torn tail ends a log; a corrupt frame (`RRS-S2002`), a sequence gap (`RRS-S2003`)
 //!   or a record a run's log may not carry (`RRS-S2004`) ends it with that code in the report, and the rebuild goes
-//!   on with the next log. A run folder with no `run.json` was never indexed (`submit_job` writes the record before
-//!   the row), so it is passed over quietly. A `run.json` that can't be read (`RRS-S0006`) leaves its run out; one
+//!   on with the next log. A run folder with no `run.json` is a download's: its `job_spec.json` (at most 1 MiB)
+//!   gives the current job's `queued` row (kind `download`, the embedded node) before the daemon log moves it; a
+//!   folder with neither file was never indexed and is passed over quietly, and a `job_spec.json` that can't be read
+//!   (`RRS-S0006`) or doesn't fit (`RRS-E2006`) leaves the job out (contracts 8.2, M2-19). A `run.json` that can't be read (`RRS-S0006`) leaves its run out; one
 //!   with a value the rebuild can't use (`RRS-E2006` at that value: a run id that isn't its folder's, a `created_at`
 //!   that isn't a time, a `job_spec` of another run's job) leaves its run, or its job, out.
 //! - **Blobs.** An artifact whose home is this machine and whose blob is gone is dropped (`RRS-S1002`); with
@@ -47,8 +49,8 @@ use std::path::{Path, PathBuf};
 
 use rastai_core::ids::{IdPrefix, id_has_prefix};
 use rastai_core::paths::{
-    DataPaths, blobs_dir, rastai_db_broken_path, rastai_db_path, rastai_db_rebuilding_path, rastai_db_salvage_path,
-    runs_dir,
+    DataPaths, JOB_SPEC_FILE, blobs_dir, rastai_db_broken_path, rastai_db_path, rastai_db_rebuilding_path,
+    rastai_db_salvage_path, runs_dir,
 };
 use rastai_core::proto_json::job_spec_from_json;
 use rastai_core::states::{job_kind_name, job_state_name, run_kind_name};
@@ -62,6 +64,7 @@ use rastai_formats::limits::ImportLimits;
 use rastai_formats::validate::read_document;
 use rastai_proto::common::v1::JobState;
 use rastai_proto::events::v1::EventRecord;
+use rastai_proto::node::v1::{JobKind, JobSpec};
 
 use crate::blobs::blob_store::{BlobStore, has_blob, verify_blob};
 use crate::error::{StoreError, store_error_diagnostic};
@@ -106,6 +109,11 @@ const CODE_READ_FAILED: &str = "RRS-S0006";
 /// `RRS-E2006`, "Value isn't in its required form", at the value: what a document check reports for a value it
 /// can't use, here one that leaves a run or its job out of the rebuilt index.
 const CODE_VALUE_FORM: &str = "RRS-E2006";
+/// The most bytes of a `job_spec.json` a rebuild reads (contracts 8.2).
+const JOB_SPEC_READ_LIMIT: usize = 1024 * 1024;
+const JOB_SPEC_TOO_LARGE_REASON: &str = "the file is larger than 1 MiB";
+/// What a download's `job_spec.json` must hold.
+const JOB_SPEC_EXPECTED: &str = "the JobSpec of a download job of this run";
 /// The run record's document type, which a `run.json` must be.
 const RUN_RECORD_EXPECTED: &str = "a rastai.run_record document";
 /// The test-only points `RebuildOptions.pause_at` may name (contracts 15.9): the kill -9 test stops the rebuild
@@ -383,6 +391,10 @@ fn rebuild_from_run_folders(
     report: &mut RebuildReport,
 ) -> Result<(), StoreError> {
     for run_folder in list_run_folders(&runs_dir(paths)) {
+        if !has_run_record(&run_folder) {
+            rebuild_download_job(fresh, &run_folder, home_node_id, report)?;
+            continue;
+        }
         let Some(record) = read_run_record(&run_folder, report) else {
             continue;
         };
@@ -395,6 +407,129 @@ fn rebuild_from_run_folders(
         }
     }
     Ok(())
+}
+
+/// Whether the folder has a `run.json`, or anything in its place the rebuild should try to read and report. Only a
+/// missing one makes the folder a download's (contracts 8.2).
+fn has_run_record(run_folder: &Path) -> bool {
+    match std::fs::symlink_metadata(run_folder.join(RUN_RECORD_FILE)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
+// ---- Downloads: a run folder with no run.json (contracts 8.2, "Job rows without a run row"; M2-19) ----
+
+/// The `queued` row of the download job the folder's `job_spec.json` names, as `submit_job` writes it: kind
+/// `download`, the embedded node. The daemon log's records then move it. A folder with neither file was never a
+/// job's (a kill before the daemon wrote anything); a file that can't be read is `RRS-S0006` and one whose spec
+/// doesn't fit `RRS-E2006` in the report, and neither fails the rebuild.
+fn rebuild_download_job(
+    fresh: &SqliteConnection,
+    run_folder: &Path,
+    home_node_id: &str,
+    report: &mut RebuildReport,
+) -> Result<(), StoreError> {
+    let spec_path = run_folder.join(JOB_SPEC_FILE);
+    let Some(bytes) = read_job_spec_bytes(&spec_path, report) else {
+        return Ok(());
+    };
+    let Some(spec) = download_spec_from_bytes(&bytes, &spec_path, run_folder, report) else {
+        return Ok(());
+    };
+    let transaction = begin_transaction(fresh)?;
+    if read_job_run_id(&transaction, &spec.job_id)?.is_some_and(|owner| owner != spec.run_id) {
+        let found = format!("job {:?}", spec.job_id);
+        let expected = format!("a job of run {} that no other run names", spec.run_id);
+        report_unusable_value(report, &spec_path, "/job_id", &found, &expected);
+        return commit_transaction(transaction);
+    }
+    let job = JobRow {
+        job_id: spec.job_id,
+        run_id: spec.run_id,
+        node_id: home_node_id.to_string(),
+        kind: job_kind_name(JobKind::Download as i32),
+        state: job_state_name(JobState::Queued).to_string(),
+        pid: None,
+        process_group_id: None,
+        exit_code: None,
+        error_code: String::new(),
+    };
+    upsert_job(&transaction, &job)?;
+    commit_transaction(transaction)
+}
+
+/// The file's bytes, at most `JOB_SPEC_READ_LIMIT`; `None` when there is no file, and with `RRS-S0006` in the report
+/// when it can't be read or is larger.
+fn read_job_spec_bytes(spec_path: &Path, report: &mut RebuildReport) -> Option<Vec<u8>> {
+    let file_name = spec_path.display().to_string();
+    let file = match File::open(spec_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => {
+            report_unreadable(report, &file_name, &error.to_string());
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    let limit = (JOB_SPEC_READ_LIMIT + 1) as u64;
+    if let Err(error) = file.take(limit).read_to_end(&mut bytes) {
+        report_unreadable(report, &file_name, &error.to_string());
+        return None;
+    }
+    if bytes.len() > JOB_SPEC_READ_LIMIT {
+        report_unreadable(report, &file_name, JOB_SPEC_TOO_LARGE_REASON);
+        return None;
+    }
+    Some(bytes)
+}
+
+fn report_unreadable(report: &mut RebuildReport, file_name: &str, why: &str) {
+    let reason = format!("{file_name}: {why}");
+    report
+        .diagnostics
+        .push(diagnostic_at(CODE_READ_FAILED, &[("reason", &reason)], file_name));
+}
+
+/// The spec in the bytes, when it is a download's of this folder's run with a job id (`RRS-E2006` otherwise).
+fn download_spec_from_bytes(
+    bytes: &[u8],
+    spec_path: &Path,
+    run_folder: &Path,
+    report: &mut RebuildReport,
+) -> Option<JobSpec> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(bytes)
+        .map_err(|error| error.to_string())
+        .and_then(|value| job_spec_from_json(&value));
+    let spec = match parsed {
+        Ok(spec) => spec,
+        Err(reason) => {
+            let found = format!("a file that isn't a JobSpec in JSON ({reason})");
+            report_unusable_value(report, spec_path, "", &found, JOB_SPEC_EXPECTED);
+            return None;
+        }
+    };
+    let folder_name = run_folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if spec.kind() != JobKind::Download {
+        let found = format!("{:?}", job_kind_name(spec.kind));
+        report_unusable_value(report, spec_path, "/kind", &found, JOB_SPEC_EXPECTED);
+        return None;
+    }
+    if spec.run_id != folder_name || !id_has_prefix(&spec.run_id, IdPrefix::Run) {
+        let found = format!("{:?}", spec.run_id);
+        let expected = format!("{folder_name}, the name of its folder");
+        report_unusable_value(report, spec_path, "/run_id", &found, &expected);
+        return None;
+    }
+    if !id_has_prefix(&spec.job_id, IdPrefix::Job) {
+        let found = format!("{:?}", spec.job_id);
+        report_unusable_value(report, spec_path, "/job_id", &found, "a job id");
+        return None;
+    }
+    Some(spec)
 }
 
 /// The folders in `<data>/runs/`, sorted by name. No runs folder means no runs.

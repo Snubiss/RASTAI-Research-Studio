@@ -50,6 +50,7 @@ use crate::error::{ServerError, server_error_diagnostic};
 use crate::events::bus::publish;
 use crate::nodes::node_links::{link_state, node_of_session_token, note_heartbeat, session_token_is_current};
 use crate::nodes::reconcile::{SnapshotScope, apply_job_snapshot, read_job};
+use crate::scheduler::queue::job_is_in_launch;
 use crate::secrets::{HF_TOKEN_ACCOUNT, get_optional_secret};
 use crate::server_state::Server;
 use crate::shutdown::wait_until_stopping;
@@ -241,8 +242,11 @@ fn check_secret_purpose(server: &Server, node_id: &str, request: &GetSecretReque
     if job.kind != DOWNLOAD_JOB_KIND {
         return Err(REASON_PURPOSE_NOT_ALLOWED);
     }
-    let running = parse_job_state(&job.state).is_some_and(|state| RUNNING_JOB_STATES.contains(&state));
-    if !running {
+    let state = parse_job_state(&job.state);
+    let running = state.is_some_and(|state| RUNNING_JOB_STATES.contains(&state));
+    // A queued row whose StartJob is in flight is starting on the node; only the answer isn't recorded yet.
+    let starting = state == Some(JobState::Queued) && job_is_in_launch(server, &job.job_id);
+    if !(running || starting) {
         return Err(REASON_JOB_NOT_RUNNING);
     }
     Ok(())

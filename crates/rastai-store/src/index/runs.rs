@@ -43,13 +43,16 @@ const SELECT_RUN_ACKED_SEQUENCE: &str = "SELECT acked_sequence FROM runs WHERE r
 const SELECT_RUN_KIND: &str = "SELECT kind FROM runs WHERE run_id = ?1";
 const SET_RUN_STATE: &str = "UPDATE runs SET state = ?2, finished_unix_ms = ?3 WHERE run_id = ?1";
 const SET_RUN_PINNED: &str = "UPDATE runs SET pinned = ?2 WHERE run_id = ?1";
+// A job.state_changed record moves the job's existing row whatever its run: a download's and a daemon_task's rows
+// have no runs row (contracts 8.2, "Job rows without a run row", M2-19).
+const UPDATE_JOB_STATE: &str = "UPDATE jobs SET state = ?2, exit_code = ?3, error_code = ?4 WHERE job_id = ?1";
 // A job the daemon never recorded (a rebuild has no jobs rows to start from) gets the record's run and '' for the
-// node and kind, which the record doesn't carry. A job the daemon recorded keeps its own. A run with no row (a rebuild
-// left its run.json out) gets no job row either, as INSERT_RUN_TAG skips its tags: a job row must name a run row.
-const UPSERT_JOB_STATE: &str = "INSERT INTO jobs (job_id, run_id, node_id, kind, state, exit_code, error_code)
+// node and kind, which the record doesn't carry. A run with no row (a rebuild left its run.json out) gets no job row
+// either, as INSERT_RUN_TAG skips its tags: a job row must name a run row. Run after UPDATE_JOB_STATE, so an
+// existing row is never touched here.
+const INSERT_JOB_STATE: &str = "INSERT INTO jobs (job_id, run_id, node_id, kind, state, exit_code, error_code)
     SELECT ?1, ?2, '', '', ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM runs WHERE run_id = ?2)
-    ON CONFLICT (job_id) DO UPDATE SET state = excluded.state, exit_code = excluded.exit_code,
-        error_code = excluded.error_code";
+    ON CONFLICT (job_id) DO NOTHING";
 // Keyed by (run_id, sequence, name), so a re-sent record never counts twice (contracts 7.1).
 const UPSERT_RUN_METRIC: &str = "INSERT INTO run_metrics (run_id, sequence, step, name, value, emitted_unix_ms)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -265,15 +268,26 @@ pub(crate) fn set_run_pinned(
     Ok(())
 }
 
+/// Moves the job's existing row, whatever its run; with no row, inserts one only when the record's run has a `runs`
+/// row (contracts 8.2, M2-19).
 pub(crate) fn upsert_job_state(transaction: &SqliteTransaction<'_>, update: &JobStateUpdate) -> Result<(), StoreError> {
-    let parameters = [
+    let moved = [
+        text_value(&update.job_id),
+        text_value(&update.state),
+        optional_integer_value(update.exit_code),
+        text_value(&update.error_code),
+    ];
+    if execute(transaction, UPDATE_JOB_STATE, &moved)? > 0 {
+        return Ok(());
+    }
+    let inserted = [
         text_value(&update.job_id),
         text_value(&update.run_id),
         text_value(&update.state),
         optional_integer_value(update.exit_code),
         text_value(&update.error_code),
     ];
-    execute(transaction, UPSERT_JOB_STATE, &parameters)?;
+    execute(transaction, INSERT_JOB_STATE, &inserted)?;
     Ok(())
 }
 

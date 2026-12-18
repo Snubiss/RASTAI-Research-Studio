@@ -23,7 +23,8 @@ use rastai_store::index::runs::{JobFilter, JobRow, get_job, list_jobs};
 
 use crate::commands::context::{CommandContext, store_failure, sync_result};
 use crate::nodes::node_links::signal_job_on_node;
-use crate::nodes::reconcile::cancel_queued_job;
+use crate::nodes::reconcile::{cancel_queued_job, record_download_stopping};
+use crate::scheduler::downloads::DOWNLOAD_KIND;
 use crate::server_state::Server;
 
 const CODE_NO_SUCH_JOB: &str = "RRS-J0005";
@@ -34,7 +35,11 @@ const CANCEL_SIGNAL_NAME: &str = "CANCEL";
 const JOB_ENDED_REASON: &str = "the job has already ended";
 /// The command that starts each job kind (contracts 6.4). Cancelling a job needs that command's scope too. A kind
 /// not listed here is one no command of this build starts, so only a caller with `system.admin` may cancel it.
-const STARTING_COMMANDS: &[(&str, &str)] = &[("train", "train.start"), ("doctor_selftest", "system.doctor")];
+const STARTING_COMMANDS: &[(&str, &str)] = &[
+    ("train", "train.start"),
+    ("doctor_selftest", "system.doctor"),
+    ("download", "model.download"),
+];
 
 /// The jobs that match the filter, newest first.
 pub(crate) async fn list(
@@ -85,8 +90,13 @@ pub(crate) async fn cancel(
         .await
         .map_err(|problem| vec![problem])?;
     // The node moved the job to stopping when it took the signal (contracts 9.1); the row follows with the next
-    // heartbeat.
+    // heartbeat. A running download's row is moved now, so a node that stops before the job ends can't make it look
+    // lost and be sent again (contracts 4.4).
     summary.state = job_state_name(JobState::Stopping).to_string();
+    let running_download = row.kind == DOWNLOAD_KIND && state == JobState::Running;
+    if running_download && let Some(recorded) = record_download_stopping(context.server, &row.job_id).await {
+        summary.state = recorded;
+    }
     Ok(cancel_answer(summary))
 }
 

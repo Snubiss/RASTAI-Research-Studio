@@ -82,6 +82,8 @@ const BLOBS_FOLDER: &str = "blobs";
 const RUNS_FOLDER: &str = "runs";
 const DAEMON_FOLDER: &str = "daemon";
 const EVENTS_LOG_FILE: &str = "events.log";
+/// The `JobSpec` of a job whose run has no `run.json`, a download's (contracts 4.4, 8.4; M2-19).
+pub const JOB_SPEC_FILE: &str = "job_spec.json";
 // Rolled segments of the daemon log: `events-<n>.log`.
 const EVENTS_SEGMENT_STEM: &str = "events";
 const IDENTITY_FOLDER: &str = "identity";
@@ -309,6 +311,11 @@ pub fn run_dir(paths: &DataPaths, run_id: &str) -> PathBuf {
 
 pub fn run_events_log_path(paths: &DataPaths, run_id: &str) -> PathBuf {
     run_dir(paths, run_id).join(EVENTS_LOG_FILE)
+}
+
+/// `<data>/runs/<run_id>/job_spec.json`: the spec of a download's current job (contracts 4.4, 8.4; M2-19).
+pub fn run_job_spec_path(paths: &DataPaths, run_id: &str) -> PathBuf {
+    run_dir(paths, run_id).join(JOB_SPEC_FILE)
 }
 
 /// `<data>/daemon/events.log`: the daemon's durable event log, the segment being written.
@@ -809,6 +816,7 @@ mod tests {
             (rastai_db_salvage_path(&paths), "/r/data/rastai.db.salvage"),
             (runs_dir(&paths), "/r/data/runs"),
             (run_events_log_path(&paths, "run_01"), "/r/data/runs/run_01/events.log"),
+            (run_job_spec_path(&paths, "run_01"), "/r/data/runs/run_01/job_spec.json"),
             (daemon_events_log_path(&paths), "/r/data/daemon/events.log"),
             (daemon_events_segment_path(&paths, 3), "/r/data/daemon/events-3.log"),
             (daemon_key_path(&paths), "/r/data/identity/daemon.key"),
