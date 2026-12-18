@@ -340,7 +340,7 @@ fn download_options(state: &NodeState, egress: EgressTag) -> DownloadOptions {
 
 /// `hf.cache_dir`, else the Hugging Face tools' own cache (contracts 8.1). The home folder can't be unknown on a
 /// running node; if it is, the cache sits under the current folder, where the download then fails visibly.
-fn hub_cache_root(settings: &NodeSettings) -> PathBuf {
+pub fn hub_cache_root(settings: &NodeSettings) -> PathBuf {
     if let Some(folder) = &settings.hf_cache_dir_override {
         return folder.clone();
     }

@@ -24,7 +24,17 @@ const SERVE_ARGUMENTS: &[&str] = &["serve", "--headless", "--port", "0"];
 const HOME_VARIABLE: &str = "RASTAI_HOME";
 /// The hook's variable (rastai-node pause_points.rs; contracts 15.9).
 const PAUSE_VARIABLE: &str = "RASTAI_TEST_PAUSE_AT";
+/// The fake Hub's port, which a debug `rastai serve` sends every Hub request to (rastai-cli serve.rs; contracts 15.9).
+const HF_HUB_VARIABLE: &str = "RASTAI_TEST_HF_HUB";
+const SET_FLAG: &str = "--set";
+const HF_CACHE_SETTING: &str = "hf.cache_dir";
 const KILL_TOOL: &str = "kill";
+
+/// Where a row's daemon sends Hub requests and writes downloads.
+pub struct FakeHubTarget {
+    pub port: u16,
+    pub cache_folder: PathBuf,
+}
 
 /// A daemon process the row started.
 pub struct DaemonProcess {
@@ -43,7 +53,13 @@ impl DaemonProcess {
     /// its embedded node and its workers get `RASTAI_TEST_PAUSE_AT`; a point the daemon reaches before it serves
     /// can't be waited for this way, and no row names one.
     pub fn start(scenario: &Scenario, pause_at: Option<&str>) -> DaemonProcess {
-        let daemon = DaemonProcess::spawn(scenario, pause_at);
+        DaemonProcess::start_with_hub(scenario, pause_at, None)
+    }
+
+    /// `start`, with `hub` (the fake Hub's port and the Hugging Face cache folder) sending every Hub request to the
+    /// fake and every download into that folder.
+    pub fn start_with_hub(scenario: &Scenario, pause_at: Option<&str>, hub: Option<&FakeHubTarget>) -> DaemonProcess {
+        let daemon = DaemonProcess::spawn(scenario, pause_at, hub);
         let pid = daemon.process.id();
         scenario.wait_until("the daemon to serve daemon.sock", || {
             assert!(!has_exited(pid), "the daemon exited\n{}", scenario.describe());
@@ -52,7 +68,7 @@ impl DaemonProcess {
         daemon
     }
 
-    fn spawn(scenario: &Scenario, pause_at: Option<&str>) -> DaemonProcess {
+    fn spawn(scenario: &Scenario, pause_at: Option<&str>, hub: Option<&FakeHubTarget>) -> DaemonProcess {
         let output = OpenOptions::new()
             .create(true)
             .append(true)
@@ -63,11 +79,18 @@ impl DaemonProcess {
             .args(SERVE_ARGUMENTS)
             .env(HOME_VARIABLE, &scenario.folder)
             .env_remove(PAUSE_VARIABLE)
+            .env_remove(HF_HUB_VARIABLE)
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
             .stderr(output);
         if let Some(point) = pause_at {
             command.env(PAUSE_VARIABLE, point);
+        }
+        if let Some(hub) = hub {
+            let cache_setting = format!("{HF_CACHE_SETTING}={}", hub.cache_folder.display());
+            command
+                .env(HF_HUB_VARIABLE, hub.port.to_string())
+                .args([SET_FLAG, &cache_setting]);
         }
         DaemonProcess {
             process: command.spawn().unwrap(),

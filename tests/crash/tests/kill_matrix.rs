@@ -1,5 +1,6 @@
 //! The kill -9 matrix for the skeleton (flows/platform.md 6.5; plan M1-48): rows 1, 2, 3, 9, 11 and 13, one module
-//! each, on real processes, and the self-test's apply-before-end window (M2-20).
+//! each, on real processes, the self-test's apply-before-end window (M2-20) and the model download's row of
+//! contracts 4.4's crash-window table (M2-19).
 //!
 //! - **The daemon is the real `rastai serve --headless`**, a process of its own with `RASTAI_HOME` naming the row's
 //!   folder. The rows send it commands over daemon.sock, as the CLI does, and SIGKILL it.
@@ -15,6 +16,12 @@
 //! `#[ignore]`d and `just test-crash` builds the binary and runs them, one at a time. Linux only: the rows read /proc
 //! and signal with procps' `kill`, as the node does.
 
+// The download row's fake Hub; this binary uses only some of its answers.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../../fixtures/hf-server/fake_hub.rs"]
+mod fake_hub;
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod kill_matrix {
@@ -27,6 +34,7 @@ mod kill_matrix {
     mod daemon_kill_before_commit;
     mod daemon_kill_embedded_node;
     mod daemon_kill_mid_command;
+    mod daemon_kill_mid_download;
     mod daemon_kill_self_test_applied;
     mod daemon_kill_worker_finishes;
     mod worker_kill_mid_frame;

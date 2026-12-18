@@ -99,6 +99,8 @@ const COMMIT_HEX_DIGITS: usize = 40;
 const UNSAFE_NAME_REASON: &str = "it would leave the cache folder";
 /// The model card's key `parse_listing` reads the license from.
 const CARD_LICENSE_KEY: &str = "license";
+/// The model card's link to its license text (contracts 6.6, `license_url`).
+const CARD_LICENSE_LINK_KEY: &str = "license_link";
 /// How many readers `check_hub_answer` picks from: the file list, the Content-Range, the redirect and the plain id.
 const HUB_ANSWER_READERS: u8 = 4;
 
@@ -312,12 +314,15 @@ pub struct RepoFile {
     pub size: u64,
 }
 
+/// The Hub's listing of one revision, checked whole (`parse_listing`). `license` is the card's, cleaned and cut;
+/// `license_link` the card's `license_link` as the Hub gave it, untrusted text that only `license_url_of` reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RepoListing {
-    commit: String,
-    files: Vec<RepoFile>,
-    license: String,
-    gated: bool,
+pub struct RepoListing {
+    pub commit: String,
+    pub files: Vec<RepoFile>,
+    pub license: String,
+    pub license_link: String,
+    pub gated: bool,
 }
 
 #[derive(Deserialize)]
@@ -513,7 +518,7 @@ fn check_disk(repo_dir: &Path, files: &[RepoFile], options: &DownloadOptions) ->
 }
 
 /// The bytes the files need that aren't in `blobs/` yet; a partial file counts only for the part it lacks.
-fn bytes_still_needed(repo_dir: &Path, files: &[RepoFile]) -> io::Result<u64> {
+pub fn bytes_still_needed(repo_dir: &Path, files: &[RepoFile]) -> io::Result<u64> {
     let mut needed: u64 = 0;
     for file in files {
         if hf_cache::blob_path(repo_dir, &file.blob_name).exists() {
@@ -1145,7 +1150,7 @@ fn check_planned_commit(request: &DownloadRequest, listing: &RepoListing) -> Res
 /// Reads the Hub's listing. Every name and blob id must be plain, because each becomes part of a path; one refused
 /// name refuses the whole listing (RRS-N3017), before any file is picked from it. The license and gated flag are the
 /// card's, cleaned.
-fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError> {
+pub(crate) fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError> {
     let listing: ListingJson = serde_json::from_slice(body)
         .map_err(|error| connection_refused(format!("the file list didn't parse: {error}")))?;
     if !is_full_commit(&listing.sha) {
@@ -1160,10 +1165,15 @@ fn parse_listing(body: &[u8], repository: &str) -> Result<RepoListing, NodeError
         .get(CARD_LICENSE_KEY)
         .map(license_from_answer)
         .unwrap_or_default();
+    let license_link = match listing.card_data.get(CARD_LICENSE_LINK_KEY) {
+        Some(Value::String(link)) => link.clone(),
+        _ => String::new(),
+    };
     Ok(RepoListing {
         commit: listing.sha,
         files,
         license,
+        license_link,
         gated: gated_from_answer(&listing.gated),
     })
 }
@@ -1213,7 +1223,7 @@ fn is_plain_id(text: &str) -> bool {
 }
 
 /// `/api/models/<repo>/revision/<revision>?blobs=true`, where an empty revision is the default branch, `main`.
-fn listing_path(repo_id: &str, revision: &str) -> String {
+pub(crate) fn listing_path(repo_id: &str, revision: &str) -> String {
     format!(
         "/api/models/{}/revision/{}?blobs=true",
         percent_encode(repo_id, true),

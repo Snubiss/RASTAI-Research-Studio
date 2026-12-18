@@ -41,7 +41,7 @@ use rastai_node::error::node_error_diagnostic;
 use rastai_node::handshake::pin_daemon_key;
 use rastai_node::hardware::system_hardware_sources;
 use rastai_node::identity::{NodeIdentity, daemon_id_from_public_key, load_or_create_identity, public_key_bytes};
-use rastai_node::jobs::supervisor::{JobEnvironment, default_job_options};
+use rastai_node::jobs::supervisor::{JobEnvironment, JobOptions, default_job_options};
 use rastai_node::node::{NodeMode, NodeOptions, run_node};
 use rastai_store::data_dir_lock::{DaemonLock, take_daemon_lock};
 use rastai_store::index::kept_tables::list_tokens;
@@ -49,6 +49,7 @@ use rastai_store::index::reads::open_index_reader;
 use rastai_store::index::writes::IndexWrite;
 use rastai_store::store::{Store, open_store};
 use rastai_store::writer_thread::write_index;
+use rastai_transport::http_client::HttpTarget;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -115,6 +116,9 @@ pub struct DaemonOptions {
     pub set_flags: Vec<String>,
     /// Open the browser with a login code once healthy (rastai-cli acts on it, `daemon.open_browser`).
     pub open_browser: bool,
+    /// Where the daemon and its embedded node reach the Hugging Face Hub; None is huggingface.co. Only tests set it,
+    /// to the fake Hub (`fixtures/hf-server/fake_hub.rs`); no flag or setting does.
+    pub hf_hub: Option<HttpTarget>,
 }
 
 /// A started daemon: serving, and holding the lock until `wait_for_shutdown` releases it.
@@ -160,7 +164,7 @@ pub async fn start_daemon(paths: DataPaths, options: &DaemonOptions) -> Result<R
     let owner_token_hash = ensure_owner_token(&paths)?; // RRS-C1008, RRS-C1010: before any database or listener
     let store = open_store(&paths)?; // migrations, writer thread
     let identity = load_or_create_identity(&daemon_key_path(&paths))?; // RRS-N0006
-    let embedded_node = start_embedded_node(&paths, &settings.resolved, &identity)?;
+    let embedded_node = start_embedded_node(&paths, &settings.resolved, &identity, options.hf_hub.as_ref())?;
     let auth = new_auth_state(owner_token_hash, &daemon_id_prefix(&identity));
     load_scoped_tokens(&store, &auth)?;
     let preferred_port = preferred_port(options, &settings.resolved);
@@ -175,6 +179,7 @@ pub async fn start_daemon(paths: DataPaths, options: &DaemonOptions) -> Result<R
         identity,
         nodes,
     }));
+    use_hub_of_options(&server, options);
     replay_daemon_log(&server).await?; // index the daemon-log records after the cursor, before anything is served
     close_interrupted_commands(&server.store).await?; // RRS-C0005 on the rows a crash left unfinished
     discover_plugins(&server)?; // manifests and saved states only; nothing starts
@@ -202,6 +207,7 @@ fn start_embedded_node(
     paths: &DataPaths,
     settings: &ResolvedSettings,
     identity: &NodeIdentity,
+    hf_hub: Option<&HttpTarget>,
 ) -> Result<EmbeddedNode, ServerError> {
     let node_identity = load_or_create_identity(&node_key_path(paths))?;
     let node_id = node_id_from_public_key(&public_key_bytes(&node_identity));
@@ -212,7 +218,7 @@ fn start_embedded_node(
         paths: paths.clone(),
         settings: node_settings(settings),
         hardware_sources: system_hardware_sources(),
-        jobs: default_job_options(local_environments(paths)),
+        jobs: job_options_with_hub(local_environments(paths), hf_hub),
     };
     let (stop, stopped) = oneshot::channel();
     let thread = spawn_node_thread(options, stopped);
@@ -221,6 +227,24 @@ fn start_embedded_node(
         stop: Some(stop),
         thread,
     })
+}
+
+/// The embedded node's job options, with the Hub of `DaemonOptions.hf_hub` when a test named one.
+fn job_options_with_hub(environments: Vec<JobEnvironment>, hf_hub: Option<&HttpTarget>) -> JobOptions {
+    let mut options = default_job_options(environments);
+    if let Some(hub) = hf_hub {
+        options.downloads.hub = hub.clone();
+    }
+    options
+}
+
+/// The daemon's own Hub requests go where `DaemonOptions.hf_hub` says, when a test named one.
+fn use_hub_of_options(server: &Server, options: &DaemonOptions) {
+    let Some(hub) = &options.hf_hub else {
+        return;
+    };
+    let mut current = server.hf_hub.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *current = hub.clone();
 }
 
 /// Stops the embedded node and waits for its thread. Its jobs keep running.

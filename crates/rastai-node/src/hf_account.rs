@@ -23,7 +23,10 @@ use serde_json::Value;
 use rastai_transport::error::TransportError;
 use rastai_transport::http_client::{EgressTag, HttpRequest, HttpTarget, next_body_chunk, open_response_stream};
 
-use crate::downloads::{HF_REDIRECT_LIMIT, HubAccess, Route, header_value, percent_encode, route_for_location};
+use crate::downloads::{
+    HF_REDIRECT_LIMIT, HubAccess, RepoListing, Route, header_value, listing_path, parse_listing, percent_encode,
+    route_for_location,
+};
 use crate::error::NodeError;
 use crate::hf_cache;
 
@@ -60,6 +63,11 @@ const TOO_LARGE_ANSWER_REASON: &str = "its answer passed 4 MiB";
 const LOCATION_HEADER: &str = "location";
 /// The metadata query that lists each file with its LFS details, as the download's listing asks.
 const BLOBS_QUERY: &str = "?blobs=true";
+/// The longest `license_link` kept as a URL (contracts 6.6).
+const LICENSE_URL_LIMIT_BYTES: usize = 2048;
+const HTTPS_PREFIX: &str = "https://";
+const COMMIT_HEX_DIGITS: usize = 40;
+const NOT_A_COMMIT_REASON: &str = "it isn't a commit of 40 lowercase hex characters";
 
 /// Where the Hub is and the egress tag its requests report under (required for HTTPS, RRS-N3008).
 #[derive(Debug, Clone)]
@@ -245,6 +253,75 @@ fn next_probe_hop(
     } else {
         Ok(ProbeHop::Answered(true))
     }
+}
+
+/// The plan's Hub request (contracts 6.6 `model.download` step 4): the downloader's listing of `revision` (empty is
+/// `main`), with the token when there is one. 401 is `RRS-N3007`, 404 `RRS-N3004`, a redirect `RRS-N3015`, anything
+/// else or an answer past `HUB_ANSWER_LIMIT_BYTES` `RRS-N3014`. The listing is checked whole as the node checks it
+/// (`RRS-N3017`), and its commit must be 40 lowercase hex characters.
+pub async fn read_download_listing(
+    endpoint: &HubEndpoint,
+    token: Option<&str>,
+    repo_id: &str,
+    revision: &str,
+) -> Result<RepoListing, NodeError> {
+    check_repo_id(repo_id)?;
+    let what = format!("the file list of {repo_id}");
+    let path = listing_path(repo_id, revision);
+    let response = send_hub_request(hub_request(endpoint, "GET", path, token), &what).await?;
+    match response.status {
+        HTTP_OK => listing_from_body(&response.body, repo_id, &what),
+        HTTP_NOT_FOUND => Err(NodeError::ModelNotFound {
+            repository: repo_id.to_string(),
+            file_name: String::new(),
+        }),
+        other => Err(api_status_error(other, &what)),
+    }
+}
+
+fn listing_from_body(body: &[u8], repo_id: &str, what: &str) -> Result<RepoListing, NodeError> {
+    let listing = match parse_listing(body, repo_id) {
+        Ok(listing) => listing,
+        Err(refused @ NodeError::HubAnswerRefused { .. }) => return Err(refused),
+        Err(_) => return Err(unparsed_answer(what)),
+    };
+    let is_commit = listing.commit.len() == COMMIT_HEX_DIGITS
+        && listing
+            .commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_commit {
+        return Err(NodeError::HubAnswerRefused {
+            repository: repo_id.to_string(),
+            name: listing.commit,
+            reason: NOT_A_COMMIT_REASON.to_string(),
+        });
+    }
+    Ok(listing)
+}
+
+/// The plan's `license_url` (contracts 6.6, "Hub answers are untrusted text"): an `https://` link of at most 2048
+/// bytes as it is, whatever its host; a relative path (no scheme) that `is_safe_relative_name` accepts as the file on
+/// the Hub at the commit; anything else dropped. Without one, the model page for a gated repository and empty otherwise.
+pub fn license_url_of(license_link: &str, repo_id: &str, commit: &str, gated: bool) -> String {
+    let is_https = license_link.starts_with(HTTPS_PREFIX)
+        && license_link.len() <= LICENSE_URL_LIMIT_BYTES
+        && license_link.chars().all(|character| character.is_ascii_graphic());
+    if is_https {
+        return license_link.to_string();
+    }
+    // A link with a scheme other than https is no relative path, though its text may pass as one.
+    let is_relative_path = !license_link.contains(':') && hf_cache::is_safe_relative_name(license_link);
+    if is_relative_path && license_link.len() <= LICENSE_URL_LIMIT_BYTES {
+        return format!(
+            "{HF_MODEL_PAGE_PREFIX}{repo_id}/blob/{commit}/{}",
+            percent_encode(license_link, true)
+        );
+    }
+    if gated {
+        return format!("{HF_MODEL_PAGE_PREFIX}{repo_id}");
+    }
+    String::new()
 }
 
 /// The page a user accepts the license on: the model card's link, else the model's own page on the Hub.
@@ -441,6 +518,34 @@ fn is_bidi_control(character: char) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    // Contracts 6.6: an https link is kept whatever its host, a safe relative path is the file at the commit, anything
+    // else is dropped; a gated repository without one gets its model page.
+    #[test]
+    fn a_license_link_becomes_a_url_only_by_the_rule() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let url = |link: &str, gated: bool| license_url_of(link, "acme/tiny", commit, gated);
+        assert_eq!(url("https://example.org/license", false), "https://example.org/license");
+        assert_eq!(
+            url("LICENSE.md", false),
+            format!("https://huggingface.co/acme/tiny/blob/{commit}/LICENSE.md")
+        );
+        for dropped in [
+            "http://example.org/l",
+            "javascript:alert(1)",
+            "../LICENSE",
+            "/etc/passwd",
+            "a\\b",
+            "",
+        ] {
+            assert_eq!(url(dropped, false), "", "{dropped}");
+        }
+        assert_eq!(url("", true), "https://huggingface.co/acme/tiny");
+        assert_eq!(
+            url(&format!("https://e.org/{}", "a".repeat(2048)), true),
+            "https://huggingface.co/acme/tiny"
+        );
+    }
 
     // Control characters and the bidirectional overrides go; the rest is cut to 256 bytes at a character boundary.
     #[test]

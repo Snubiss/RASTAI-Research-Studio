@@ -6,6 +6,8 @@
 pub mod command;
 pub mod doctor;
 pub mod job;
+pub mod model;
+pub mod model_inspect;
 pub mod node;
 pub mod plugin;
 pub mod settings;

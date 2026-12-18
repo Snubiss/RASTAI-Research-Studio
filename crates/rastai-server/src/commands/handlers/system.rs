@@ -231,7 +231,7 @@ fn license_answer(result: HfLicenseCheckResult) -> CommandOutput {
 }
 
 /// Why a license check stopped: no token for a gated model, or a diagnostic.
-enum LicenseFailure {
+pub(crate) enum LicenseFailure {
     NoToken,
     Refused(Vec<Diagnostic>),
 }
@@ -244,14 +244,14 @@ impl From<Vec<Diagnostic>> for LicenseFailure {
 
 /// A gated model needs the token. When the lookup that needs it fails (`RRS-S4002`, `RRS-S4004`), that is the
 /// answer; when no store holds it, `RRS-N3007` with the fix `hf.login`.
-fn missing_token_failure(server: &Server) -> Vec<Diagnostic> {
+pub(crate) fn missing_token_failure(server: &Server) -> Vec<Diagnostic> {
     match get_secret(&server.secrets, &server.paths, HF_TOKEN_ACCOUNT) {
         Err(error) => server_failure(&error),
         Ok(_) => hub_failure(&NodeError::HfTokenRejected),
     }
 }
 
-async fn check_license_with_hub(
+pub(crate) async fn check_license_with_hub(
     endpoint: &HubEndpoint,
     token: Option<&str>,
     repo_id: &str,
@@ -284,7 +284,7 @@ async fn check_license_with_hub(
 
 /// The Hub as `hf.*` reaches it, with an egress tag whose reports `forward_egress_reports` takes, under the purpose of
 /// the daemon's own Hub API requests.
-fn hub_endpoint(server: &Server, subject_id: &str) -> (HubEndpoint, mpsc::Receiver<EgressReport>) {
+pub(crate) fn hub_endpoint(server: &Server, subject_id: &str) -> (HubEndpoint, mpsc::Receiver<EgressReport>) {
     let (reports, receiver) = mpsc::channel(EGRESS_REPORT_BUFFER);
     let hub = server
         .hf_hub
@@ -301,7 +301,7 @@ fn hub_endpoint(server: &Server, subject_id: &str) -> (HubEndpoint, mpsc::Receiv
 }
 
 /// Publishes each report as `egress.active` until the call holding the tag ends and drops it.
-async fn forward_egress_reports(server: &Server, mut reports: mpsc::Receiver<EgressReport>) {
+pub(crate) async fn forward_egress_reports(server: &Server, mut reports: mpsc::Receiver<EgressReport>) {
     while let Some(report) = reports.recv().await {
         publish(&server.bus, egress_event(report));
     }
@@ -328,13 +328,13 @@ fn egress_event(report: EgressReport) -> BusEvent {
     }
 }
 
-fn server_failure(error: &ServerError) -> Vec<Diagnostic> {
+pub(crate) fn server_failure(error: &ServerError) -> Vec<Diagnostic> {
     vec![server_error_diagnostic(error)]
 }
 
 /// A Hub failure as the command's diagnostic. A missing or rejected token points at `hf.login`; a license not
 /// accepted yet points at `hf.license.check` again, as its catalog entry says.
-fn hub_failure(error: &NodeError) -> Vec<Diagnostic> {
+pub(crate) fn hub_failure(error: &NodeError) -> Vec<Diagnostic> {
     let mut failure = node_error_diagnostic(error);
     if matches!(error, NodeError::HfTokenRejected) {
         failure.fix_command_id = HF_LOGIN_COMMAND_ID.to_string();
