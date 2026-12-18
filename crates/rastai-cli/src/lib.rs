@@ -8,6 +8,7 @@
 pub mod arguments;
 pub mod command_cache;
 pub mod daemon_client;
+pub mod doctor_bundle;
 pub mod error;
 pub mod exit_codes;
 pub mod follow;
