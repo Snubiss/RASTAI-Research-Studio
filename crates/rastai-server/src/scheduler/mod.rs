@@ -6,3 +6,4 @@
 pub mod launch;
 pub mod placement;
 pub mod queue;
+pub mod self_tests;

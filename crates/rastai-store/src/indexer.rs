@@ -47,9 +47,9 @@ use crate::index::journal::{FinishedCommand, record_command_finished};
 use crate::index::kept_tables::set_node_state;
 use crate::index::log_cursors::{read_log_cursor_for_writing, set_log_cursor};
 use crate::index::runs::{
-    JobStateUpdate, MetricValue, SavedCheckpoint, read_checkpoint_run_id, read_run_acked_sequence, replace_run_tags,
-    set_checkpoint_pinned, set_run_acked_sequence, set_run_pinned, set_run_state, upsert_checkpoint, upsert_job_state,
-    upsert_run_metric,
+    JobStateUpdate, MetricValue, SavedCheckpoint, read_checkpoint_run_id, read_run_acked_sequence, read_run_kind,
+    replace_run_tags, set_checkpoint_pinned, set_run_acked_sequence, set_run_pinned, set_run_state, upsert_checkpoint,
+    upsert_job_state, upsert_run_metric,
 };
 use crate::sqlite::SqliteTransaction;
 
@@ -69,6 +69,8 @@ const RUN_LOG_PARENT_RELATIONS: &[&str] = &[
     "exported_as",
 ];
 // pin.changed names what it pins by one of these (contracts 7.3).
+/// The run kind whose log alone may carry the self-test's records (contracts 7.1, 9.5).
+const DOCTOR_SELFTEST_RUN_KIND: &str = "doctor_selftest";
 const PIN_SUBJECT_RUN: &str = "run";
 const PIN_SUBJECT_CHECKPOINT: &str = "checkpoint";
 const PIN_SUBJECT_ARTIFACT: &str = "artifact";
@@ -193,8 +195,30 @@ fn check_run_log_record(
     match payload {
         Payload::CheckpointSaved(checkpoint) => check_checkpoint(transaction, run_id, record, checkpoint),
         Payload::ArtifactCreated(artifact) => check_artifact(transaction, run_id, record, artifact),
+        Payload::HardwareSelfTestStarted(_)
+        | Payload::HardwareGpuSelfTested(_)
+        | Payload::HardwareGpuSelfTestBegun(_) => check_self_test_run(transaction, run_id, record, payload),
         _ => Ok(()),
     }
+}
+
+/// The self-test's records belong only in a `doctor_selftest` run's log (contracts 7.1): anywhere else a job would
+/// be speaking for a self-test it isn't.
+fn check_self_test_run(
+    transaction: &SqliteTransaction<'_>,
+    run_id: &str,
+    record: &EventRecord,
+    payload: &Payload,
+) -> Result<(), StoreError> {
+    let kind = read_run_kind(transaction, run_id)?.unwrap_or_default();
+    if kind == DOCTOR_SELFTEST_RUN_KIND {
+        return Ok(());
+    }
+    let reason = format!(
+        "{} belongs only in a {DOCTOR_SELFTEST_RUN_KIND} run's log, and this run is a {kind:?} run",
+        payload_event_type(payload)
+    );
+    Err(refused_record(run_id, record, reason))
 }
 
 /// The payloads a run's log may carry (contracts 7.1): what the worker, a plugin's code in the job and the chain

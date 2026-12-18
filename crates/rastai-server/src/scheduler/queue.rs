@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 use crate::commands::context::{core_failure, store_failure};
 use crate::scheduler::launch::{RunStart, launch_job, write_run_record};
 use crate::scheduler::placement::node_is_ready;
+use crate::scheduler::self_tests::AutomaticSelfTests;
 use crate::server_state::Server;
 use crate::shutdown::wait_until_stopping;
 
@@ -51,6 +52,8 @@ pub struct Scheduler {
     pub job_state_lock: tokio::sync::Mutex<()>,
     /// Held by a launch across its `StartJob`; taken before `job_state_lock` when both are needed (see the top).
     pub launch_lock: tokio::sync::Mutex<()>,
+    /// The automatic self-tests this daemon submitted, for their bound (self_tests.rs, contracts 4.4).
+    pub automatic_self_tests: AutomaticSelfTests,
 }
 
 pub fn new_scheduler() -> Scheduler {
@@ -58,6 +61,7 @@ pub fn new_scheduler() -> Scheduler {
         wake: Notify::new(),
         job_state_lock: tokio::sync::Mutex::new(()),
         launch_lock: tokio::sync::Mutex::new(()),
+        automatic_self_tests: AutomaticSelfTests::default(),
     }
 }
 

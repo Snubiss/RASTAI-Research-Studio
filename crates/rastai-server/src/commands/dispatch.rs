@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::commands::arguments::invalid_arguments;
 use crate::commands::context::CommandContext;
-use crate::commands::handlers::{command, job, node, plugin, settings, system, token, train};
+use crate::commands::handlers::{command, doctor, job, node, plugin, settings, system, token, train};
 
 const CODE_UNKNOWN_COMMAND: &str = "RRS-C0001";
 const CODE_PLUGIN_COMMAND_NOT_AVAILABLE: &str = "RRS-P1004";
@@ -73,8 +73,9 @@ pub async fn dispatch(context: &CommandContext<'_>, arguments_json: &str) -> Res
         "token.revoke" => token::revoke(context, typed_arguments(command_id, arguments_json)?).await,
         "plugin.list" => plugin::list(context, typed_arguments(command_id, arguments_json)?).await,
         // The M2 commands are honest L0 stubs until their handlers land (ADR-0017, plan M2-12).
-        "system.hardware" | "system.env.list" | "system.env.install" | "system.doctor" | "system.bundle"
-        | "model.list" | "model.inspect" | "model.download" => not_yet_available(context),
+        "system.doctor" => doctor::doctor(context, typed_arguments(command_id, arguments_json)?).await,
+        "system.hardware" | "system.env.list" | "system.env.install" | "system.bundle" | "model.list"
+        | "model.inspect" | "model.download" => not_yet_available(context),
         _ => dispatch_secrets_jobs_and_nodes(context, arguments_json).await,
     }
 }

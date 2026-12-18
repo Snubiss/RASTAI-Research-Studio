@@ -43,8 +43,8 @@ use rastai_proto::events::v1::event_payload::Payload;
 use rastai_proto::events::v1::{EventPayload, EventRecord, NodeStateChanged};
 use rastai_proto::node::v1::node_service_client::NodeServiceClient;
 use rastai_proto::node::v1::{
-    HandshakeRequest, HandshakeResponse, JobInfo, JobSignal, JobSpec, ListJobsRequest, SignalJobRequest,
-    WatchRunEventsRequest,
+    GetHardwareRequest, GetHardwareResponse, HandshakeRequest, HandshakeResponse, JobInfo, JobSignal, JobSpec,
+    ListJobsRequest, SignalJobRequest, WatchRunEventsRequest,
 };
 use rastai_store::index::kept_tables::{NodeRow, get_node};
 use rastai_store::index::reads::open_index_reader;
@@ -311,6 +311,16 @@ pub async fn signal_job_on_node(
         Some(refusal) => Err(diagnostic_from_proto(&refusal)),
         None => Ok(()),
     }
+}
+
+/// `NodeService.GetHardware`: the node's live `HardwareProfile` (its self-test verdicts included), telemetry and
+/// environments (contracts 4.4). M2-20's `system.doctor` and its automatic run read the profile; a node that isn't
+/// connected, or a call that fails, is the link's own code.
+pub async fn get_hardware_on_node(server: &Server, node_id: &str) -> Result<GetHardwareResponse, Diagnostic> {
+    let mut channel = current_channel(server, node_id)?;
+    let request = session_request(GetHardwareRequest {}, &channel, node_id)?;
+    let answered = timed(channel.client.get_hardware(request)).await;
+    call_result(answered, node_id)
 }
 
 /// `NodeService.ListJobs`: every job the node knows, for reconciliation (contracts 4.4).
