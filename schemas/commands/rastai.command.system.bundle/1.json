@@ -5,7 +5,7 @@
       "description": "Pack logs, the hardware profile and versions into one file.",
       "properties": {
         "path": {
-          "description": "Where to write the zip, a path the user picks; a file already there is refused. The bundle never includes plugin-data.",
+          "description": "Where to write the zip: an absolute path outside Rastai's folders; a file already there is refused. The bundle reads only an allowlist of files, never auth or plugin-data.",
           "type": "string"
         }
       },
@@ -24,7 +24,7 @@
           "type": "string"
         },
         "size_bytes": {
-          "description": "The zip's size in bytes.",
+          "description": "The zip's size in bytes; 0 on a dry run.",
           "type": "integer"
         }
       },
@@ -40,7 +40,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Make support bundle",
   "title": "system.bundle",
-  "x-rastai-kind": "job",
+  "x-rastai-kind": "sync",
   "x-rastai-since-version": "0.1.0",
   "x-rastai-stability": "preview"
 }

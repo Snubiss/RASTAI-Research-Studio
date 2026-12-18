@@ -44,6 +44,8 @@ class SystemDoctorResult:
     node_id: str
     # The backend the self-test runs on; the verdicts arrive as events and in system.hardware.
     backend: str
+    # The doctor_selftest run the job writes; empty on a dry run.
+    run_id: str | None = None
 
 
 def system_doctor_result_from_json(data: dict[str, Any]) -> SystemDoctorResult:
@@ -51,6 +53,7 @@ def system_doctor_result_from_json(data: dict[str, Any]) -> SystemDoctorResult:
     return SystemDoctorResult(
         node_id=data["node_id"],
         backend=data["backend"],
+        run_id=None if "run_id" not in data else data["run_id"],
     )
 
 
@@ -59,4 +62,6 @@ def system_doctor_result_to_json(value: SystemDoctorResult) -> dict[str, Any]:
     data: dict[str, Any] = {}
     data["node_id"] = value.node_id
     data["backend"] = value.backend
+    if value.run_id is not None:
+        data["run_id"] = value.run_id
     return data

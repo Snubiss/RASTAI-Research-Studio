@@ -16,7 +16,7 @@
  * @property {string} [source_url] Where the document came from, if anywhere.
  * @property {Object<string, string>} [requires] Plugins the document needs: plugin id to semver range.
  * @property {string} run_id The run's id.
- * @property {"train" | "teach" | "rlhf" | "sweep" | "eval" | "lens" | "data_import" | "data_check" | "export" | "imported" | "external"} kind Run kind (contracts 9.5).
+ * @property {"train" | "teach" | "rlhf" | "sweep" | "eval" | "lens" | "data_import" | "data_check" | "export" | "imported" | "external" | "doctor_selftest"} kind Run kind (contracts 9.5).
  * @property {object} [job_spec] The job that ran it. Protobuf JSON of rastai.node.v1.JobSpec.
  * @property {RunRecipe} [recipe] Recipe and settings.
  * @property {string[]} [dataset_hashes] Each dataset snapshot's hash.

@@ -24,6 +24,10 @@
         "node_id": {
           "description": "The node the self-test runs on.",
           "type": "string"
+        },
+        "run_id": {
+          "description": "The doctor_selftest run the job writes; empty on a dry run.",
+          "type": "string"
         }
       },
       "required": [

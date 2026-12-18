@@ -4,7 +4,7 @@
 /// Numbers are never reused (layout rust-node-gateway-proto.md 3.3): a new payload takes the next free number.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EventPayload {
-    #[prost(oneof="event_payload::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19")]
+    #[prost(oneof="event_payload::Payload", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21")]
     pub payload: ::core::option::Option<event_payload::Payload>,
 }
 /// Nested message and enum types in `EventPayload`.
@@ -51,6 +51,11 @@ pub mod event_payload {
         DownloadFinished(super::DownloadFinished),
         #[prost(message, tag="19")]
         EgressActive(super::EgressActive),
+        #[prost(message, tag="20")]
+        HardwareSelfTestStarted(super::SelfTestStarted),
+        /// hardware.gpu_self_tested carries one GPU's verdict as it is; it needs no message of its own.
+        #[prost(message, tag="21")]
+        HardwareGpuSelfTested(super::super::super::common::v1::SelfTestVerdict),
     }
 }
 /// job.state_changed (durable, from the node). The transitions are contracts 9.1.
@@ -318,6 +323,19 @@ pub struct EgressActive {
     /// The job, download or conversation the connection belongs to, when there is one.
     #[prost(string, tag="3")]
     pub subject_id: ::prost::alloc::string::String,
+}
+/// hardware.self_test_started (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written once, before the
+/// first GPU check: the GPUs the self-test will test, in the order it tests them, and the software it tests them with.
+/// A hardware.gpu_self_tested record follows for each GPU the self-test finishes; the node gives a verdict to a GPU the
+/// worker was testing when it died or was killed (contracts 4.4).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SelfTestStarted {
+    /// Physical GPU indexes, ascending; empty on a CPU-only node.
+    #[prost(uint32, repeated, tag="1")]
+    pub gpu_indices: ::prost::alloc::vec::Vec<u32>,
+    /// The environment, GPUs and torch build the checks ran with (contracts 4.1 lists each field's source).
+    #[prost(message, optional, tag="2")]
+    pub fingerprint: ::core::option::Option<super::super::common::v1::HardwareFingerprint>,
 }
 /// Which output stream of a job's process a log line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

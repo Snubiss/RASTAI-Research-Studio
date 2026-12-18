@@ -85,8 +85,9 @@ pub struct GpuInfo {
     #[prost(string, tag="6")]
     pub driver_version: ::prost::alloc::string::String,
 }
-/// One GPU's numerical self-test verdict (platform flow 1.6; contracts 10.3, RRS-H1xxx). A GPU whose verdict is not
-/// usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in HardwareProfile.
+/// One GPU's numerical self-test verdict (platform flow 1.6; contracts 4.4 and 10.3, RRS-H1xxx). A GPU whose verdict
+/// is not usable gets no leases; the node writes the verdicts to hardware_profile.json and sends them in
+/// HardwareProfile. Also the payload of the hardware.gpu_self_tested event (contracts 7.3).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SelfTestVerdict {
     #[prost(uint32, tag="1")]
@@ -120,7 +121,8 @@ pub struct HardwareProfile {
     /// When the last self-test finished, in Unix milliseconds; 0 when none has run on this hardware.
     #[prost(int64, tag="8")]
     pub self_test_unix_ms: i64,
-    /// One verdict per visible GPU from the last self-test; empty on a CPU-only node or before any self-test.
+    /// One verdict per GPU the last self-test reached, ascending by gpu_index; empty on a CPU-only node or before any
+    /// self-test. A GPU with no verdict here, or one that isn't usable, runs no job (contracts 4.4, RRS-H1005).
     #[prost(message, repeated, tag="9")]
     pub self_tests: ::prost::alloc::vec::Vec<SelfTestVerdict>,
 }

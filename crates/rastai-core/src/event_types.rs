@@ -142,6 +142,18 @@ pub const EVENT_TYPES: &[EventTypeRow] = &[
         "rastai.events.v1.EgressActive",
         "daemon, node (from an `EgressReport`)",
     ),
+    m2_row(
+        "hardware.self_test_started",
+        EventClass::Durable,
+        "rastai.events.v1.SelfTestStarted",
+        "worker",
+    ),
+    m2_row(
+        "hardware.gpu_self_tested",
+        EventClass::Durable,
+        "rastai.common.v1.SelfTestVerdict",
+        "worker",
+    ),
 ];
 
 /// A row of the M1 event types: every one is `Preview` and arrived in the same version.

@@ -43,6 +43,7 @@ const RUN_KIND_VALUES: &[&str] = &[
     "export",
     "imported",
     "external",
+    "doctor_selftest",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +104,8 @@ pub enum RunKind {
     Export,
     Imported,
     External,
+    /// The numerical self-test's run (contracts 4.4, M2-20).
+    DoctorSelftest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -351,6 +354,7 @@ mod tests {
         RunKind::Export,
         RunKind::Imported,
         RunKind::External,
+        RunKind::DoctorSelftest,
     ];
 
     #[test]

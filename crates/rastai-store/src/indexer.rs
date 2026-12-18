@@ -97,7 +97,8 @@ pub fn apply_event_record(transaction: &SqliteTransaction<'_>, record: &EventRec
         // A plugin's `plugins.state` is the user's decision, written with `UpsertPlugin` when it is made; the
         // record also carries the host's own outcomes (`incompatible`, a `disabled` for a missing capability), which
         // are decided again at every start and must not be saved over that decision (layout 6.4, 12.1). Downloads and
-        // egress reports are shown on the bus and never stored in an index row (contracts 7.3).
+        // egress reports are shown on the bus and never stored in an index row (contracts 7.3). The self-test
+        // records are read by the node from the run's log, not indexed (contracts 4.4).
         Payload::JobProgress(_)
         | Payload::JobLogLine(_)
         | Payload::NodeHeartbeat(_)
@@ -106,7 +107,9 @@ pub fn apply_event_record(transaction: &SqliteTransaction<'_>, record: &EventRec
         | Payload::PluginStateChanged(_)
         | Payload::DownloadProgress(_)
         | Payload::DownloadFinished(_)
-        | Payload::EgressActive(_) => Ok(()),
+        | Payload::EgressActive(_)
+        | Payload::HardwareSelfTestStarted(_)
+        | Payload::HardwareGpuSelfTested(_) => Ok(()),
     }
 }
 
@@ -204,7 +207,9 @@ fn run_log_may_carry(payload: &Payload) -> bool {
         | Payload::CheckpointSaved(_)
         | Payload::ArtifactCreated(_)
         | Payload::DiagnosticReported(_)
-        | Payload::PluginEvent(_) => true,
+        | Payload::PluginEvent(_)
+        | Payload::HardwareSelfTestStarted(_)
+        | Payload::HardwareGpuSelfTested(_) => true,
         Payload::JobStateChanged(_)
         | Payload::JobProgress(_)
         | Payload::JobLogLine(_)
@@ -328,6 +333,8 @@ fn payload_event_type(payload: &Payload) -> &'static str {
         Payload::DownloadProgress(_) => "download.progress",
         Payload::DownloadFinished(_) => "download.finished",
         Payload::EgressActive(_) => "egress.active",
+        Payload::HardwareSelfTestStarted(_) => "hardware.self_test_started",
+        Payload::HardwareGpuSelfTested(_) => "hardware.gpu_self_tested",
     }
 }
 

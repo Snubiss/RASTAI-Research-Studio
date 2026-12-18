@@ -12,6 +12,7 @@
  * @typedef {object} SystemDoctorResult
  * @property {string} node_id The node the self-test runs on.
  * @property {string} backend The backend the self-test runs on; the verdicts arrive as events and in system.hardware.
+ * @property {string} [run_id] The doctor_selftest run the job writes; empty on a dry run.
  */
 
 export {};

@@ -201,7 +201,8 @@
         "data_check",
         "export",
         "imported",
-        "external"
+        "external",
+        "doctor_selftest"
       ],
       "type": "string"
     },

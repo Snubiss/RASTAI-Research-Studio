@@ -1,0 +1,31 @@
+{
+  "emitter": "worker",
+  "event_class": "durable",
+  "event_type": "hardware.gpu_self_tested",
+  "fields": [
+    {
+      "name": "gpu_index",
+      "number": 1,
+      "optional": false,
+      "repeated": false,
+      "type": "uint32"
+    },
+    {
+      "name": "usable",
+      "number": 2,
+      "optional": false,
+      "repeated": false,
+      "type": "bool"
+    },
+    {
+      "name": "diagnostic",
+      "number": 3,
+      "optional": false,
+      "repeated": false,
+      "type": "rastai.common.v1.Diagnostic"
+    }
+  ],
+  "payload_type": "rastai.common.v1.SelfTestVerdict",
+  "x-rastai-since-version": "0.1.0",
+  "x-rastai-stability": "preview"
+}

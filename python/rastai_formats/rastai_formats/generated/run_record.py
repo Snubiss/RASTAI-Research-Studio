@@ -42,7 +42,7 @@ class RunRecord:
     # The run's id.
     run_id: str
     # Run kind (contracts 9.5).
-    kind: Literal["train", "teach", "rlhf", "sweep", "eval", "lens", "data_import", "data_check", "export", "imported", "external"]
+    kind: Literal["train", "teach", "rlhf", "sweep", "eval", "lens", "data_import", "data_check", "export", "imported", "external", "doctor_selftest"]
     # The job that ran it. Protobuf JSON of rastai.node.v1.JobSpec.
     job_spec: dict[str, Any] | None = None
     # Recipe and settings.

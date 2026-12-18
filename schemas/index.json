@@ -87,12 +87,12 @@
       "schema_id": "rastai.command.settings.set/1"
     },
     {
-      "content_hash": "blake3:4beb87f2a8691f817447e9a2534a4f4393d01d04019565747e4f830b13635c90",
+      "content_hash": "blake3:ac81ad4464713f3da4897bc95ab80e86aa0a8a50d81202637149d33d42c7112c",
       "file": "commands/rastai.command.system.bundle/1.json",
       "schema_id": "rastai.command.system.bundle/1"
     },
     {
-      "content_hash": "blake3:669555ae598b009b16571fb092ec4fe7bd0c030efe70f4173f4c0b04e8363498",
+      "content_hash": "blake3:cd1f013e8bf21dc4e5cf71fc7ea40e128f09f845f0f4e9e5e18254c025e83db9",
       "file": "commands/rastai.command.system.doctor/1.json",
       "schema_id": "rastai.command.system.doctor/1"
     },
@@ -172,7 +172,7 @@
       "schema_id": "rastai.resume/1"
     },
     {
-      "content_hash": "blake3:541b1cb8f46daa24b31ab79b7d7dc327bf39458f27a6c604794bd3b715d7fabf",
+      "content_hash": "blake3:7dd251d4f53cbc5502b612d67d80473f472195147dfaec35ab0a4c4934193bcd",
       "file": "rastai.run_record/1.json",
       "schema_id": "rastai.run_record/1"
     },

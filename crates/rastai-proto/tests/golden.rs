@@ -20,7 +20,8 @@ use rastai_proto::events::v1::{
     ArtifactCreated, ArtifactParent, BusEvent, CheckpointSaved, CommandFinished, DiagnosticReported, DocumentChanged,
     DownloadFinished, DownloadProgress, EgressActive, EventPayload, EventRecord, EventTypeDescriptor, JobLogLine,
     JobProgress, JobStateChanged, ListEventTypesRequest, ListEventTypesResponse, NodeStateChanged, PinChanged,
-    PluginEventPayload, PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SubscribeRequest,
+    PluginEventPayload, PluginStateChanged, RunMetrics, RunStateChanged, RunTagsChanged, SelfTestStarted,
+    SubscribeRequest,
 };
 use rastai_proto::node::v1::{
     EnsureEnvironmentEvent, EnsureEnvironmentRequest, EnvironmentInfo, EnvironmentProgress, GetHardwareRequest,
@@ -107,6 +108,7 @@ const EVENTS_MESSAGES: &[(&str, RoundTrip)] = &[
     ("RunMetrics", round_trip::<RunMetrics>),
     ("RunStateChanged", round_trip::<RunStateChanged>),
     ("RunTagsChanged", round_trip::<RunTagsChanged>),
+    ("SelfTestStarted", round_trip::<SelfTestStarted>),
     ("SubscribeRequest", round_trip::<SubscribeRequest>),
 ];
 

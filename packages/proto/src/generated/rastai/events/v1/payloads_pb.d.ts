@@ -13,7 +13,7 @@
 
 import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import type { NodeTelemetry } from "../../common/v1/hardware_pb.js";
+import type { HardwareFingerprint, NodeTelemetry, SelfTestVerdict } from "../../common/v1/hardware_pb.js";
 import type { EvalRunState, JobState, NodeState, PluginState, RunState } from "../../common/v1/states_pb.js";
 import type { Diagnostic } from "../../common/v1/diagnostic_pb.js";
 
@@ -150,6 +150,20 @@ export declare type EventPayload = Message<"rastai.events.v1.EventPayload"> & {
      */
     value: EgressActive;
     case: "egressActive";
+  } | {
+    /**
+     * @generated from field: rastai.events.v1.SelfTestStarted hardware_self_test_started = 20;
+     */
+    value: SelfTestStarted;
+    case: "hardwareSelfTestStarted";
+  } | {
+    /**
+     * hardware.gpu_self_tested carries one GPU's verdict as it is; it needs no message of its own.
+     *
+     * @generated from field: rastai.common.v1.SelfTestVerdict hardware_gpu_self_tested = 21;
+     */
+    value: SelfTestVerdict;
+    case: "hardwareGpuSelfTested";
   } | { case: undefined; value?: undefined };
 };
 
@@ -831,6 +845,36 @@ export declare type EgressActive = Message<"rastai.events.v1.EgressActive"> & {
  * Use `create(EgressActiveSchema)` to create a new message.
  */
 export declare const EgressActiveSchema: GenMessage<EgressActive>;
+
+/**
+ * hardware.self_test_started (durable, from the doctor_selftest worker; M2-20, contracts 4.4). Written once, before the
+ * first GPU check: the GPUs the self-test will test, in the order it tests them, and the software it tests them with.
+ * A hardware.gpu_self_tested record follows for each GPU the self-test finishes; the node gives a verdict to a GPU the
+ * worker was testing when it died or was killed (contracts 4.4).
+ *
+ * @generated from message rastai.events.v1.SelfTestStarted
+ */
+export declare type SelfTestStarted = Message<"rastai.events.v1.SelfTestStarted"> & {
+  /**
+   * Physical GPU indexes, ascending; empty on a CPU-only node.
+   *
+   * @generated from field: repeated uint32 gpu_indices = 1;
+   */
+  gpuIndices: number[];
+
+  /**
+   * The environment, GPUs and torch build the checks ran with (contracts 4.1 lists each field's source).
+   *
+   * @generated from field: rastai.common.v1.HardwareFingerprint fingerprint = 2;
+   */
+  fingerprint?: HardwareFingerprint | undefined;
+};
+
+/**
+ * Describes the message rastai.events.v1.SelfTestStarted.
+ * Use `create(SelfTestStartedSchema)` to create a new message.
+ */
+export declare const SelfTestStartedSchema: GenMessage<SelfTestStarted>;
 
 /**
  * Which output stream of a job's process a log line came from.

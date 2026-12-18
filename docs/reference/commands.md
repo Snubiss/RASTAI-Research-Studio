@@ -29,7 +29,7 @@ is `stable`, `check-schema-diff` fails a breaking change to its schema (contract
 | `secret.set` | Store secret | sync | preview | 0.1.0 | `SecretSetArgs` | `SecretSetResult` |
 | `settings.get` | Show settings | sync | preview | 0.1.0 | `SettingsGetArgs` | `SettingsGetResult` |
 | `settings.set` | Change a setting | sync | preview | 0.1.0 | `SettingsSetArgs` | `SettingsSetResult` |
-| `system.bundle` | Make support bundle | job | preview | 0.1.0 | `SystemBundleArgs` | `SystemBundleResult` |
+| `system.bundle` | Make support bundle | sync | preview | 0.1.0 | `SystemBundleArgs` | `SystemBundleResult` |
 | `system.doctor` | Check hardware | job | preview | 0.1.0 | `SystemDoctorArgs` | `SystemDoctorResult` |
 | `system.env.install` | Install environment | job | preview | 0.1.0 | `SystemEnvInstallArgs` | `SystemEnvInstallResult` |
 | `system.env.list` | List environments | sync | preview | 0.1.0 | `SystemEnvListArgs` | `SystemEnvListResult` |
