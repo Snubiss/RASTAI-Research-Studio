@@ -82,9 +82,8 @@ pub async fn dispatch(context: &CommandContext<'_>, arguments_json: &str) -> Res
 }
 
 /// The rest of `dispatch`: the secret, Hugging Face, hardware and environment commands, then
-/// `dispatch_jobs_models_and_nodes`. Three matches
-/// in a row, each id in one of them, because one match of every arm is past clippy's cognitive-complexity limit
-/// (ADR-0023).
+/// `dispatch_jobs_models_and_nodes`. Three matches in a row, each id in one of them, because one match of every arm
+/// is past clippy's cognitive-complexity limit (ADR-0023).
 async fn dispatch_secrets_jobs_and_nodes(
     context: &CommandContext<'_>,
     arguments_json: &str,

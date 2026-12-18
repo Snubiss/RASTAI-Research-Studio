@@ -10,6 +10,11 @@
 //!   the kind (nodes/reconcile.rs `jobs_on_node`), so no `node_id` makes them take it.
 //! - **Its own loop.** Handlers get a `&Server`, so a command hands the task to `run_daemon_tasks`, the loop
 //!   daemon.rs starts beside the scheduler, which runs each on a task of its own.
+//! - **A ready plan ends at once** (6.6): when the plan says the environment is ready, the row goes `starting →
+//!   running → succeeded` with no `EnsureEnvironment` call and no sync, also when it is ready only through a
+//!   developer-named folder (review round 1 of #361, question 3).
+//! - **One install per environment.** A second `system.env.install` of the same node and environment while one is
+//!   live answers the live job instead of starting another, as `model.download` answers a live download.
 //! - **Progress** is each `EnvironmentProgress` as an ephemeral `job.progress` about the job: its fraction, and its
 //!   state and message as one line (7.3).
 //! - **Cancel.** `job.cancel` records the row `cancelled` (if it is still live) and drops the task's stream, which
@@ -67,12 +72,19 @@ pub struct DaemonTaskStart {
     cancelled: oneshot::Receiver<()>,
 }
 
-/// The daemon tasks of this daemon: the channel to their loop, and how to cancel each live one.
+/// A live install of this daemon: what it installs, and how `job.cancel` stops it.
+pub struct LiveInstall {
+    pub node_id: String,
+    pub environment_id: String,
+    cancel: oneshot::Sender<()>,
+}
+
+/// The daemon tasks of this daemon: the channel to their loop, and the live installs by job id.
 pub struct DaemonTasks {
     starts: mpsc::UnboundedSender<DaemonTaskStart>,
     /// Taken once by `run_daemon_tasks`.
     waiting_starts: Mutex<Option<mpsc::UnboundedReceiver<DaemonTaskStart>>>,
-    cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    installs: Mutex<HashMap<String, LiveInstall>>,
 }
 
 pub fn new_daemon_tasks() -> DaemonTasks {
@@ -80,27 +92,36 @@ pub fn new_daemon_tasks() -> DaemonTasks {
     DaemonTasks {
         starts,
         waiting_starts: Mutex::new(Some(waiting_starts)),
-        cancels: Mutex::new(HashMap::new()),
+        installs: Mutex::new(HashMap::new()),
     }
 }
 
 /// How an install ended: the row's final state and its diagnostic. None when the row was already final (cancelled).
 type TaskEnd = Option<(JobState, Option<Diagnostic>)>;
 
-/// `system.env.install`'s job: writes its `starting` row and hands the install to `run_daemon_tasks`. Returns the
-/// job's id.
+/// `system.env.install`'s job: answers a live install of the same node and environment, else writes a new job's
+/// `starting` row and either ends it `succeeded` at once (`ready`, the plan's) or hands the install to
+/// `run_daemon_tasks`. Returns the job's id.
 pub async fn start_environment_install(
     server: &Server,
     node_id: &str,
     request: EnsureEnvironmentRequest,
+    ready: bool,
 ) -> Result<String, Vec<Diagnostic>> {
-    let job_id = new_id(IdPrefix::Job).map_err(|error| core_failure(&error))?;
-    let row = starting_row(&job_id, node_id);
-    write_index(&server.store.index, IndexWrite::UpsertJob(row))
-        .await
-        .map_err(|error| store_failure(&error))?;
     let (cancel, cancelled) = oneshot::channel();
-    lock_cancels(server).insert(job_id.clone(), cancel);
+    let job_id = match reserve_install(server, node_id, &request.environment_id, cancel)? {
+        Reservation::Live(job_id) => return Ok(job_id),
+        Reservation::New(job_id) => job_id,
+    };
+    let row = starting_row(&job_id, node_id);
+    if let Err(error) = write_index(&server.store.index, IndexWrite::UpsertJob(row)).await {
+        lock_installs(server).remove(&job_id);
+        return Err(store_failure(&error));
+    }
+    if ready {
+        end_ready_install(server, &job_id).await;
+        return Ok(job_id);
+    }
     let start = DaemonTaskStart {
         job_id: job_id.clone(),
         node_id: node_id.to_string(),
@@ -115,6 +136,46 @@ pub async fn start_environment_install(
         );
     }
     Ok(job_id)
+}
+
+/// What `reserve_install` found: a live install of the same environment, or the id of a new one, now live.
+enum Reservation {
+    Live(String),
+    New(String),
+}
+
+/// Under one hold of the live installs: the live install of this node and environment, else a new job id entered as
+/// live, so two commands at once never start two installs.
+fn reserve_install(
+    server: &Server,
+    node_id: &str,
+    environment_id: &str,
+    cancel: oneshot::Sender<()>,
+) -> Result<Reservation, Vec<Diagnostic>> {
+    let mut installs = lock_installs(server);
+    let live = installs
+        .iter()
+        .find(|(_, install)| install.node_id == node_id && install.environment_id == environment_id);
+    if let Some((job_id, _)) = live {
+        return Ok(Reservation::Live(job_id.clone()));
+    }
+    let job_id = new_id(IdPrefix::Job).map_err(|error| core_failure(&error))?;
+    let install = LiveInstall {
+        node_id: node_id.to_string(),
+        environment_id: environment_id.to_string(),
+        cancel,
+    };
+    installs.insert(job_id.clone(), install);
+    Ok(Reservation::New(job_id))
+}
+
+/// A plan already `ready` (6.6): `starting → running → succeeded` (the existing 9.1 moves), no stream, no sync.
+async fn end_ready_install(server: &Server, job_id: &str) {
+    if record_daemon_task_move(server, job_id, JobState::Running, None).await {
+        record_daemon_task_move(server, job_id, JobState::Succeeded, None).await;
+    }
+    lock_installs(server).remove(job_id);
+    wake_scheduler(server);
 }
 
 /// The `starting` row of a new daemon task.
@@ -177,7 +238,7 @@ async fn run_environment_install(server: Arc<Server>, start: DaemonTaskStart) {
     if let Some((state, problem)) = end {
         record_daemon_task_move(&server, &job_id, state, problem.as_ref()).await;
     }
-    lock_cancels(&server).remove(&job_id);
+    lock_installs(&server).remove(&job_id);
     wake_scheduler(&server);
 }
 
@@ -206,8 +267,14 @@ async fn install_environment(
             Err(problem) => return Some((JobState::Failed, Some(problem))),
         }
     }
+    Some(end_without_info(last_problem, node_id))
+}
+
+/// A stream that ended without the ready info: `failed` with the last progress's diagnostic, else `RRS-N2002`
+/// (contracts 4.4).
+fn end_without_info(last_problem: Option<Diagnostic>, node_id: &str) -> (JobState, Option<Diagnostic>) {
     let problem = last_problem.unwrap_or_else(|| stream_ended(node_id));
-    Some((JobState::Failed, Some(problem)))
+    (JobState::Failed, Some(problem))
 }
 
 /// One item of the stream: progress is published (and its diagnostic kept), the info ends the task.
@@ -263,8 +330,8 @@ fn stream_ended(node_id: &str) -> Diagnostic {
 /// the row's state after it; None when the row can't be read.
 pub async fn cancel_daemon_task(server: &Server, job_id: &str) -> Option<String> {
     record_daemon_task_move(server, job_id, JobState::Cancelled, None).await;
-    if let Some(cancel) = lock_cancels(server).remove(job_id) {
-        let _ = cancel.send(());
+    if let Some(install) = lock_installs(server).remove(job_id) {
+        let _ = install.cancel.send(());
     }
     wake_scheduler(server);
     read_job(server, job_id).map(|row| row.state)
@@ -275,6 +342,9 @@ pub async fn cancel_daemon_task(server: &Server, job_id: &str) -> Option<String>
 pub async fn fail_leftover_daemon_tasks(server: &Server) {
     let rows = match daemon_task_rows(server) {
         Ok(rows) => rows,
+        // Enough to log: this runs right after `replay_daemon_log` and `close_interrupted_commands` read and wrote the
+        // same index (either failing stops the start), so a read failing here is a transient fault, and a row it
+        // leaves live can still be ended by `job.cancel`. The next start sweeps it again.
         Err(problem) => {
             log_warn(
                 "the daemon tasks a stop left couldn't be read",
@@ -303,11 +373,11 @@ fn first(mut diagnostics: Vec<Diagnostic>) -> Diagnostic {
     diagnostics.remove(0)
 }
 
-fn lock_cancels(server: &Server) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<()>>> {
+fn lock_installs(server: &Server) -> std::sync::MutexGuard<'_, HashMap<String, LiveInstall>> {
     server
         .scheduler
         .daemon_tasks
-        .cancels
+        .installs
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -324,6 +394,19 @@ mod tests {
         assert!(row.run_id.is_empty());
         assert_eq!(row.node_id, "node_1");
         assert!(row.error_code.is_empty());
+    }
+
+    // Review round 1 (M7): a stream that ends without the ready info fails with the last progress's diagnostic, else
+    // RRS-N2002.
+    #[test]
+    fn a_stream_without_the_info_fails_with_the_last_problem_or_n2002() {
+        let (state, problem) = end_without_info(None, "node_1");
+        assert_eq!(state, JobState::Failed);
+        assert_eq!(problem.map(|found| found.code).as_deref(), Some("RRS-N2002"));
+        let hash = diagnostic("RRS-H2005", &[]);
+        let (state, problem) = end_without_info(Some(hash), "node_1");
+        assert_eq!(state, JobState::Failed);
+        assert_eq!(problem.map(|found| found.code).as_deref(), Some("RRS-H2005"));
     }
 
     #[test]

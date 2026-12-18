@@ -1,6 +1,6 @@
 //! The kill -9 matrix for the skeleton (flows/platform.md 6.5; plan M1-48): rows 1, 2, 3, 9, 11 and 13, one module
-//! each, on real processes, the self-test's apply-before-end window (M2-20) and the model download's row of
-//! contracts 4.4's crash-window table (M2-19).
+//! each, on real processes, the self-test's apply-before-end window (M2-20), and the model download's row of
+//! contracts 4.4's crash-window table and the environment install's `daemon_task` row (M2-19).
 //!
 //! - **The daemon is the real `rastai serve --headless`**, a process of its own with `RASTAI_HOME` naming the row's
 //!   folder. The rows send it commands over daemon.sock, as the CLI does, and SIGKILL it.
@@ -35,6 +35,7 @@ mod kill_matrix {
     mod daemon_kill_embedded_node;
     mod daemon_kill_mid_command;
     mod daemon_kill_mid_download;
+    mod daemon_kill_mid_env_install;
     mod daemon_kill_self_test_applied;
     mod daemon_kill_worker_finishes;
     mod worker_kill_mid_frame;

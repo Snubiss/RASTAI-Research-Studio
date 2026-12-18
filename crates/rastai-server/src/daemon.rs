@@ -22,6 +22,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rastai_core::ids::node_id_from_public_key;
@@ -36,7 +37,7 @@ use rastai_core::settings::{
 };
 use rastai_diag::diagnostic::Diagnostic;
 use rastai_diag::logger::{LogLevel, LoggerSettings, init_logger, log_diagnostic, log_info, log_warn};
-use rastai_node::environments::{EnvironmentOptions, is_usable_named_environment};
+use rastai_node::environments::{CHECK_TIMEOUT_SECONDS, EnvironmentOptions, is_usable_named_environment};
 use rastai_node::error::node_error_diagnostic;
 use rastai_node::handshake::pin_daemon_key;
 use rastai_node::hardware::system_hardware_sources;
@@ -49,7 +50,7 @@ use rastai_store::index::reads::open_index_reader;
 use rastai_store::index::writes::IndexWrite;
 use rastai_store::store::{Store, open_store};
 use rastai_store::writer_thread::write_index;
-use rastai_transport::http_client::HttpTarget;
+use rastai_transport::http_client::{HttpTarget, sha256_digest};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -96,6 +97,10 @@ const NODE_START_POLL_MS: u64 = 50;
 const CODE_SOCKET_NOT_REACHABLE: &str = "RRS-N2004";
 /// `<data>/envs/<environment_id>-<lock_hash12>/`: the id is the folder name up to its first `-` (contracts 8.1).
 const ENVIRONMENT_FOLDER_SEPARATOR: char = '-';
+/// The parts of a test bundle folder (`test_bundle_environments`).
+const TEST_BUNDLE_ENVS_FOLDER: &str = "envs";
+const TEST_BUNDLE_UV_FOLDER: &str = "uv-bin";
+const TEST_BUNDLE_UV_PROGRAM: &str = "uv";
 
 /// The settings the daemon starts with, and what it noticed on the way.
 struct StartupSettings {
@@ -124,6 +129,9 @@ pub struct DaemonOptions {
     /// executable. Only tests set it, to a bundle with a stand-in uv (`tests/system_commands.rs`); no flag or setting
     /// does.
     pub uv_environments: Option<EnvironmentOptions>,
+    /// The scheduler's tick in seconds; None is the product's 5. Only tests set it, to prove a wake (a tick longer
+    /// than the test lets a pass start only when something woke the scheduler); no flag or setting does.
+    pub scheduler_tick_seconds: Option<u64>,
 }
 
 /// A started daemon: serving, and holding the lock until `wait_for_shutdown` releases it.
@@ -185,6 +193,9 @@ pub async fn start_daemon(paths: DataPaths, options: &DaemonOptions) -> Result<R
         nodes,
     }));
     use_hub_of_options(&server, options);
+    if let Some(tick_seconds) = options.scheduler_tick_seconds {
+        server.scheduler.tick_seconds.store(tick_seconds, Ordering::Relaxed);
+    }
     replay_daemon_log(&server).await?; // index the daemon-log records after the cursor, before anything is served
     close_interrupted_commands(&server.store).await?; // RRS-C0005 on the rows a crash left unfinished
     fail_leftover_daemon_tasks(&server).await; // RRS-J3005: before the scheduler's first pass (contracts 4.4)
@@ -232,6 +243,20 @@ fn start_embedded_node(
         node_id,
         stop: Some(stop),
         thread,
+    })
+}
+
+/// The bundle a test folder holds (the kill -9 tests' `RASTAI_TEST_UV_BUNDLE`, contracts 15.9): `envs/` for the
+/// environment projects and `uv-bin/uv`, a stand-in whose own SHA-256 is the pin, so a debug build's test runs it.
+/// None when the stand-in can't be read.
+pub fn test_bundle_environments(folder: &std::path::Path) -> Option<EnvironmentOptions> {
+    let uv_folder = folder.join(TEST_BUNDLE_UV_FOLDER);
+    let uv_bytes = std::fs::read(uv_folder.join(TEST_BUNDLE_UV_PROGRAM)).ok()?;
+    Some(EnvironmentOptions {
+        projects_folder: folder.join(TEST_BUNDLE_ENVS_FOLDER),
+        uv_folders: vec![uv_folder],
+        uv_sha256: sha256_digest(&uv_bytes),
+        check_timeout: Duration::from_secs(CHECK_TIMEOUT_SECONDS),
     })
 }
 

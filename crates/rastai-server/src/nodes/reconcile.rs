@@ -463,7 +463,7 @@ pub async fn record_daemon_task_move(
 
 /// The moves a daemon task makes (contracts 4.4, 9.1): `starting → running`, then an end from a live state; nothing
 /// once final, and never `running` again.
-pub fn daemon_task_may_move(from: JobState, to: JobState) -> bool {
+fn daemon_task_may_move(from: JobState, to: JobState) -> bool {
     match to {
         JobState::Running => from == JobState::Starting,
         _ => !is_terminal_job_state(from),

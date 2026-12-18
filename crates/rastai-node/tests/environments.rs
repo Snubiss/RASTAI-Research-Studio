@@ -172,6 +172,7 @@ fn fake_python_script(folder: &Path) -> String {
         r#"#!/bin/sh
 record='{folder}'
 echo "$*" >> "$record/check-calls.txt"
+echo "$0 $*" >> "$record/python-runs.txt"
 pwd > "$record/check-cwd.txt"
 if [ -e "$record/check-sleeps" ]; then echo $$ > "$record/check-pid.txt"; exec sleep 600; fi
 if [ -e "$(dirname "$0")/../{READY_MARKER_FILE}" ]; then echo present >> "$record/marker-at-check.txt"; else echo absent >> "$record/marker-at-check.txt"; fi
@@ -596,7 +597,8 @@ fn named_folder(folder: &Path, name: &str) -> PathBuf {
 // download environments.json gives (the figure its own disk check uses). After the install it is the ready uv folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_hardware_lists_each_usable_environment_ready_or_not() {
-    let mut node = start_test_node(NO_GPU).await;
+    // The bundle ships cuda13 too (review round 1, M20): a CPU box doesn't list it.
+    let mut node = start_test_node_with(NO_GPU, |_, folder| add_bundle_project(folder, "cuda13")).await;
     let before = environments(&mut node.client).await;
     let expected_download = (0.74_f64 * 1024.0 * 1024.0 * 1024.0).ceil() as u64;
     assert_eq!(
@@ -615,6 +617,32 @@ async fn get_hardware_lists_each_usable_environment_ready_or_not() {
     assert_eq!(after[0], info);
     assert_eq!(PathBuf::from(&after[0].path), cpu_folder(&node.folder.path));
     assert_eq!(after[0].expected_download_bytes, expected_download);
+}
+
+// The recorded RTX 5080 box can use cuda13, so it lists it beside cpu, not ready; cuda126 isn't in this bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gpu_box_lists_its_gpu_environment_beside_cpu() {
+    let mut node = start_test_node_with(RTX5080, |_, folder| add_bundle_project(folder, "cuda13")).await;
+    let listed = environments(&mut node.client).await;
+    let ids: Vec<(&str, bool)> = listed
+        .iter()
+        .map(|info| (info.environment_id.as_str(), info.ready))
+        .collect();
+    assert_eq!(ids, [("cpu", false), ("cuda13", false)], "{listed:?}");
+    let expected_cuda13 = (5.15_f64 * 1024.0 * 1024.0 * 1024.0).ceil() as u64;
+    assert_eq!(listed[1].expected_download_bytes, expected_cuda13);
+}
+
+/// Copies one more of the repository's environment projects into the test bundle.
+fn add_bundle_project(folder: &Path, environment_id: &str) {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(REPOSITORY_ENVS)
+        .join(environment_id);
+    let project = folder.join("bundle/envs").join(environment_id);
+    fs::create_dir_all(&project).unwrap();
+    for file in ["pyproject.toml", "uv.lock"] {
+        fs::copy(repository.join(file), project.join(file)).unwrap();
+    }
 }
 
 // A developer's `cpu-dev` serves cpu until the bundle's uv folder is ready, then the uv folder does (for listing and
@@ -641,10 +669,32 @@ async fn a_developer_folder_serves_its_id_until_the_uv_folder_is_ready() {
     assert_eq!(PathBuf::from(&listed[0].path), envs.join("cpu-alt"), "first by name");
     assert_eq!(PathBuf::from(&listed[1].path), envs.join("zz-dev"));
 
+    // Review round 1 (B1): a job runs where the listing says, the first developer folder by name...
+    let job_runs = || worker_interpreters(&folder);
+    let before = node.client.start_job(job_spec()).await.unwrap().into_inner();
+    assert!(before.last_error.is_none(), "{before:?}");
+    wait_until("the job to start in cpu-alt", || job_runs().len() == 1).await;
+    assert_eq!(job_runs(), [envs.join("cpu-alt/bin/python")]);
+
     let info = ensure(&mut node.client, cpu_request()).await.info.unwrap();
     let listed = environments(&mut node.client).await;
     assert_eq!(listed[0], info, "the ready uv folder wins");
     assert_eq!(listed[1].environment_id, "zz");
+    // ...and once the uv folder of the current lock is ready, there, though cpu-alt and cpu-dev still exist.
+    let after = node.client.start_job(job_spec()).await.unwrap().into_inner();
+    assert!(after.last_error.is_none(), "{after:?}");
+    wait_until("the job to start in the uv folder", || job_runs().len() == 2).await;
+    assert_eq!(job_runs()[1], cpu_folder(&folder).join("bin/python"));
+}
+
+/// The interpreter of each worker the node started (`-m rastai_worker run`), in order, from the stand-in's record.
+fn worker_interpreters(folder: &Path) -> Vec<PathBuf> {
+    let text = fs::read_to_string(folder.join("python-runs.txt")).unwrap_or_default();
+    text.lines()
+        .filter(|line| line.contains("rastai_worker run"))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(PathBuf::from)
+        .collect()
 }
 
 // A sync killed or failed before its marker leaves a uv folder that is never listed: the id stays `ready` false, so

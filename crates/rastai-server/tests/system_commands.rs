@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rastai_core::ids::{IdPrefix, new_id};
-use rastai_core::paths::{DataPaths, environments_dir};
+use rastai_core::paths::{DataPaths, daemon_events_log_path, environments_dir};
 use rastai_core::principal::owner_principal;
 use rastai_formats::documents::run_record::RunKind;
 use rastai_formats::hashing::hash_bytes;
@@ -25,14 +25,16 @@ use rastai_node::environments::EnvironmentOptions;
 use rastai_node::jobs::signals::{is_running_process, read_process_identity};
 use rastai_proto::commands::v1::ExecuteResponse;
 use rastai_proto::common::v1::JobState;
-use rastai_proto::events::v1::BusEvent;
 use rastai_proto::events::v1::event_payload::Payload;
-use rastai_proto::node::v1::{JobKind, JobSpec};
+use rastai_proto::events::v1::{BusEvent, EventRecord};
+use rastai_proto::node::v1::{EnsureEnvironmentRequest, JobKind, JobSpec};
 use rastai_server::daemon::{DaemonOptions, RunningDaemon};
 use rastai_server::events::bus::subscribe;
 use rastai_server::nodes::reconcile::{mark_running_jobs_lost, reconcile_node};
+use rastai_server::scheduler::daemon_tasks::start_environment_install;
 use rastai_server::scheduler::launch::RunStart;
 use rastai_server::scheduler::queue::submit_job;
+use rastai_store::event_log::reader::{FrameRead, open_event_log, read_next_frame};
 use rastai_store::index::reads::open_index_reader;
 use rastai_store::index::runs::{JobFilter, JobRow, get_job, list_jobs};
 use rastai_store::index::writes::IndexWrite;
@@ -41,7 +43,7 @@ use rastai_transport::http_client::sha256_digest;
 use serde_json::{Value, json};
 
 use common::{
-    execute_request, ok_result, options_on_any_port, remove_test_folder, response_codes, run_command,
+    QUIET_NODE_FLAG, execute_request, ok_result, options_on_any_port, remove_test_folder, response_codes, run_command,
     start_daemon_in_test, stop_test_daemon, test_paths,
 };
 
@@ -54,6 +56,9 @@ const WAIT_LIMIT: Duration = Duration::from_secs(30);
 const GOOD_CHECK_LINE: &str = r#"{"format_version": 1, "python_version": "3.12.3", "torch_version": "2.14.1+cpu", "backend": "cpu", "backend_version": "", "visible_devices": []}"#;
 /// The disk margin every test runs with, so the test machine's free disk always fits the cpu download.
 const NO_MARGIN_FLAG: &str = "storage.free_space_margin_bytes=0";
+/// A margin no disk has, so any plan that isn't ready fails its space check.
+const HUGE_MARGIN_FLAG: &str = "storage.free_space_margin_bytes=4611686018427387903";
+const HOUR_SECONDS: u64 = 3600;
 /// environments.json's `expected_download_gib` of cpu, in bytes (rounded up, as the node does).
 fn cpu_expected_download_bytes() -> u64 {
     (0.74_f64 * 1024.0 * 1024.0 * 1024.0).ceil() as u64
@@ -167,12 +172,25 @@ fn uv_calls(paths: &DataPaths) -> usize {
 
 /// A daemon on `paths` whose embedded node uses the bundle `bundle`, with `extra_flags`.
 async fn daemon_with_bundle(paths: &DataPaths, bundle: &EnvironmentOptions, extra_flags: &[&str]) -> RunningDaemon {
+    start_daemon_in_test(paths, &bundle_options(bundle, extra_flags)).await
+}
+
+fn bundle_options(bundle: &EnvironmentOptions, extra_flags: &[&str]) -> DaemonOptions {
     let mut set_flags = vec![NO_MARGIN_FLAG.to_string()];
     set_flags.extend(extra_flags.iter().map(|flag| (*flag).to_string()));
-    let options = DaemonOptions {
+    DaemonOptions {
         set_flags,
         uv_environments: Some(bundle.clone()),
         ..options_on_any_port()
+    }
+}
+
+/// A daemon whose scheduler passes only when woken (its tick an hour) and whose node beats only on a change: a job
+/// that leaves the queue proves something woke the scheduler.
+async fn daemon_woken_only(paths: &DataPaths, bundle: &EnvironmentOptions) -> RunningDaemon {
+    let options = DaemonOptions {
+        scheduler_tick_seconds: Some(HOUR_SECONDS),
+        ..bundle_options(bundle, &[QUIET_NODE_FLAG])
     };
     start_daemon_in_test(paths, &options).await
 }
@@ -251,19 +269,39 @@ fn state_moves(events: &Arc<Mutex<Vec<BusEvent>>>, job_id: &str) -> Vec<(i32, i3
         .collect()
 }
 
-/// The codes of the `diagnostic.reported` events about the subject.
-fn reported_codes(events: &Arc<Mutex<Vec<BusEvent>>>, subject_id: &str) -> Vec<String> {
-    let events = events.lock().unwrap();
-    events
-        .iter()
-        .filter_map(
-            |event| match event.payload.as_ref().and_then(|payload| payload.payload.as_ref()) {
-                Some(Payload::DiagnosticReported(reported)) if reported.subject_id == subject_id => {
-                    reported.diagnostic.as_ref().map(|diagnostic| diagnostic.code.clone())
-                }
-                _ => None,
-            },
-        )
+/// Every record of the daemon log, in order: what the daemon recorded durably, whenever a test subscribed.
+fn logged_records(paths: &DataPaths) -> Vec<EventRecord> {
+    let mut reader = open_event_log(&daemon_events_log_path(paths)).unwrap();
+    let mut records = Vec::new();
+    while let FrameRead::Record(record) = read_next_frame(&mut reader).unwrap() {
+        records.push(record);
+    }
+    records
+}
+
+/// The codes of the `diagnostic.reported` records about the subject, from the daemon log.
+fn logged_codes(paths: &DataPaths, subject_id: &str) -> Vec<String> {
+    logged_records(paths)
+        .into_iter()
+        .filter_map(|record| match record.payload.and_then(|payload| payload.payload) {
+            Some(Payload::DiagnosticReported(reported)) if reported.subject_id == subject_id => {
+                reported.diagnostic.map(|diagnostic| diagnostic.code)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `job.state_changed` moves of the job in the daemon log, as `from → to` state numbers.
+fn logged_moves(paths: &DataPaths, job_id: &str) -> Vec<(i32, i32)> {
+    logged_records(paths)
+        .into_iter()
+        .filter_map(|record| match record.payload.and_then(|payload| payload.payload) {
+            Some(Payload::JobStateChanged(change)) if change.job_id == job_id => {
+                Some((change.from_state, change.to_state))
+            }
+            _ => None,
+        })
         .collect()
 }
 
@@ -471,6 +509,59 @@ async fn an_install_is_a_daemon_task_that_ends_with_the_environment_ready() {
     remove_test_folder(&paths);
 }
 
+// Contracts 6.6, review round 1 (question 3, M5): a plan that is already `ready` ends `succeeded` at once, with no
+// EnsureEnvironment call and no sync, here ready only through a developer's `<data>/envs/cpu-dev`; and RRS-S3001 never
+// refuses a ready plan, even with a margin no disk has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_plan_ends_succeeded_at_once_without_a_sync() {
+    let paths = test_paths("sys-env-ready");
+    let bundle = prepare_bundle(&paths);
+    fs::create_dir_all(environments_dir(&paths).join("cpu-dev/bin")).unwrap();
+    let running = daemon_with_bundle(&paths, &bundle, &[HUGE_MARGIN_FLAG]).await;
+    let answer = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    let plan = ok_result(&answer)["plan"].clone();
+    assert_eq!(plan["ready"], true, "{plan}");
+    assert_eq!(plan["lock_hash"], "", "ready through the developer folder");
+    assert_eq!(plan["enough_space"], false);
+    let job = wait_for_state(&running, &answer.job_id, &["succeeded", "failed", "cancelled"]).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let expected = moves(&[
+        (JobState::Starting, JobState::Running),
+        (JobState::Running, JobState::Succeeded),
+    ]);
+    assert_eq!(logged_moves(&paths, &answer.job_id), expected);
+    assert_eq!(uv_calls(&paths), 0, "no sync");
+    let uv_folder = environments_dir(&paths).join(format!("cpu-{}", &cpu_lock_hash()[7..19]));
+    assert!(!uv_folder.exists(), "no EnsureEnvironment: the node made no uv folder");
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
+// Contracts 4.4, review round 1 (M18): `running` is recorded only once EnsureEnvironment's stream opened. A task whose
+// node can't be reached moves `starting → failed` with the link's code, never through `running`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_never_opens_fails_the_task_from_starting() {
+    let paths = test_paths("sys-env-unopened");
+    let bundle = prepare_bundle(&paths);
+    let running = daemon_with_bundle(&paths, &bundle, &[]).await;
+    let request = EnsureEnvironmentRequest {
+        environment_id: "cpu".to_string(),
+        ..EnsureEnvironmentRequest::default()
+    };
+    let job_id = start_environment_install(&running.server, "node_unconnected", request, false)
+        .await
+        .unwrap();
+    let job = wait_for_state(&running, &job_id, &["succeeded", "failed", "cancelled"]).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["error_code"], "RRS-N2002");
+    assert_eq!(
+        logged_moves(&paths, &job_id),
+        moves(&[(JobState::Starting, JobState::Failed)])
+    );
+    stop_test_daemon(running).await;
+    remove_test_folder(&paths);
+}
+
 // Contracts 6.6: the node's failure becomes the job's error_code (here uv's hash mismatch, RRS-H2005).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_sync_fails_the_job_with_the_nodes_code() {
@@ -493,7 +584,8 @@ async fn a_failed_sync_fails_the_job_with_the_nodes_code() {
 }
 
 // Contracts 4.4: the node's job list and a lost link never take a daemon task (no RRS-J3002, no `lost`); `job.cancel`
-// records it `cancelled` and drops the stream, which kills uv; nothing moves it afterwards.
+// records it `cancelled` and drops the stream, which kills uv; nothing moves it afterwards. A second install of the
+// same environment while one is live answers that job.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_stops_uv_and_the_node_links_never_move_a_daemon_task() {
     let paths = test_paths("sys-env-cancel");
@@ -505,6 +597,10 @@ async fn a_cancel_stops_uv_and_the_node_links_never_move_a_daemon_task() {
     let answer = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
     let job_id = answer.job_id.clone();
     wait_for_state(&running, &job_id, &["running"]).await;
+    // Review round 1 (N3): a second install of the same environment answers the live job.
+    let again = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
+    assert_eq!(again.job_id, job_id, "{again:?}");
+    assert_eq!(job_count(&running), 1);
     let pid_file = record.join("uv-pid.txt");
     wait_until("uv to start", || pid_file.exists()).await;
     let uv_pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
@@ -588,16 +684,17 @@ async fn a_restart_fails_the_live_daemon_task_with_rrs_j3005() {
 // `queued` with no state record; one `diagnostic.reported` RRS-H2006 about it is recorded per hold, `job.get` and
 // `job.list` show RRS-H2006 while its row's own error_code stays ''. A later pass that holds it again adds no record
 // (shown by a second job's hold, which comes from a pass that looked at the first job first). After a restart the
-// hold is recorded again. The install's end wakes the scheduler, which launches the job and drops the hold.
+// hold is recorded again: a second record, read from the daemon log. The scheduler only passes when woken here (an
+// hour's tick), so the job launching after the install proves that the install's end woke it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_waits_for_its_environment_until_the_install() {
     let paths = test_paths("sys-env-hold");
     let bundle = prepare_bundle(&paths);
-    let running = daemon_with_bundle(&paths, &bundle, &[]).await;
+    let running = daemon_woken_only(&paths, &bundle).await;
     let events = collect_events(&running);
     let first = submit_cpu_train_job(&running).await;
-    wait_until("the hold's record", || !reported_codes(&events, &first).is_empty()).await;
-    assert_eq!(reported_codes(&events, &first), ["RRS-H2006"]);
+    wait_until("the hold's record", || !logged_codes(&paths, &first).is_empty()).await;
+    assert_eq!(logged_codes(&paths, &first), ["RRS-H2006"]);
     let held = job_summary(&running, &first).await;
     assert_eq!(held["state"], "queued");
     assert_eq!(held["error_code"], "RRS-H2006");
@@ -610,29 +707,28 @@ async fn a_job_waits_for_its_environment_until_the_install() {
     assert_eq!(listed["jobs"][0]["error_code"], "RRS-H2006", "{listed}");
 
     let second = submit_cpu_train_job(&running).await;
-    wait_until("the second hold's record", || {
-        !reported_codes(&events, &second).is_empty()
-    })
-    .await;
-    assert_eq!(reported_codes(&events, &first), ["RRS-H2006"], "one record per hold");
-    assert!(state_moves(&events, &first).is_empty(), "no queued → queued record");
+    wait_until("the second hold's record", || !logged_codes(&paths, &second).is_empty()).await;
+    assert_eq!(logged_codes(&paths, &first), ["RRS-H2006"], "one record per hold");
+    assert!(logged_moves(&paths, &first).is_empty(), "no queued → queued record");
+    assert!(state_moves(&events, &first).is_empty());
     stop_test_daemon(running).await;
 
-    let running = daemon_with_bundle(&paths, &bundle, &[]).await;
-    let events = collect_events(&running);
+    let running = daemon_woken_only(&paths, &bundle).await;
     wait_until("the hold recorded again after the restart", || {
-        !reported_codes(&events, &first).is_empty() || job_is_held(&running, &first)
+        logged_codes(&paths, &first).len() == 2 && logged_codes(&paths, &second).len() == 2
     })
     .await;
-    wait_until("both holds rebuilt", || {
-        job_is_held(&running, &first) && job_is_held(&running, &second)
-    })
-    .await;
+    assert!(job_is_held(&running, &first) && job_is_held(&running, &second));
     let answer = run(&running, "system.env.install", json!({"backend": "cpu"}), false).await;
     wait_for_state(&running, &answer.job_id, &["succeeded"]).await;
     let launched = wait_for_state(&running, &first, &["starting", "running", "succeeded", "failed"]).await;
     assert_ne!(launched["error_code"], "RRS-H2006", "{launched}");
     assert!(!job_is_held(&running, &first));
+    assert_eq!(
+        logged_codes(&paths, &first),
+        ["RRS-H2006", "RRS-H2006"],
+        "one record per daemon start"
+    );
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
