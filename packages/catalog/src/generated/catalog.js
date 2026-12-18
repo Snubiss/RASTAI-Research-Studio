@@ -1724,9 +1724,9 @@ export const CATALOG = [
   {
     code: "RRS-H4001",
     severity: "warning",
-    title: "NVIDIA driver too old for CUDA 13; using cuda126",
-    message: "NVIDIA driver {driver_version} is too old for CUDA 13; using the cuda126 environment.",
-    basic_text: "Your graphics driver is a bit old, so Rastai uses an older GPU toolkit.",
+    title: "NVIDIA driver not known to support CUDA 13; using cuda126",
+    message: "NVIDIA driver {driver_version} isn't known to support CUDA 13 (it needs 580 or newer); using the cuda126 environment.",
+    basic_text: "Rastai can't confirm your graphics driver is new enough, so it uses an older GPU toolkit.",
     fix_text: "Update the NVIDIA driver for the newest toolkit.",
     fix_command_id: "",
     docs_anchor: "rrs-h4001",
@@ -2329,8 +2329,8 @@ export const CATALOG = [
   {
     code: "RRS-N0004",
     severity: "error",
-    title: "The node lacks a capability this job needs",
-    message: "Node {node_id} lacks the capability {capability} that this job needs.",
+    title: "The node lacks a capability this request needs",
+    message: "Node {node_id} lacks the capability {capability} that this request needs.",
     basic_text: "This computer can't run this kind of task.",
     fix_text: "Pick another node, or update this one.",
     fix_command_id: "",

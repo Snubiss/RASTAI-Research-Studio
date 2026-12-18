@@ -32,8 +32,8 @@
   {
     "code": "RRS-N0004",
     "severity": "error",
-    "title": "The node lacks a capability this job needs",
-    "message": "Node {node_id} lacks the capability {capability} that this job needs.",
+    "title": "The node lacks a capability this request needs",
+    "message": "Node {node_id} lacks the capability {capability} that this request needs.",
     "basic_text": "This computer can't run this kind of task.",
     "fix_text": "Pick another node, or update this one.",
     "docs_anchor": "rrs-n0004",

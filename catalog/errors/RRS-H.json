@@ -182,9 +182,9 @@
   {
     "code": "RRS-H4001",
     "severity": "warning",
-    "title": "NVIDIA driver too old for CUDA 13; using cuda126",
-    "message": "NVIDIA driver {driver_version} is too old for CUDA 13; using the cuda126 environment.",
-    "basic_text": "Your graphics driver is a bit old, so Rastai uses an older GPU toolkit.",
+    "title": "NVIDIA driver not known to support CUDA 13; using cuda126",
+    "message": "NVIDIA driver {driver_version} isn't known to support CUDA 13 (it needs 580 or newer); using the cuda126 environment.",
+    "basic_text": "Rastai can't confirm your graphics driver is new enough, so it uses an older GPU toolkit.",
     "fix_text": "Update the NVIDIA driver for the newest toolkit.",
     "docs_anchor": "rrs-h4001",
     "retired": false
