@@ -23,6 +23,18 @@
       "output_shapes": [[3, 64]],
       "parameter_count": 64,
       "flops": 0
+    },
+    {
+      "name": "llama_scale_after_cast",
+      "attributes": {
+        "size": 64,
+        "scale_after_cast": true,
+        "epsilon": 1e-5
+      },
+      "input_shapes": [[3, 64]],
+      "output_shapes": [[3, 64]],
+      "parameter_count": 64,
+      "flops": 0
     }
   ]
 }

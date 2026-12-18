@@ -127,6 +127,19 @@ const DEFAULT_EMBEDDING_SCALE: f64 = 1.0;
 /// keeps a scaled score from overflowing to infinity in float32.
 const MIN_SCORE_SCALE: f64 = 1e-6;
 const MAX_SCORE_SCALE: f64 = 1e6;
+/// The widest attention head (contracts 5.3). Real heads are 64 to 256 values wide; compiling a rotary attention op
+/// builds `head_dim / 2` frequencies on the CPU even for a model compiled on the meta device, so the size is capped far
+/// above every real model. The Python families' config readers use the same number (`families/family.py`).
+pub const MAX_HEAD_DIM: u64 = 4096;
+/// RoPE settings that keep every frequency, angle and yarn ramp bound finite (contracts 5.3). A base of 1 or more keeps
+/// the inverse frequencies at most 1 (below 1 they grow without bound), and yarn needs it above 1, since it divides by
+/// `ln(base)`; a factor of 1 or more keeps a scaled frequency from overflowing (Hugging Face requires it too); the
+/// llama3 band factors and the yarn betas inside the band range keep the band blend's division and yarn's logarithm
+/// finite for any `original_max_position`.
+const MIN_ROPE_BASE: f64 = 1.0;
+const MIN_ROPE_FACTOR: f64 = 1.0;
+const MIN_ROPE_BAND_NUMBER: f64 = 1e-6;
+const MAX_ROPE_BAND_NUMBER: f64 = 1e6;
 const EXPECTED_POSITIVE: &str = "a whole number of 1 or more";
 const EXPECTED_POSITIVE_NUMBER: &str = "a number above 0";
 const EXPECTED_CLASS_COUNT: &str = "a whole number of 2 or more: a classifier needs two classes at least";
@@ -134,12 +147,14 @@ const EXPECTED_PROBABILITY: &str = "a probability from 0 up to, but not includin
 const EXPECTED_SCORE_SCALE: &str = "a number from 0.000001 to 1000000: a scale outside that range turns the scores into \
                                     infinities and the softmax into NaN";
 const EXPECTED_EVEN_HEAD_DIM: &str = "an even number when rope is set: rotary embedding turns pairs of values";
+const EXPECTED_HEAD_DIM_BOUND: &str = "at most 4096 values per head";
 const EXPECTED_QK_NORM_OFFSET: &str = "true only with qk_norm: the offset is a setting of the query and key norms";
 const EXPECTED_WINDOW: &str = "a window of 1 or more tokens, and only for variant sliding";
 const EXPECTED_KV_HEADS: &str = "a head count of 1 or more that divides head_count; for variant gqa, fewer than \
      head_count; for variant mha, left out or equal to head_count";
-const EXPECTED_ROPE: &str = "a base above 0, a factor above 0, and original_max_position of 1 or more for llama3 and \
-     yarn";
+const EXPECTED_ROPE: &str = "a finite base of 1 or more and a finite factor of 1 or more; for llama3 and yarn an \
+     original_max_position of 1 or more; for llama3 a low_freq_factor below its high_freq_factor, both from 0.000001 \
+     to 1000000; for yarn a base above 1 and a beta_fast and a beta_slow from 0.000001 to 1000000";
 
 /// Token ids to vectors: `[...]` to `[..., embedding_size]`. `scale` multiplies each vector (Gemma 3 scales by the
 /// square root of its size); it changes no shape and no count.
@@ -152,12 +167,17 @@ pub struct EmbeddingAttributes {
 }
 
 /// RMS normalization over the last axis: `[..., size]` to `[..., size]`, with one learned scale per element.
-/// `scale_offset` adds one to the scale (Gemma 3 stores the scale as an offset from one).
+/// `scale_offset` adds one to the scale (Gemma 3 stores the scale as an offset from one). The values are normalized
+/// in float32; by default they are multiplied by the scale in float32 and cast back to the input's dtype once
+/// (Gemma 3). `scale_after_cast` casts the normalized values back first and multiplies by the scale in the input's
+/// dtype (Llama), which rounds twice in bf16 and is the same in float32.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RmsNormAttributes {
     pub size: u64,
     #[serde(default)]
     pub scale_offset: bool,
+    #[serde(default)]
+    pub scale_after_cast: bool,
     #[serde(default = "default_rms_epsilon")]
     pub epsilon: f64,
 }
@@ -587,6 +607,9 @@ fn check_attention(problems: &mut Vec<AttributeProblem>, attention: &AttentionAt
     require_positive(problems, "hidden_size", attention.hidden_size);
     require_positive(problems, "head_count", attention.head_count);
     require_positive(problems, "head_dim", attention.head_dim);
+    if attention.head_dim > MAX_HEAD_DIM {
+        problems.push(problem("head_dim", EXPECTED_HEAD_DIM_BOUND));
+    }
     if attention.rope.is_some() && !attention.head_dim.is_multiple_of(2) {
         problems.push(problem("head_dim", EXPECTED_EVEN_HEAD_DIM));
     }
@@ -629,12 +652,35 @@ fn score_scale_fits(scale: f64) -> bool {
     (MIN_SCORE_SCALE..=MAX_SCORE_SCALE).contains(&scale)
 }
 
+/// Whether every frequency the settings give is finite (the bounds are explained at MIN_ROPE_BASE). Each scaling kind
+/// checks the fields it reads; the others keep their defaults and are not read.
 fn rope_fits(rope: &RopeSettings) -> bool {
-    let scaled_with_length = match rope.scaling {
-        RopeScaling::Llama3 | RopeScaling::Yarn => rope.original_max_position > 0,
+    let base_fits = rope.base.is_finite() && rope.base >= MIN_ROPE_BASE;
+    let factor_fits = rope.factor.is_finite() && rope.factor >= MIN_ROPE_FACTOR;
+    let scaling_fits = match rope.scaling {
         RopeScaling::NoScaling | RopeScaling::Linear => true,
+        RopeScaling::Llama3 => rope.original_max_position > 0 && llama3_bands_fit(rope),
+        RopeScaling::Yarn => {
+            rope.base > MIN_ROPE_BASE
+                && rope.original_max_position > 0
+                && band_number_fits(rope.beta_fast)
+                && band_number_fits(rope.beta_slow)
+        }
     };
-    above_zero(rope.base) && above_zero(rope.factor) && scaled_with_length
+    base_fits && factor_fits && scaling_fits
+}
+
+/// The blend between llama3's bands divides by `high_freq_factor - low_freq_factor`, so the low factor must be below
+/// the high one, and both inside the band range so the difference can't round to 0 in float32.
+fn llama3_bands_fit(rope: &RopeSettings) -> bool {
+    band_number_fits(rope.low_freq_factor)
+        && band_number_fits(rope.high_freq_factor)
+        && rope.low_freq_factor < rope.high_freq_factor
+}
+
+/// False for NaN and the infinities too, which fall outside any range.
+fn band_number_fits(value: f64) -> bool {
+    (MIN_ROPE_BAND_NUMBER..=MAX_ROPE_BAND_NUMBER).contains(&value)
 }
 
 /// False for 0, a negative number and NaN, which a comparison with 0 can't say is positive.
@@ -717,6 +763,14 @@ fn describe_rms_norm() -> TypeDescription {
                 "Whether the learned scale is added to one (Gemma 3); false by default.",
             ),
             field(
+                "scale_after_cast",
+                FieldKind::Boolean,
+                OPTIONAL,
+                "Whether the normalized values are cast back to the input's dtype before the scale multiplies them, in \
+                 that dtype (Llama); false by default: the scale multiplies in float32 and the result is cast once \
+                 (Gemma 3).",
+            ),
+            field(
                 "epsilon",
                 FieldKind::Number,
                 OPTIONAL,
@@ -788,7 +842,7 @@ fn attention_size_fields() -> Vec<FieldDescription> {
             "head_dim",
             FieldKind::Integer,
             REQUIRED,
-            "Size of each head; even when rope is set.",
+            "Size of each head, at most 4096; even when rope is set.",
         ),
         field(
             "window",
@@ -838,7 +892,12 @@ fn describe_rope() -> TypeDescription {
         MODEL_SCHEMA_ID,
         "Rotary position embedding of an attention op's queries and keys.",
         vec![
-            field("base", FieldKind::Number, OPTIONAL, "Base frequency; 10000 by default."),
+            field(
+                "base",
+                FieldKind::Number,
+                OPTIONAL,
+                "Base frequency, 1 or more (above 1 for yarn); 10000 by default.",
+            ),
             field(
                 "scaling",
                 enum_of(ROPE_SCALING_VALUES),
@@ -849,7 +908,7 @@ fn describe_rope() -> TypeDescription {
                 "factor",
                 FieldKind::Number,
                 OPTIONAL,
-                "How far the context is extended; 1 by default.",
+                "How far the context is extended, 1 or more; 1 by default.",
             ),
             field(
                 "original_max_position",
@@ -861,25 +920,26 @@ fn describe_rope() -> TypeDescription {
                 "low_freq_factor",
                 FieldKind::Number,
                 OPTIONAL,
-                "llama3: the low frequency band's factor; 1 by default.",
+                "llama3: the low frequency band's factor, below high_freq_factor, from 0.000001 to 1000000; 1 by \
+                 default.",
             ),
             field(
                 "high_freq_factor",
                 FieldKind::Number,
                 OPTIONAL,
-                "llama3: the high frequency band's factor; 4 by default.",
+                "llama3: the high frequency band's factor, from 0.000001 to 1000000; 4 by default.",
             ),
             field(
                 "beta_fast",
                 FieldKind::Number,
                 OPTIONAL,
-                "yarn: the fast rotation bound; 32 by default.",
+                "yarn: the fast rotation bound, from 0.000001 to 1000000; 32 by default.",
             ),
             field(
                 "beta_slow",
                 FieldKind::Number,
                 OPTIONAL,
-                "yarn: the slow rotation bound; 1 by default.",
+                "yarn: the slow rotation bound, from 0.000001 to 1000000; 1 by default.",
             ),
         ],
     )
@@ -1175,7 +1235,18 @@ mod tests {
             panic!("{norm:?}");
         };
         assert!(!norm.scale_offset);
+        assert!(!norm.scale_after_cast);
         assert_eq!(norm.epsilon, DEFAULT_RMS_EPSILON);
+        let llama_norm = op_attributes_from_value(
+            "rms_norm",
+            &attributes_of(json!({"size": 16, "scale_after_cast": true, "scale_offset": true})),
+        );
+        let Some(Ok(OpAttributes::RmsNorm(llama_norm))) = llama_norm else {
+            panic!("{llama_norm:?}");
+        };
+        // Both together have a meaning (the offset scale multiplies after the cast), so neither is a problem.
+        assert!(llama_norm.scale_after_cast && llama_norm.scale_offset);
+        assert!(op_attribute_problems(&OpAttributes::RmsNorm(llama_norm)).is_empty());
         let attention = op_attributes_from_value(
             "attention",
             &attributes_of(json!({"variant": "mha", "hidden_size": 16, "head_count": 2, "head_dim": 8})),
@@ -1369,6 +1440,169 @@ mod tests {
         rope.scaling = RopeScaling::Linear;
         rope.original_max_position = 0;
         assert!(rope_fits(&rope));
+    }
+
+    fn llama3_rope() -> RopeSettings {
+        RopeSettings {
+            base: 500_000.0,
+            scaling: RopeScaling::Llama3,
+            factor: 32.0,
+            original_max_position: 8192,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        }
+    }
+
+    fn yarn_rope() -> RopeSettings {
+        RopeSettings {
+            scaling: RopeScaling::Yarn,
+            ..llama3_rope()
+        }
+    }
+
+    fn head_dim_problems(head_dim: u64, rope: Option<RopeSettings>) -> Vec<&'static str> {
+        let mut typed = attention(AttentionVariant::Mha, None, None);
+        if let OpAttributes::Attention(attributes) = &mut typed {
+            attributes.head_dim = head_dim;
+            attributes.rope = rope;
+        }
+        op_attribute_problems(&typed)
+            .iter()
+            .map(|problem| problem.attribute)
+            .collect()
+    }
+
+    #[test]
+    fn a_head_dim_is_at_most_the_bound_with_or_without_rope() {
+        assert!(head_dim_problems(MAX_HEAD_DIM, None).is_empty());
+        assert!(head_dim_problems(MAX_HEAD_DIM, Some(plain_rope())).is_empty());
+        assert_eq!(head_dim_problems(MAX_HEAD_DIM + 1, None), ["head_dim"]);
+        assert_eq!(head_dim_problems(MAX_HEAD_DIM + 2, Some(plain_rope())), ["head_dim"]);
+        // Odd and too wide: both problems, each with its own expectation.
+        assert_eq!(
+            head_dim_problems(MAX_HEAD_DIM + 1, Some(plain_rope())),
+            ["head_dim", "head_dim"]
+        );
+        assert_eq!(MAX_HEAD_DIM, 4096);
+    }
+
+    #[test]
+    fn a_rope_base_must_be_finite_and_one_or_more() {
+        for (base, fits) in [
+            (1.0, true),
+            (0.999_999, false),
+            (0.5, false),
+            (0.0, false),
+            (-10_000.0, false),
+            (f64::INFINITY, false),
+            (f64::NAN, false),
+            (1.000_001, true),
+            (10_000.0, true),
+            (1e300, true),
+        ] {
+            let rope = RopeSettings { base, ..plain_rope() };
+            assert_eq!(rope_fits(&rope), fits, "base {base}");
+        }
+    }
+
+    #[test]
+    fn a_rope_factor_must_be_finite_and_one_or_more_for_every_kind() {
+        for scaling in [
+            RopeScaling::NoScaling,
+            RopeScaling::Linear,
+            RopeScaling::Llama3,
+            RopeScaling::Yarn,
+        ] {
+            for (factor, fits) in [
+                (1.0, true),
+                (32.0, true),
+                (1e300, true),
+                (0.999_999, false),
+                (0.0, false),
+                (f64::INFINITY, false),
+                (f64::NAN, false),
+            ] {
+                let rope = RopeSettings {
+                    scaling,
+                    factor,
+                    ..llama3_rope()
+                };
+                assert_eq!(rope_fits(&rope), fits, "{scaling:?} factor {factor}");
+            }
+        }
+    }
+
+    #[test]
+    fn llama3_band_factors_must_be_in_range_and_low_below_high() {
+        assert!(rope_fits(&llama3_rope()));
+        for (low, high, fits) in [
+            (1.0, 4.0, true),
+            (MIN_ROPE_BAND_NUMBER, MAX_ROPE_BAND_NUMBER, true),
+            (1.0, 1.000_001, true),
+            (4.0, 4.0, false),
+            (4.0, 1.0, false),
+            (MIN_ROPE_BAND_NUMBER / 2.0, 4.0, false),
+            (0.0, 4.0, false),
+            (-1.0, 4.0, false),
+            (1.0, MAX_ROPE_BAND_NUMBER * 2.0, false),
+            (1.0, f64::INFINITY, false),
+            (f64::NAN, 4.0, false),
+        ] {
+            let rope = RopeSettings {
+                low_freq_factor: low,
+                high_freq_factor: high,
+                ..llama3_rope()
+            };
+            assert_eq!(rope_fits(&rope), fits, "low {low} high {high}");
+        }
+        // The band factors are llama3's alone: linear and yarn don't read them.
+        let linear = RopeSettings {
+            scaling: RopeScaling::Linear,
+            low_freq_factor: 4.0,
+            high_freq_factor: 4.0,
+            ..llama3_rope()
+        };
+        assert!(rope_fits(&linear));
+    }
+
+    #[test]
+    fn yarn_betas_must_be_in_range() {
+        assert!(rope_fits(&yarn_rope()));
+        for (beta, fits) in [
+            (MIN_ROPE_BAND_NUMBER, true),
+            (MAX_ROPE_BAND_NUMBER, true),
+            (MIN_ROPE_BAND_NUMBER / 2.0, false),
+            (MAX_ROPE_BAND_NUMBER * 2.0, false),
+            (0.0, false),
+            (f64::NAN, false),
+        ] {
+            let fast = RopeSettings {
+                beta_fast: beta,
+                ..yarn_rope()
+            };
+            let slow = RopeSettings {
+                beta_slow: beta,
+                ..yarn_rope()
+            };
+            assert_eq!((rope_fits(&fast), rope_fits(&slow)), (fits, fits), "beta {beta}");
+        }
+        let without_length = RopeSettings {
+            original_max_position: 0,
+            ..yarn_rope()
+        };
+        assert!(!rope_fits(&without_length));
+        // yarn divides by ln(base), so its base must be above 1; the other kinds take 1.
+        let base_one = RopeSettings {
+            base: 1.0,
+            ..yarn_rope()
+        };
+        assert!(!rope_fits(&base_one));
+        assert!(rope_fits(&RopeSettings {
+            base: 1.0,
+            ..llama3_rope()
+        }));
     }
 
     #[test]
