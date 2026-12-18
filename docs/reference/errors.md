@@ -1862,7 +1862,7 @@ Source: `catalog/errors/RRS-N.json`.
 - **Severity:** error
 - **Message:** The Hugging Face Hub's answer for {repository} names {name}, which Rastai refuses: {reason}.
 - **In plain words:** This model's listing on Hugging Face names a file in a way Rastai won't accept, so nothing was downloaded.
-- **Fix:** Tell the model's publisher, or download only the files you need from it.
+- **Fix:** Tell the model's publisher. Rastai refuses this repository's file list as a whole, so it can't be downloaded as it is, not even in part.
 
 <a id="rrs-n4001"></a>
 
@@ -2268,7 +2268,7 @@ Source: `catalog/errors/RRS-J.json`.
 - **Severity:** error
 - **Message:** Job {job_id} ran inside the node and stopped with it; what it had written stays on disk.
 - **In plain words:** This task stopped when the Rastai node on that machine stopped. What it had already saved is kept.
-- **Fix:** Rastai sends a stopped download again up to 3 times on its own. If it stopped after that, start it again: it continues from what was saved.
+- **Fix:** Rastai sends a stopped download again on its own, up to 3 times, unless the same download is already running. If it stopped after that, start it again: it continues from what was saved.
 
 ## RRS-G: Gateway and inference
 
@@ -2765,7 +2765,7 @@ Source: `catalog/errors/RRS-M.json`.
 - **Severity:** warning
 - **Message:** The download of {model_ref} hashed to {found_hash}, but {model_hash} is recorded for that commit; the recorded hash is kept.
 - **In plain words:** This model's files on disk no longer match what Rastai recorded when it first downloaded them.
-- **Fix:** Delete the model from the Hugging Face cache and download it again.
+- **Fix:** Delete this model's folder from the Hugging Face cache, then download it again: a download that fetches every file anew replaces the recorded hash.
 
 <a id="rrs-m3001"></a>
 

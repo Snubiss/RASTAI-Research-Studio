@@ -300,6 +300,11 @@ pub struct DownloadFinished {
     /// True when that answer said the repository is gated; false when it isn't or the download failed before it (M2-19).
     #[prost(bool, tag="8")]
     pub gated: bool,
+    /// True when this job fetched every file of the download from the Hub from its first byte: none was already in the
+    /// cache and none resumed a partial file. Such a download's model_hash replaces a different one recorded for the
+    /// same commit, which is how a user recovers from a wrong recorded hash (contracts 8.2, M2-19).
+    #[prost(bool, tag="9")]
+    pub fetched_every_file: bool,
 }
 /// egress.active (ephemeral, from the daemon or a node's EgressReport): one outbound connection that carries data.
 /// The egress badge reads these three fields and nothing else.

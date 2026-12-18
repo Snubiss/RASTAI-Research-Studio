@@ -782,6 +782,15 @@ export declare type DownloadFinished = Message<"rastai.events.v1.DownloadFinishe
    * @generated from field: bool gated = 8;
    */
   gated: boolean;
+
+  /**
+   * True when this job fetched every file of the download from the Hub from its first byte: none was already in the
+   * cache and none resumed a partial file. Such a download's model_hash replaces a different one recorded for the
+   * same commit, which is how a user recovers from a wrong recorded hash (contracts 8.2, M2-19).
+   *
+   * @generated from field: bool fetched_every_file = 9;
+   */
+  fetchedEveryFile: boolean;
 };
 
 /**
