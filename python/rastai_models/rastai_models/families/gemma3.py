@@ -37,6 +37,7 @@ from rastai_models.families.family import (
     ROPE_PARAMETERS_KEY,
     UNNAMED_MODEL,
     Family,
+    check_decoder_weight_sizes,
     checked_head_dim,
     config_unreadable,
     decoder_graph,
@@ -162,7 +163,7 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
             f"num_key_value_heads ({kv_head_count}) doesn't divide num_attention_heads ({head_count})"
         )
     head_dim = checked_head_dim(read_integer(config, "head_dim"))
-    return Gemma3Config(
+    gemma3_config = Gemma3Config(
         vocab_size=read_integer(config, "vocab_size"),
         hidden_size=read_integer(config, "hidden_size"),
         intermediate_size=read_integer(config, "intermediate_size"),
@@ -181,6 +182,8 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
         max_positions=read_integer(config, "max_position_embeddings"),
         spec_dtype=read_spec_dtype(config),
     )
+    check_decoder_weight_sizes(gemma3_config)
+    return gemma3_config
 
 
 def read_score_scale(config: dict) -> float:

@@ -377,6 +377,20 @@ def test_a_folder_without_weights_is_refused(tmp_path, fixtures_folder) -> None:
     assert load_code(tmp_path, decoder_spec(fixtures_folder)) == MISSING_WEIGHTS_CODE
 
 
+def test_a_missing_weights_message_shows_the_whole_path_with_its_control_characters_escaped(
+    tmp_path, fixtures_folder
+) -> None:
+    long_part = "p" * 200
+    folder = tmp_path / ("weights\x1b[31m" + long_part)
+    folder.mkdir()
+    with pytest.raises(ModelError) as raised:
+        load_model(folder, "cpu", DTYPE, decoder_spec(fixtures_folder))
+    assert raised.value.code == MISSING_WEIGHTS_CODE
+    assert "\x1b" not in raised.value.message
+    assert "weights\\x1b[31m" + long_part in raised.value.message
+    assert str(tmp_path) in raised.value.message
+
+
 def test_a_folder_with_only_pickle_weights_is_refused(tmp_path, fixtures_folder) -> None:
     (tmp_path / "pytorch_model.bin").write_bytes(b"not opened")
     assert load_code(tmp_path, decoder_spec(fixtures_folder)) == PICKLE_ONLY_CODE

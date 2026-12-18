@@ -8,3 +8,5 @@ Two random-weight configs for the Llama family (`python/rastai_models/rastai_mod
 | `llama3_2/` | Llama 3.2 1B's config, shrunk | tied embeddings; `rope_theta` 500000 with Llama 3.2's own `llama3` scaling (factor 32, frequency factors 1 and 4, trained length 8192), which with heads of 16 puts 4 frequencies in the kept band, 1 in the blended band and 3 in the divided band; 2 key and value heads for 4 query heads (the `gqa` variant); a `head_dim` that differs from hidden size / heads |
 
 The other fields (token ids, `initializer_range`, `use_cache`, `architectures`) are copied in the shape of the published configs and are not read.
+
+For the parity harness (M2-08): our eager attention kernel stacks the query heads that share a key and value head instead of repeating the key and value heads as transformers' `repeat_kv` does. The tests here are bit-equal on the CPU, but matmuls of other shapes promise no summation order across sizes or devices, and transformers runs SDPA by default, not eager.

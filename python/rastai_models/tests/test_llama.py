@@ -17,6 +17,11 @@ LlamaRMSNorm (float32, then cast down, then times the weight), LlamaRotaryEmbedd
 angles by a matmul, cos and sin cast to the model dtype), the llama3 rule of `_compute_llama3_parameters`,
 LlamaAttention with repeat_kv, scores times head_dim ** -0.5, an additive mask of the dtype's minimum and a float32
 softmax cast back, and LlamaMLP, down(silu(gate(x)) * up(x)). Tests never import spike code.
+
+For the parity harness (M2-08): the eager kernel stacks the query heads that share a key and value head
+(`group_query_heads`) instead of repeating the key and value heads as transformers' repeat_kv does, so its matmuls
+have other shapes than the reference's. They are bit-equal here, but BLAS promises no summation order across shapes,
+sizes or devices, and transformers' default path is SDPA, not eager (#336 N2).
 """
 
 import json
@@ -29,11 +34,18 @@ from rastai_formats.generated.model import RopeSettings, model_spec_from_json, m
 from rastai_models.attention_kernel import KERNEL_EAGER
 from rastai_models.blocks.rope import rope_frequencies
 from rastai_models.compiler.compile import META_DEVICE
-from rastai_models.families.family import Family
+from rastai_models.families.family import (
+    MAX_ROPE_BAND_FACTOR,
+    MIN_ROPE_BAND_FACTOR,
+    MIN_ROPE_BASE,
+    MIN_ROPE_FACTOR,
+    Family,
+)
 from rastai_models.families.llama import LlamaFamily, llama_parameter_name
 from rastai_models.families.registry import find_family
 
 import rastai_formats
+from rastai_formats import FormatsValidationError
 from rastai_models import (
     ForwardContext,
     ModelError,
@@ -795,10 +807,23 @@ def llama3_scaling_without(key: str) -> dict:
         ({"rope_scaling": llama3_scaling_with(low_freq_factor=8.0)}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(high_freq_factor=0)}, CONFIG_UNREADABLE_CODE),
         # Contracts 5.3's RoPE ranges, mirrored by the family so the field is named.
-        ({"rope_theta": 0.999}, CONFIG_UNREADABLE_CODE),
+        ({"rope_theta": 9.99e-7}, CONFIG_UNREADABLE_CODE),
         ({"rope_theta": 1e-12}, CONFIG_UNREADABLE_CODE),
-        ({"rope_scaling": {"rope_type": "linear", "factor": 0.5}}, CONFIG_UNREADABLE_CODE),
-        ({"rope_scaling": llama3_scaling_with(factor=0.999)}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": "linear", "factor": 9.99e-7}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": llama3_scaling_with(factor=9.99e-7)}, CONFIG_UNREADABLE_CODE),
+        # A rope_scaling must name its kind once: none, a null or two that disagree is unreadable.
+        ({"rope_scaling": {"factor": 8.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"rope_type": None, "type": "linear", "factor": 2.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": {"type": "linear", "rope_type": "default", "factor": 2.0}}, CONFIG_UNREADABLE_CODE),
+        ({"rope_scaling": dict(LLAMA3_SCALING, type="linear")}, CONFIG_UNREADABLE_CODE),
+        # Each size fits alone, but a weight they size together would overflow: B1 of the #336 review.
+        (
+            {"hidden_size": 2**31 - 1, "num_attention_heads": 2**31 - 2, "num_key_value_heads": 1, "head_dim": 4096},
+            CONFIG_UNREADABLE_CODE,
+        ),
+        ({"vocab_size": 2**31 - 1, "hidden_size": 2**31 - 1, "head_dim": 8}, CONFIG_UNREADABLE_CODE),
+        ({"intermediate_size": 2**31 - 1, "hidden_size": 2**20, "head_dim": 8}, CONFIG_UNREADABLE_CODE),
+        ({"pretraining_tp": 10**400}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(factor=1e-12)}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(low_freq_factor=9e-7)}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": llama3_scaling_with(high_freq_factor=1.000001e6)}, CONFIG_UNREADABLE_CODE),
@@ -816,7 +841,6 @@ def llama3_scaling_without(key: str) -> dict:
         ({"rope_scaling": {"rope_type": "dynamic", "factor": 2.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": "yarn", "factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": "longrope", "factor": 8.0}}, UNSUPPORTED_CODE),
-        ({"rope_scaling": {"factor": 8.0}}, UNSUPPORTED_CODE),
         ({"rope_scaling": {"rope_type": 3}}, UNSUPPORTED_CODE),
         ({"rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}}, UNSUPPORTED_CODE),
     ],
@@ -827,10 +851,103 @@ def test_a_config_the_family_cant_build_gives_its_code(fixtures_folder, config_n
     assert raised.value.code == code
 
 
+def rope_documents_with(spec, rope_key: str, value: float) -> bytes:
+    """The spec's document with every attention op's `rope.<rope_key>` set to `value`, as the wheel reads it."""
+    document = model_spec_to_json(spec)
+    for block in document["blocks"].values():
+        for graph_node in block["nodes"]:
+            if graph_node["op"] == "attention":
+                graph_node["attributes"]["rope"][rope_key] = value
+    return json.dumps(document).encode("utf-8")
+
+
+def linear_scaling(factor: float) -> dict:
+    return {"rope_scaling": {"rope_type": "linear", "factor": factor}}
+
+
+def llama3_changes(**scaling_changes) -> dict:
+    return {"rope_scaling": llama3_scaling_with(**scaling_changes)}
+
+
+# Each RoPE bound the family mirrors: the config at the edge, the config just outside it, and the rope setting and
+# its value at the edge and just outside it as the spec holds them.
+ROPE_BOUND_CASES = [
+    (
+        {"rope_theta": MIN_ROPE_BASE},
+        {"rope_theta": MIN_ROPE_BASE * 0.999},
+        "base",
+        MIN_ROPE_BASE,
+        MIN_ROPE_BASE * 0.999,
+    ),
+    (
+        linear_scaling(MIN_ROPE_FACTOR),
+        linear_scaling(MIN_ROPE_FACTOR * 0.999),
+        "factor",
+        MIN_ROPE_FACTOR,
+        MIN_ROPE_FACTOR * 0.999,
+    ),
+    (
+        llama3_changes(factor=MIN_ROPE_FACTOR),
+        llama3_changes(factor=MIN_ROPE_FACTOR * 0.999),
+        "factor",
+        MIN_ROPE_FACTOR,
+        MIN_ROPE_FACTOR * 0.999,
+    ),
+    (
+        llama3_changes(low_freq_factor=MIN_ROPE_BAND_FACTOR),
+        llama3_changes(low_freq_factor=MIN_ROPE_BAND_FACTOR * 0.999),
+        "low_freq_factor",
+        MIN_ROPE_BAND_FACTOR,
+        MIN_ROPE_BAND_FACTOR * 0.999,
+    ),
+    (
+        llama3_changes(high_freq_factor=MAX_ROPE_BAND_FACTOR),
+        llama3_changes(high_freq_factor=MAX_ROPE_BAND_FACTOR * 1.001),
+        "high_freq_factor",
+        MAX_ROPE_BAND_FACTOR,
+        MAX_ROPE_BAND_FACTOR * 1.001,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("edge_changes", "outside_changes", "rope_key", "edge", "outside"),
+    ROPE_BOUND_CASES,
+    ids=["base", "linear_factor", "llama3_factor", "low_band_factor", "high_band_factor"],
+)
+def test_the_rope_bounds_mirror_the_contracts_bounds(
+    fixtures_folder, edge_changes, outside_changes, rope_key, edge, outside
+) -> None:
+    """family.py mirrors contracts 5.3's RoPE ranges (#336 N3): at each edge both the family and the wheel accept,
+    and just outside it both refuse, the family by the config field (RRS-M1004), the wheel at `rope` (RRS-E2006)."""
+    spec = LlamaFamily().build_spec(changed_config(fixtures_folder, LLAMA3_2, **edge_changes))
+    rastai_formats.load_model_spec(rope_documents_with(spec, rope_key, edge))
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(changed_config(fixtures_folder, LLAMA3_2, **outside_changes))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    with pytest.raises(FormatsValidationError) as refused:
+        rastai_formats.load_model_spec(rope_documents_with(spec, rope_key, outside))
+    assert {problem["code"] for problem in json.loads(refused.value.args[0])} == {"RRS-E2006"}
+
+
+@pytest.mark.parametrize("config_name", CONFIG_NAMES)
+def test_the_reviewers_overflowing_config_is_refused_before_the_compile(fixtures_folder, config_name) -> None:
+    """#336 B1: every size passes its own bound, but the query projection would hold about 2^73 values, which
+    overflowed torch's storage size in the meta compile. The family refuses it by name instead."""
+    changes = {"hidden_size": 2**31 - 1, "num_attention_heads": 2**31 - 2, "num_key_value_heads": 1, "head_dim": 4096}
+    with pytest.raises(ModelError) as raised:
+        LlamaFamily().build_spec(changed_config(fixtures_folder, config_name, **changes))
+    assert raised.value.code == CONFIG_UNREADABLE_CODE
+    assert "the query and output projections" in raised.value.message
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         {"rope_scaling": llama3_scaling_with(factor=1.0)},
+        {"rope_scaling": llama3_scaling_with(factor=1e-6), "rope_theta": 1e-6},
+        {"rope_scaling": {"rope_type": "linear", "factor": 1e-6}, "rope_theta": 1e-6},
+        {"rope_scaling": dict(LLAMA3_SCALING, type="llama3")},
         {"rope_scaling": llama3_scaling_with(factor=2**31 - 1)},
         {"rope_scaling": llama3_scaling_with(original_max_position_embeddings=1)},
         {"rope_scaling": llama3_scaling_with(original_max_position_embeddings=2**31 - 1)},
