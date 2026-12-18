@@ -19,6 +19,9 @@ fixtures/documents/
 # The rebuild's data folder is compared byte for byte with the recipe that writes it, run.json files included.
 fixtures/data-dirs/
 
+# The parity tokenizer is compared byte for byte with the generator that writes it (tools/fixtures/make_parity_tokenizer.py).
+fixtures/parity/*.json
+
 # History and local output.
 spike/
 target/

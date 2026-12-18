@@ -33,6 +33,8 @@ PASSING_PYTHON = {
     "python/conftest.py": "import pytest\n",
     "python/envs/tests/test_cpu_environment.py": "import torch\nimport grpc\n",
     "plugins/evaluation/python/rastai_eval/rastai_eval/metrics.py": "import rastai\nfrom rastai_plugin import Metric\n",
+    "tests/parity/hf_reference.py": "import transformers\nfrom transformers import AutoConfig\n",
+    "tests/parity/test_gemma3_parity.py": "import torch\nfrom hf_reference import load_reference_model\n",
 }
 # (path, source, expected text in the output): each must fail on its own.
 FAILING_PYTHON = [
@@ -58,6 +60,13 @@ FAILING_PYTHON = [
         "rastai-formats owns the safetensors",
     ),
     ("python/rastai_models/rastai_models/helpers.py", "import pytest\n", "`pytest` is for tests only"),
+    # The parity reference has one wrapper file in the repository-level tests (contracts 2.5).
+    (
+        "tests/parity/test_gemma3_parity.py",
+        "from transformers import AutoModelForCausalLM\n",
+        "`transformers` is imported only in tests/parity/hf_reference.py",
+    ),
+    ("tests/conftest.py", "import transformers.utils\n", "`transformers` is imported only in"),
     # Only the tests of a package that owns the library throughout (rastai_proto/*) may import it.
     ("python/rastai_data/tests/test_loader.py", "import grpc\n", "`grpc` is imported only in"),
     # rastai_plugin's other files and tests call the host client instead.
