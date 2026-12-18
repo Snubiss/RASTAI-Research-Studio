@@ -31,7 +31,7 @@ use rastai_proto::node::v1::{EnsureEnvironmentRequest, JobKind, JobSpec};
 use rastai_server::daemon::{DaemonOptions, RunningDaemon};
 use rastai_server::events::bus::subscribe;
 use rastai_server::nodes::reconcile::{mark_running_jobs_lost, reconcile_node};
-use rastai_server::scheduler::daemon_tasks::start_environment_install;
+use rastai_server::scheduler::daemon_tasks::{installs_handed_to_loop, start_environment_install};
 use rastai_server::scheduler::launch::RunStart;
 use rastai_server::scheduler::queue::submit_job;
 use rastai_store::event_log::reader::{FrameRead, open_event_log, read_next_frame};
@@ -543,6 +543,25 @@ async fn a_ready_plan_ends_succeeded_at_once_without_a_sync() {
         "a ready install that ended is no longer live (review round 2, R6)"
     );
     wait_for_state(&running, &again.job_id, &["succeeded"]).await;
+    // Review round 3 (S3): neither ready install was handed to the install loop, so neither could call the node. The
+    // counter says it without racing the node. Then one install that does go through the loop (to an unconnected node)
+    // is driven to its end; the loop takes its starts in order, so a stray ready install would have been taken first,
+    // and uv still never ran.
+    assert_eq!(
+        installs_handed_to_loop(&running.server),
+        0,
+        "a ready plan never reaches the install loop"
+    );
+    let request = EnsureEnvironmentRequest {
+        environment_id: "cpu".to_string(),
+        ..EnsureEnvironmentRequest::default()
+    };
+    let through_loop = start_environment_install(&running.server, "node_unconnected", request, false)
+        .await
+        .unwrap();
+    wait_for_state(&running, &through_loop, &["failed"]).await;
+    assert_eq!(installs_handed_to_loop(&running.server), 1);
+    assert_eq!(uv_calls(&paths), 0, "no sync");
     stop_test_daemon(running).await;
     remove_test_folder(&paths);
 }
