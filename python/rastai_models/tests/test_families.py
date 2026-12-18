@@ -25,12 +25,13 @@ from rastai_models.attention_kernel import KERNEL_EAGER
 from rastai_models.blocks.basic_ops import gelu_tanh
 from rastai_models.caches.ring_cache import RingKeyValueCache
 from rastai_models.compiler.compile import META_DEVICE
-from rastai_models.families.family import Family
+from rastai_models.families.family import MAX_HEAD_DIM, Family
 from rastai_models.families.gemma3 import Gemma3Family, gemma3_parameter_name
 from rastai_models.families.registry import FAMILIES, find_family
 from rastai_models.loading import MAX_CONFIG_BYTES, read_model_config
 
 import rastai_formats
+from rastai_formats import FormatsValidationError
 from rastai_models import (
     ForwardContext,
     ModelError,
@@ -657,6 +658,8 @@ def test_a_tensor_the_family_doesnt_know_is_refused_by_name(tmp_path, fixtures_f
         ({"query_pre_attn_scalar": 1e300}, CONFIG_UNREADABLE_CODE),
         ({"rms_norm_eps": 5e-324}, CONFIG_UNREADABLE_CODE),
         ({"head_dim": 15}, CONFIG_UNREADABLE_CODE),
+        ({"head_dim": 4098}, CONFIG_UNREADABLE_CODE),
+        ({"head_dim": 2**30}, CONFIG_UNREADABLE_CODE),
         ({"final_logit_softcapping": 0}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": "linear"}, CONFIG_UNREADABLE_CODE),
         ({"rope_scaling": {"rope_type": "linear"}}, CONFIG_UNREADABLE_CODE),
@@ -696,6 +699,27 @@ def test_the_transformers_5_rope_parameters_layout_is_an_unsupported_variant(fix
     assert raised.value.code == UNSUPPORTED_CODE
     assert "rope_parameters" in raised.value.message
     assert "isn't supported yet" in raised.value.message
+
+
+def test_the_largest_head_size_allowed_builds(fixtures_folder) -> None:
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, head_dim=4096))
+    assert node_attributes(spec, "full_layer", "attention")["head_dim"] == 4096
+
+
+def test_the_head_size_bound_mirrors_the_contracts_bound(fixtures_folder) -> None:
+    # MAX_HEAD_DIM is mirrored from rastai-formats (contracts 5.3): the wheel accepts a spec at the bound and refuses
+    # the next even size, so the family's RRS-M1004 and the spec's RRS-E2006 fall at the same place.
+    spec = Gemma3Family().build_spec(changed_config(fixtures_folder, head_dim=MAX_HEAD_DIM))
+    document = model_spec_to_json(spec)
+    rastai_formats.load_model_spec(json.dumps(document).encode("utf-8"))
+    for block in document["blocks"].values():
+        for graph_node in block["nodes"]:
+            if graph_node["op"] == "attention":
+                graph_node["attributes"]["head_dim"] = MAX_HEAD_DIM + 2
+    with pytest.raises(FormatsValidationError) as raised:
+        rastai_formats.load_model_spec(json.dumps(document).encode("utf-8"))
+    codes = {problem["code"] for problem in json.loads(raised.value.args[0])}
+    assert codes == {"RRS-E2006"}
 
 
 def test_a_score_scale_at_the_edge_of_its_range_builds(fixtures_folder) -> None:

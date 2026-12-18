@@ -36,6 +36,7 @@ from rastai_models.families.family import (
     ROPE_PARAMETERS_KEY,
     UNNAMED_MODEL,
     Family,
+    checked_head_dim,
     config_unreadable,
     decoder_graph,
     edge,
@@ -158,10 +159,7 @@ def read_gemma3_config(config: dict, model_name: str = UNNAMED_MODEL) -> Gemma3C
         raise config_unreadable(
             f"num_key_value_heads ({kv_head_count}) doesn't divide num_attention_heads ({head_count})"
         )
-    head_dim = read_integer(config, "head_dim")
-    # RoPE turns pairs of values, so an odd head size can't be rotated (contracts 5.3 refuses it in the spec too).
-    if head_dim % 2 != 0:
-        raise config_unreadable(f"head_dim is {head_dim}, not an even number: RoPE rotates pairs of values")
+    head_dim = checked_head_dim(read_integer(config, "head_dim"))
     return Gemma3Config(
         vocab_size=read_integer(config, "vocab_size"),
         hidden_size=read_integer(config, "hidden_size"),
