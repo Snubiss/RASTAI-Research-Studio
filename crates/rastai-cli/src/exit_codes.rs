@@ -49,7 +49,8 @@ pub fn exit_code_for_job(final_state: JobState, last_live_state: JobState) -> u8
     }
 }
 
-fn never_started(state: JobState) -> bool {
+/// A job that left this state for its end never ran: it failed or was cancelled before it started.
+pub fn never_started(state: JobState) -> bool {
     matches!(state, JobState::Queued | JobState::Starting)
 }
 
