@@ -149,6 +149,17 @@ export const CATALOG = [
     retired: false,
   },
   {
+    code: "RRS-C0012",
+    severity: "error",
+    title: "A model setting isn't a model ref Rastai can use",
+    message: "The setting {key} holds {value}, which isn't an hf: model ref Rastai can use.",
+    basic_text: "A model setting names a model in a form Rastai can't read, so the First Run can't download it.",
+    fix_text: "Set it to an hf: model ref, such as hf:google/gemma-3-1b-it@main.",
+    fix_command_id: "settings.set",
+    docs_anchor: "rrs-c0012",
+    retired: false,
+  },
+  {
     code: "RRS-C0401",
     severity: "warning",
     title: "Events missed outside the daemon's bus buffer",

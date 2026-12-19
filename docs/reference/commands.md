@@ -33,6 +33,7 @@ is `stable`, `check-schema-diff` fails a breaking change to its schema (contract
 | `system.doctor` | Check hardware | job | preview | 0.1.0 | `SystemDoctorArgs` | `SystemDoctorResult` |
 | `system.env.install` | Install environment | job | preview | 0.1.0 | `SystemEnvInstallArgs` | `SystemEnvInstallResult` |
 | `system.env.list` | List environments | sync | preview | 0.1.0 | `SystemEnvListArgs` | `SystemEnvListResult` |
+| `system.first_run.status` | Show First Run status | sync | preview | 0.1.0 | `SystemFirstRunStatusArgs` | `SystemFirstRunStatusResult` |
 | `system.hardware` | Show hardware | sync | preview | 0.1.0 | `SystemHardwareArgs` | `SystemHardwareResult` |
 | `system.shutdown` | Stop the daemon | sync | preview | 0.1.0 | `SystemShutdownArgs` | `SystemShutdownResult` |
 | `system.status` | Show status | sync | preview | 0.1.0 | `SystemStatusArgs` | `SystemStatusResult` |

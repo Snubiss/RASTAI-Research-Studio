@@ -146,6 +146,8 @@ mod on_unix {
             backend: text_field(&expected, "backend"),
             self_test_unix_ms: 0,
             self_tests: Vec::new(),
+            // The profile's notes are filled by M2-21's code part; until then detection leaves them empty.
+            notes: Vec::new(),
         };
         let notes = expected["notes"]
             .as_array()

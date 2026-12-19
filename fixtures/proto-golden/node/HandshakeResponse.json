@@ -56,6 +56,17 @@
           "fix_arguments_json": "{\"node_id\":\"\"}"
         }
       }
+    ],
+    "notes": [
+      {
+        "code": "RRS-H0002",
+        "severity": "SEVERITY_WARNING",
+        "message": "rocm-smi failed or timed out; the hardware profile is partial.",
+        "path": "hardware_profile.json#/notes/0",
+        "fix_text": "Run the hardware check again.",
+        "fix_command_id": "system.hardware",
+        "fix_arguments_json": "{\"node_id\":\"\"}"
+      }
     ]
   },
   "session_token": "5c1e0f7a9b3d24e6c8a1f0b2d4e6a8c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2",

@@ -209,6 +209,11 @@ pub const COMMAND_TYPES: &[CommandTypes] = &[
         describe_arguments: model::describe_model_download_args,
         describe_result: model::describe_model_download_result,
     },
+    CommandTypes {
+        command_id: "system.first_run.status",
+        describe_arguments: system::describe_system_first_run_status_args,
+        describe_result: system::describe_system_first_run_status_result,
+    },
 ];
 
 /// The types the arguments and results above are built from. Each belongs to the command that first needs it
@@ -228,6 +233,7 @@ const COMMAND_PART_TYPES: &[fn() -> TypeDescription] = &[
     plans::describe_model_download_plan,
     plans::describe_model_download_plan_file,
     plans::describe_environment_install_plan,
+    system::describe_first_run_step,
 ];
 
 /// `rastai.command.model.load/1`: the schema id every type of one command shares.

@@ -184,6 +184,10 @@
         "sampling": {
           "$ref": "#/$defs/SettingsSampling",
           "description": "Default sampling settings."
+        },
+        "small_model": {
+          "description": "Model ref the First Run offers when the node has no usable GPU.",
+          "type": "string"
         }
       },
       "required": [],

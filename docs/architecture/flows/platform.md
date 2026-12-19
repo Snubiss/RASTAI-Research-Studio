@@ -45,7 +45,7 @@ Out of scope here (other flow docs): chat and generation, Psychology, training r
 
 ### 1.1 First Run order
 
-Runs on first launch, when `apps/web` finds no ready environment in `system.env.list`. The First Run screen in `apps/web` calls the commands below in order. On a headless box the user runs the same commands as CLI verbs.
+Runs on first launch, while `system.first_run.status` (contracts 6.8, M2-21) answers `ready` false. The First Run screen in `apps/web` reads that status and calls the commands its steps name; the status says which step is ready, running, done or failed, so the order below is the daemon's. On a headless box the user runs the same commands as CLI verbs.
 
 ```mermaid
 flowchart TD
@@ -74,8 +74,9 @@ flowchart TD
 - Downloads and the environment install run in parallel. Downloads are node-native Rust jobs and don't need Python.
 - Sizes come from the plans: the environment from `python/envs/environments.json` (download size per backend, measured at release time), the model from HF file sizes. Measured in the spike: CUDA 5.2 GB, ROCm 16.5 GB, CPU 0.75 GB; Gemma 3 1B is 2 GB and three SAE layers 0.45 GB. Time is shown only once a transfer has run a few seconds, from the measured rate.
 - The three SAE layers come from `psychology.sae_layers_default` (the spike used 7, 13 and 22). Other layers download on demand through `psychology.sae.load`, which issues the same `model.download`.
-- First Run has no "done" flag. It is derived from state (a ready environment and a downloaded default model), so a crash part-way resumes where it stopped.
-- **`apps/web` only sequences and shows** (contracts 2.4 rule 9: no domain logic in the web app). Every decision in the chart (backend, sizes, free space, license, self-test verdicts) comes from a command result, so the CLI verbs on a headless box reach the same answers.
+- First Run has no "done" flag. `system.first_run.status` derives it from state (a ready environment and a verified download of the First Run's model), so a crash part-way resumes where it stopped.
+- The model is `inference.default_model` (Gemma 3 1B-it), or `inference.small_model` (Gemma 3 270M-it) on a node with no usable GPU; the status resolves which (contracts 6.8, 11.2), and the e2e test points both at a fixture model.
+- **`apps/web` only sequences and shows** (contracts 2.4 rule 9: no domain logic in the web app). Every decision in the chart (backend, the model, each step's state, sizes, free space, license, self-test verdicts) comes from a command result, so the CLI verbs on a headless box reach the same answers.
 
 **Persisted:** nothing by the screen itself; each command persists its own results (1.2–1.6).
 

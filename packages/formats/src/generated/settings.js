@@ -68,6 +68,7 @@
  * @typedef {object} SettingsInference
  * @property {"inspectable" | "fast"} [default_runtime] inspectable or fast.
  * @property {string} [default_model] Model ref used when none is named.
+ * @property {string} [small_model] Model ref the First Run offers when the node has no usable GPU.
  * @property {SettingsSampling} [sampling] Default sampling settings.
  * @property {boolean} [pin_attention_kernel_for_replay] Use one attention kernel so replays match.
  */

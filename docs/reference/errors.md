@@ -961,6 +961,16 @@ Source: `catalog/errors/RRS-C.json`.
 - **In plain words:** This list is too long to show whole, so only its first part is shown.
 - **Fix:** Remove items you no longer need, then look again.
 
+<a id="rrs-c0012"></a>
+
+### RRS-C0012: A model setting isn't a model ref Rastai can use
+
+- **Severity:** error
+- **Message:** The setting {key} holds {value}, which isn't an hf: model ref Rastai can use.
+- **In plain words:** A model setting names a model in a form Rastai can't read, so the First Run can't download it.
+- **Fix:** Set it to an hf: model ref, such as hf:google/gemma-3-1b-it@main.
+- **Fix command:** `settings.set`
+
 <a id="rrs-c0401"></a>
 
 ### RRS-C0401: Events missed outside the daemon's bus buffer

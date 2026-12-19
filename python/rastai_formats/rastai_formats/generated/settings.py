@@ -299,6 +299,8 @@ class SettingsInference:
     default_runtime: Literal["inspectable", "fast"] | None = None
     # Model ref used when none is named.
     default_model: str | None = None
+    # Model ref the First Run offers when the node has no usable GPU.
+    small_model: str | None = None
     # Default sampling settings.
     sampling: SettingsSampling | None = None
     # Use one attention kernel so replays match.
@@ -310,6 +312,7 @@ def settings_inference_from_json(data: dict[str, Any]) -> SettingsInference:
     return SettingsInference(
         default_runtime=None if "default_runtime" not in data else data["default_runtime"],
         default_model=None if "default_model" not in data else data["default_model"],
+        small_model=None if "small_model" not in data else data["small_model"],
         sampling=None if "sampling" not in data else settings_sampling_from_json(data["sampling"]),
         pin_attention_kernel_for_replay=None if "pin_attention_kernel_for_replay" not in data else data["pin_attention_kernel_for_replay"],
     )
@@ -322,6 +325,8 @@ def settings_inference_to_json(value: SettingsInference) -> dict[str, Any]:
         data["default_runtime"] = value.default_runtime
     if value.default_model is not None:
         data["default_model"] = value.default_model
+    if value.small_model is not None:
+        data["small_model"] = value.small_model
     if value.sampling is not None:
         data["sampling"] = settings_sampling_to_json(value.sampling)
     if value.pin_attention_kernel_for_replay is not None:

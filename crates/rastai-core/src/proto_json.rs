@@ -103,6 +103,7 @@ pub fn hardware_profile_to_json(profile: &HardwareProfile) -> Value {
         backend,
         self_test_unix_ms,
         self_tests,
+        notes,
     } = profile;
     let mut object = Map::new();
     put_text(&mut object, "cpu_model", cpu_model);
@@ -120,6 +121,10 @@ pub fn hardware_profile_to_json(profile: &HardwareProfile) -> Value {
         let verdicts = self_tests.iter().map(self_test_verdict_to_json).collect();
         object.insert("self_tests".to_string(), Value::Array(verdicts));
     }
+    if !notes.is_empty() {
+        let notes = notes.iter().map(diagnostic_to_json).collect();
+        object.insert("notes".to_string(), Value::Array(notes));
+    }
     Value::Object(object)
 }
 
@@ -131,6 +136,7 @@ pub fn hardware_profile_from_json(value: &Value) -> Result<HardwareProfile, Stri
     };
     let gpus = read_list(object, "gpus").iter().filter_map(Value::as_object);
     let verdicts = read_list(object, "self_tests").iter().filter_map(Value::as_object);
+    let notes = read_list(object, "notes").iter().filter_map(diagnostic_from_json);
     Ok(HardwareProfile {
         cpu_model: read_text(object, "cpu_model"),
         cpu_count: read_u32(object, "cpu_count"),
@@ -141,6 +147,7 @@ pub fn hardware_profile_from_json(value: &Value) -> Result<HardwareProfile, Stri
         backend: read_text(object, "backend"),
         self_test_unix_ms: read_i64(object, "self_test_unix_ms"),
         self_tests: verdicts.map(self_test_verdict_from_json).collect(),
+        notes: notes.collect(),
     })
 }
 

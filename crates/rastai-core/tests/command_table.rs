@@ -36,6 +36,7 @@ const M2_COMMAND_IDS: &[&str] = &[
     "model.list",
     "model.inspect",
     "model.download",
+    "system.first_run.status",
 ];
 
 /// The app's section ids (contracts 15.6); a core command sits in one of them.

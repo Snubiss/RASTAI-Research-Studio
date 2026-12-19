@@ -27,6 +27,7 @@ from rastai_formats.generated.command_system_bundle import SystemBundleArgs, sys
 from rastai_formats.generated.command_system_doctor import SystemDoctorArgs, system_doctor_args_from_json, system_doctor_args_to_json, SystemDoctorResult, system_doctor_result_from_json, system_doctor_result_to_json
 from rastai_formats.generated.command_system_env_install import SystemEnvInstallArgs, system_env_install_args_from_json, system_env_install_args_to_json, SystemEnvInstallResult, system_env_install_result_from_json, system_env_install_result_to_json, EnvironmentInstallPlan, environment_install_plan_from_json, environment_install_plan_to_json
 from rastai_formats.generated.command_system_env_list import SystemEnvListArgs, system_env_list_args_from_json, system_env_list_args_to_json, SystemEnvListResult, system_env_list_result_from_json, system_env_list_result_to_json
+from rastai_formats.generated.command_system_first_run_status import SystemFirstRunStatusArgs, system_first_run_status_args_from_json, system_first_run_status_args_to_json, SystemFirstRunStatusResult, system_first_run_status_result_from_json, system_first_run_status_result_to_json, FirstRunStep, first_run_step_from_json, first_run_step_to_json
 from rastai_formats.generated.command_system_hardware import SystemHardwareArgs, system_hardware_args_from_json, system_hardware_args_to_json, SystemHardwareResult, system_hardware_result_from_json, system_hardware_result_to_json
 from rastai_formats.generated.command_system_shutdown import SystemShutdownArgs, system_shutdown_args_from_json, system_shutdown_args_to_json, SystemShutdownResult, system_shutdown_result_from_json, system_shutdown_result_to_json
 from rastai_formats.generated.command_system_status import SystemStatusArgs, system_status_args_from_json, system_status_args_to_json, SystemStatusResult, system_status_result_from_json, system_status_result_to_json
@@ -205,6 +206,15 @@ __all__ = [
     "SystemEnvListResult",
     "system_env_list_result_from_json",
     "system_env_list_result_to_json",
+    "SystemFirstRunStatusArgs",
+    "system_first_run_status_args_from_json",
+    "system_first_run_status_args_to_json",
+    "SystemFirstRunStatusResult",
+    "system_first_run_status_result_from_json",
+    "system_first_run_status_result_to_json",
+    "FirstRunStep",
+    "first_run_step_from_json",
+    "first_run_step_to_json",
     "SystemHardwareArgs",
     "system_hardware_args_from_json",
     "system_hardware_args_to_json",

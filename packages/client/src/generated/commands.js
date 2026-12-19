@@ -24,6 +24,7 @@
 /** @typedef {import("@rastai/formats").SystemDoctorArgs} SystemDoctorArgs */
 /** @typedef {import("@rastai/formats").SystemEnvInstallArgs} SystemEnvInstallArgs */
 /** @typedef {import("@rastai/formats").SystemEnvListArgs} SystemEnvListArgs */
+/** @typedef {import("@rastai/formats").SystemFirstRunStatusArgs} SystemFirstRunStatusArgs */
 /** @typedef {import("@rastai/formats").SystemHardwareArgs} SystemHardwareArgs */
 /** @typedef {import("@rastai/formats").SystemShutdownArgs} SystemShutdownArgs */
 /** @typedef {import("@rastai/formats").SystemStatusArgs} SystemStatusArgs */
@@ -241,6 +242,16 @@ export function systemEnvInstall(executor, args) {
  */
 export function systemEnvList(executor, args) {
   return executor.execute("system.env.list", args);
+}
+
+/**
+ * Show First Run status. Stability: preview.
+ * @param {CommandExecutor} executor DaemonClient, PluginHost or any other CommandExecutor
+ * @param {SystemFirstRunStatusArgs} args
+ * @returns {Promise<ExecuteOutcome>}
+ */
+export function systemFirstRunStatus(executor, args) {
+  return executor.execute("system.first_run.status", args);
 }
 
 /**

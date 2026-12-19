@@ -30,8 +30,9 @@ use rastai_formats::commands::settings::{
     SettingKeySource, SettingsGetArgs, SettingsGetResult, SettingsSetArgs, SettingsSetResult,
 };
 use rastai_formats::commands::system::{
-    SystemEnvInstallArgs, SystemEnvInstallResult, SystemEnvListArgs, SystemEnvListResult, SystemHardwareArgs,
-    SystemHardwareResult, SystemShutdownArgs, SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
+    FirstRunStep, SystemEnvInstallArgs, SystemEnvInstallResult, SystemEnvListArgs, SystemEnvListResult,
+    SystemFirstRunStatusArgs, SystemFirstRunStatusResult, SystemHardwareArgs, SystemHardwareResult, SystemShutdownArgs,
+    SystemShutdownResult, SystemStatusArgs, SystemStatusResult,
 };
 use rastai_formats::commands::token::{
     TokenCreateArgs, TokenCreateResult, TokenListArgs, TokenListResult, TokenLoginCodeCreateArgs,
@@ -456,6 +457,7 @@ fn filled_inference() -> SettingsInference {
     SettingsInference {
         default_runtime: Some(RuntimeSetting::Fast),
         default_model: Some(text("hf:google/gemma-3-1b-it@main")),
+        small_model: Some(text("hf:google/gemma-3-270m-it@main")),
         sampling: Some(SettingsSampling {
             temperature: Some(0.7),
             top_k: Some(64),
@@ -1410,6 +1412,44 @@ fn the_hardware_and_environment_types_match_their_descriptions() {
     assert_description_matches(&plan, "EnvironmentInstallPlan");
     let installed = SystemEnvInstallResult { plan };
     assert_description_matches(&installed, "SystemEnvInstallResult");
+}
+
+/// The First Run's status (contracts 6.8, M2-21): a step with its diagnostic, next command and live job, and a step
+/// with nothing to add, whose empty fields are still written and whose detail is left out.
+#[test]
+fn the_first_run_status_types_match_their_descriptions() {
+    let status_args = SystemFirstRunStatusArgs {
+        node_id: "node_example".to_string(),
+    };
+    assert_description_matches(&status_args, "SystemFirstRunStatusArgs");
+    let downloading = FirstRunStep {
+        step_id: "model".to_string(),
+        state: "running".to_string(),
+        detail: json!({"code": "RRS-N3010", "severity": "SEVERITY_INFO"}),
+        command_id: "job.cancel".to_string(),
+        arguments_json: "{\"job_id\":\"job_example\"}".to_string(),
+        job_id: "job_example".to_string(),
+        progress: 0.25,
+    };
+    assert_description_matches(&downloading, "FirstRunStep");
+    let not_available = FirstRunStep {
+        step_id: "sae".to_string(),
+        state: "not_available".to_string(),
+        ..FirstRunStep::default()
+    };
+    let written = serde_json::to_value(&not_available).unwrap();
+    assert_eq!(
+        written,
+        json!({"step_id": "sae", "state": "not_available", "command_id": "", "arguments_json": "", "job_id": "", "progress": 0.0}),
+        "a step without a detail leaves the field out, never null"
+    );
+    let status = SystemFirstRunStatusResult {
+        node_id: "node_example".to_string(),
+        ready: false,
+        model_ref: "hf:google/gemma-3-270m-it@main".to_string(),
+        steps: vec![downloading, not_available],
+    };
+    assert_description_matches(&status, "SystemFirstRunStatusResult");
 }
 
 // The closed sets of contracts 6.5 are enum fields, so layer 2, the schemas and the generated types all refuse a

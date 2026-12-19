@@ -126,6 +126,11 @@ pub struct HardwareProfile {
     /// (contracts 4.4, RRS-H1005).
     #[prost(message, repeated, tag="9")]
     pub self_tests: ::prost::alloc::vec::Vec<SelfTestVerdict>,
+    /// What detection and the environment pick noted about this hardware, in the order they were found: RRS-H0001 (no
+    /// usable GPU, running on the CPU), RRS-H0002 (a detection tool failed), RRS-H4001 to RRS-H4004 (driver, AMD
+    /// override, device permissions, an unsupported gfx target). Empty when there is nothing to say (contracts 6.6, M2-21).
+    #[prost(message, repeated, tag="10")]
+    pub notes: ::prost::alloc::vec::Vec<Diagnostic>,
 }
 /// Everything that can change a run's numbers. Stored in run records and replays as protobuf JSON (contracts 4).
 #[derive(Clone, PartialEq, ::prost::Message)]

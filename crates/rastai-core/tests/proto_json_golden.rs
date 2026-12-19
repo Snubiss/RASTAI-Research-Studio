@@ -115,6 +115,15 @@ fn golden_hardware_profile() -> HardwareProfile {
                 }),
             },
         ],
+        notes: vec![Diagnostic {
+            code: "RRS-H0002".to_string(),
+            severity: Severity::Warning as i32,
+            message: "rocm-smi failed or timed out; the hardware profile is partial.".to_string(),
+            path: "hardware_profile.json#/notes/0".to_string(),
+            fix_text: "Run the hardware check again.".to_string(),
+            fix_command_id: "system.hardware".to_string(),
+            fix_arguments_json: "{\"node_id\":\"\"}".to_string(),
+        }],
     }
 }
 

@@ -107,6 +107,11 @@
       "schema_id": "rastai.command.system.env.list/1"
     },
     {
+      "content_hash": "blake3:97aaaf29848851bc69456d27b798f96b2e7804b1b90c6bc31490685f0a7f49aa",
+      "file": "commands/rastai.command.system.first_run.status/1.json",
+      "schema_id": "rastai.command.system.first_run.status/1"
+    },
+    {
       "content_hash": "blake3:dce9e8c50896a0e04fa6fff86234e11a71b8f44251fa5bf93d8fdfa2e93bfe3c",
       "file": "commands/rastai.command.system.hardware/1.json",
       "schema_id": "rastai.command.system.hardware/1"
@@ -177,7 +182,7 @@
       "schema_id": "rastai.run_record/1"
     },
     {
-      "content_hash": "blake3:e2e5e6f5f765cf15150e86eb4a67f47ab0c86c941cdc2a0b7249f84ad9ce8bc0",
+      "content_hash": "blake3:65c25fd728776d52c23eb615dacacd0bb5cc0a1b369f2275377b8a87ce520813",
       "file": "rastai.settings/1.json",
       "schema_id": "rastai.settings/1"
     },
